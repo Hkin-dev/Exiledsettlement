@@ -65,6 +65,7 @@ public final class AutoRoadState {
             entry.putBoolean("ConstructionGradeFixed",r.constructionGradeFixed);
             entry.putBoolean("ManualBridge",r.manualBridge);
             entry.putBoolean("P0Invalidated",r.p0Invalidated);
+            r.effort.saveInto(entry);
             var providers=new ListTag();for(var id:r.sourceBridges){var t=new CompoundTag();t.putUUID("Id",id);providers.add(t);}entry.put("SourceBridges",providers);
             entry.putString("Status", r.status); list.add(entry);
             entry.putBoolean("AreaOptimized", r.areaOptimized);
@@ -105,8 +106,12 @@ public final class AutoRoadState {
             route.width = tag.getInt("Version") == 1 ? 1 : entry.getInt("Width");
             route.manualBridge=entry.getBoolean("ManualBridge");
             if (route.manualBridge ? route.width < 3 : route.width != 1 && route.width != 3) { enabled=false; status="道路宽度记录异常，已暂停"; continue; }
-            route.progress = Math.clamp(entry.getInt("Progress"), 0, cells.size());
-            route.completed.or(BitSet.valueOf(entry.getLongArray("Completed")));
+            if (entry.contains("Completed")) {
+                route.completed.or(BitSet.valueOf(entry.getLongArray("Completed")));
+            } else {
+                // Earlier saves tracked a contiguous prefix, before individual cells could finish out of order.
+                route.completed.set(0, Math.clamp(entry.getInt("Progress"), 0, cells.size()));
+            }
             route.advance();
             if(entry.hasUUID("Id"))route.id=entry.getUUID("Id");route.earthworkCursor=entry.getInt("EarthworkCursor");route.workCursor=entry.getInt("WorkCursor");
             if(entry.contains("Admitted"))route.admitted.or(BitSet.valueOf(entry.getLongArray("Admitted")));
@@ -121,11 +126,13 @@ public final class AutoRoadState {
             route.reviewAfter=entry.getLong("ReviewAfter");route.adaptiveVersion=entry.getInt("AdaptiveVersion");
             for(long at:entry.getLongArray("Retired"))route.retired.add(BlockPos.of(at));
             if(entry.hasUUID("MergedInto"))route.mergedInto=entry.getUUID("MergedInto");
+            route.effort.load(entry);
             routes.put(entry.getString("Key"), route);
         }
     }
 
     public static final class Route {
+        public final com.hkin.exiledsettlement.citizen.ConstructionEffort effort = new com.hkin.exiledsettlement.citizen.ConstructionEffort();
         public boolean manualBridge;
         public boolean accessConnected;
         public boolean constructionGradeFixed;
@@ -141,16 +148,20 @@ public final class AutoRoadState {
         public List<BlockPos> cells;
         public List<BlockPos> centerline;
         private List<BlockPos> indexedCells;
-        private final Map<BlockPos,Integer> cellIndices=new HashMap<>();
-        private final Map<Long,BlockPos> columns=new HashMap<>();
+        private final RoadStrip strip=new RoadStrip();
+        boolean requiresJoin(BlockPos p,BlockPos q){
+            return width!=3 || manualBridge || strip.requiresJoin(centerline,p,q);
+        }
+        private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap cellIndices=new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+        private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<BlockPos> columns = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
         private void indexCells(){
             if(indexedCells==cells)return;
             cellIndices.clear();columns.clear();
-            for(int i=0;i<cells.size();i++){var p=cells.get(i);cellIndices.putIfAbsent(p,i);columns.putIfAbsent(BlockPos.asLong(p.getX(),0,p.getZ()),p);}
+            for(int i=0;i<cells.size();i++){var p=cells.get(i);cellIndices.putIfAbsent(p.asLong(),i);columns.putIfAbsent(BlockPos.asLong(p.getX(),0,p.getZ()),p);}
             indexedCells=cells;
         }
         public boolean containsCell(BlockPos p){return cellIndex(p)>=0;}
-        public int cellIndex(BlockPos p){indexCells();return cellIndices.getOrDefault(p,-1);}
+        public int cellIndex(BlockPos p){indexCells();return p==null?-1:cellIndices.getOrDefault(p.asLong(),-1);}
         public BlockPos cellInColumn(BlockPos p){indexCells();return columns.get(BlockPos.asLong(p.getX(),0,p.getZ()));}
         public int width = 1;
         public int progress;

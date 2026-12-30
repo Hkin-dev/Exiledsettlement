@@ -49,7 +49,7 @@ public final class RoadMaintenanceService {
         for(int h=RoadEarthworkService.ROAD_CLEARANCE_HEIGHT;h>=1;h--){
             var p=at.above(h);if(!level.hasChunkAt(p))return false;
             var actual=level.getBlockState(p);if(actual.isAir())continue;
-            if(!TerrainService.soft(actual) || !actual.getFluidState().isEmpty() || actual.hasBlockEntity())return false;
+            if(!RoadEarthworkService.undergrowth(actual))return false;
             steps.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),actual));
         }
         int bottom=at.getY()-1;

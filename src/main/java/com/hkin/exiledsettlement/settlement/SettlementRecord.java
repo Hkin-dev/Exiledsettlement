@@ -30,6 +30,36 @@ import java.util.Set;
 import java.util.UUID;
 
 public final class SettlementRecord {
+    private final java.util.List<com.hkin.exiledsettlement.blueprint.SiteStock> constructionRefunds = new java.util.ArrayList<>();
+    public void releaseConstructionStock(BlueprintRecord site) {
+        if (!site.materials().empty() || !site.accessStock().empty()) site.releaseStock(constructionRefunds);
+    }
+    public void refundConstruction(net.minecraft.server.level.ServerLevel level) {
+        if (!constructionRefunds.isEmpty()) constructionRefunds.removeIf(stock -> stock.refund(level,this));
+    }
+    /** A refused one-step repair returns its payment here. If space disappeared
+     * during the event, use the same persistent refund queue as a cancelled site. */
+    public void refundConstruction(net.minecraft.server.level.ServerLevel level, com.hkin.exiledsettlement.blueprint.SiteStock receipt) {
+        if (!receipt.empty() && !receipt.refund(level,this)) {
+            constructionRefunds.add(receipt);
+            SettlementSavedData.get(level).touch();
+        }
+    }
+    void countRefunds(net.minecraft.server.level.ServerLevel level,
+                      java.util.function.BiConsumer<net.minecraft.world.item.Item,Integer> add) {
+        for(var stock:constructionRefunds)stock.goods(level).forEach(add);
+    }
+    public int pendingRefunds() { return constructionRefunds.size(); }
+    public String refundSummary() {
+        return constructionRefunds.stream().map(s->s.returnStatus().message).distinct()
+                .collect(java.util.stream.Collectors.joining("、"));
+    }
+    public void publishConstruction(BlueprintRecord site) {
+        if (blueprintAt(site.markerPosition())!=null || blueprint(site.id())!=null)
+            throw new IllegalStateException("Duplicate construction marker");
+        putBlueprint(site);
+    }
+
     public static final int DEFAULT_BOUNDARY_RADIUS_CHUNKS = 2;
     public static final int INITIAL_CITIZEN_COUNT = 6;
 
@@ -63,6 +93,11 @@ public final class SettlementRecord {
 
     private final com.hkin.exiledsettlement.terrain.TerrainState terrain=new com.hkin.exiledsettlement.terrain.TerrainState();
     public com.hkin.exiledsettlement.terrain.TerrainState terrain(){return terrain;}
+    public final ConstructionJournal construction=new ConstructionJournal();
+    public final PioneerResources resources=new PioneerResources();
+    public final com.hkin.exiledsettlement.building.RepairWork repairs=new com.hkin.exiledsettlement.building.RepairWork();
+    private final TownLedger ledger = new TownLedger();
+    public TownLedger ledger() { return ledger; }
     private final CommunityState community = new CommunityState();
     public CommunityState community() { return community; }
     private final com.hkin.exiledsettlement.companion.GuardianState guardians = new com.hkin.exiledsettlement.companion.GuardianState();
@@ -87,6 +122,7 @@ public final class SettlementRecord {
     private final BlockPos corePosition;
     private final UUID ownerId;
     private final Set<UUID> memberIds;
+    private final List<String> unparsedMembers = new ArrayList<>();
     private boolean active;
     private int boundaryRadiusChunks;
     private final Map<UUID, CitizenRecord> citizens;
@@ -99,6 +135,17 @@ public final class SettlementRecord {
     private int equipmentStockLimit;
     private boolean creativeCoreInstalled;
     private boolean chunkLoadingEnabled;
+    private boolean autonomous;
+    long nextAutoRecruitment;
+    private boolean natural;
+    public boolean autonomous() { return autonomous; }
+    public boolean natural() { return natural; }
+    public void markNatural() { natural=true; setAutonomous(true); }
+    public void setAutonomous(boolean enabled) {
+        autonomous = natural || enabled;
+        if (!autonomous) ledger.resetDemand();
+        for (var citizen:citizens()) citizen.setRationLimit(autonomous ? 2 : Integer.MAX_VALUE);
+    }
     private final Set<Long> forcedChunkKeys;
     private final Set<BlockPos> roadRepairPositions;
     private final com.hkin.exiledsettlement.building.MobRecoveryState mobRecovery = new com.hkin.exiledsettlement.building.MobRecoveryState();
@@ -152,7 +199,9 @@ public final class SettlementRecord {
         this.ownerId = ownerId;
         this.memberIds = memberIds;
         this.active = active;
-        this.boundaryRadiusChunks = Math.max(boundaryRadiusChunks, level.boundaryRadiusChunks());
+        // Saved territory is authoritative until all neighboring records have
+        // loaded and the data owner has checked expansion conflicts.
+        this.boundaryRadiusChunks = Math.max(1, boundaryRadiusChunks);
         this.citizens = citizens;
         this.buildings = buildings;
         this.blueprints = blueprints;
@@ -209,6 +258,10 @@ public final class SettlementRecord {
     public int boundaryRadiusChunks() {
         return boundaryRadiusChunks;
     }
+    boolean expandBoundaryTo(int radius){
+        if(radius<=boundaryRadiusChunks)return false;
+        boundaryRadiusChunks=radius;return true;
+    }
 
     public SettlementLevel level() {
         return level;
@@ -257,12 +310,7 @@ public final class SettlementRecord {
     }
 
     public int housingCapacity() {
-        return buildings.values().stream()
-                .filter(BuildingRecord::active)
-                .filter(BuildingRecord::operational)
-                .filter(building -> building.type().isHouse())
-                .mapToInt(BuildingRecord::capacity)
-                .sum();
+        return availableHouses().stream().mapToInt(h->Math.min(h.capacity(),h.servicePositions().size())).sum();
     }
 
     public boolean upgradeLevel() {
@@ -274,10 +322,10 @@ public final class SettlementRecord {
     }
 
     public CitizenRecord addMigrant() {
-        int sequence = citizens.size() + 1;
         UUID citizenId = UUID.randomUUID();
         CitizenRecord citizen = new CitizenRecord(citizenId, CommunityContent.newName(citizenId, citizens.values()),
-                corePosition.offset(1 + sequence % 3, 0, 1 + sequence % 2));
+                corePosition);
+        citizen.requestArrivalPosition();
         citizen.life().ageDays = CommunityContent.adulthoodDays;
         citizens.put(citizen.id(), citizen);
         professionTargets.put(CitizenProfession.WORKER,
@@ -519,7 +567,9 @@ public final class SettlementRecord {
     }
 
     public boolean removeBlueprint(UUID blueprintId) {
-        if (blueprints.remove(blueprintId) == null) return false;
+        var removed=blueprints.remove(blueprintId);
+        if (removed == null) return false;
+        releaseConstructionStock(removed);
         if(formalBlueprintIndex.remove(blueprintId)!=null)formalBlueprintDirty=true;
         citizens.values().forEach(citizen -> {
             if (blueprintId.equals(citizen.preferredWorksiteId())) citizen.setPreferredWorksite(null);
@@ -635,6 +685,10 @@ public final class SettlementRecord {
 
     public boolean isOwner(UUID playerId) {
         return ownerId.equals(playerId);
+    }
+
+    public Set<UUID> memberIds() {
+        return Collections.unmodifiableSet(memberIds);
     }
 
     public boolean isMember(UUID playerId) {
@@ -762,13 +816,28 @@ public final class SettlementRecord {
         return changed;
     }
 
+    /** Uses the same ordering as refreshHousingAssignments. Do not promise
+     * a new bed until all existing residents have a real one. */
+    @Nullable BlockPos nextMigrantBed(){
+        var houses=availableHouses();
+        var available=new LinkedHashMap<BlockPos,UUID>();
+        for(var house:houses)
+            for(var bed:house.servicePositions().stream().limit(house.capacity()).toList()){
+                if(available.putIfAbsent(bed,house.id())!=null)return null;
+            }
+        for(var resident:citizens.values())if(resident.alive()){
+            if(resident.bedPosition()==null || resident.homeBuildingId()==null
+                    || !available.remove(resident.bedPosition(),resident.homeBuildingId()))return null;
+        }
+        if(!available.isEmpty())return available.firstEntry().getKey();
+        return null;
+    }
+    private List<BuildingRecord> availableHouses(){
+        return buildings.values().stream().filter(BuildingRecord::active)
+                .filter(b->b.type().isHouse() && b.operational() && !b.demolitionQueued() && b.capacity()>0).toList();
+    }
     public boolean refreshHousingAssignments() {
-        List<BuildingRecord> houses = buildings.values().stream()
-                .filter(BuildingRecord::active)
-                .filter(building -> building.type().isHouse())
-                .filter(BuildingRecord::operational)
-                .filter(building -> building.capacity() > 0)
-                .toList();
+        List<BuildingRecord> houses = availableHouses();
         Map<UUID, List<BlockPos>> availableBeds = new LinkedHashMap<>();
         for (BuildingRecord house : houses) {
             availableBeds.put(house.id(), new ArrayList<>(house.servicePositions().stream()
@@ -820,11 +889,7 @@ public final class SettlementRecord {
 
     public int optimizeHousingAssignments() {
         List<BedSlot> beds = new ArrayList<>();
-        buildings.values().stream()
-                .filter(BuildingRecord::active)
-                .filter(BuildingRecord::operational)
-                .filter(building -> building.type().isHouse())
-                .forEach(house -> house.servicePositions().stream().limit(house.capacity())
+        availableHouses().forEach(house -> house.servicePositions().stream().limit(house.capacity())
                         .forEach(position -> beds.add(new BedSlot(house.id(), position))));
         int changed = 0;
         for (CitizenRecord citizen : citizens.values().stream().filter(CitizenRecord::alive).toList()) {
@@ -854,6 +919,10 @@ public final class SettlementRecord {
     }
 
     public CompoundTag save(HolderLookup.Provider registries) {
+        return save(registries, false);
+    }
+
+    CompoundTag save(HolderLookup.Provider registries, boolean fileSnapshot) {
         CompoundTag tag = new CompoundTag();
         tag.putString(ID_TAG, id.toString());
         tag.putString(NAME_TAG, name);
@@ -877,16 +946,27 @@ public final class SettlementRecord {
         tag.putLong(APPOINTMENT_PRODUCTION_DAY_TAG, appointmentProductionDay);
         tag.put(MERCHANT_STATE_TAG, merchantState.save());
         tag.put("Community", community.save());
+        construction.save(tag);
+        resources.save(tag);
+        if (ledger.ticks()>0 || ledger.events()>0) tag.put("TownLedger",ledger.save());
         tag.put("Guardians", guardians.save());
         tag.put("Pets", pets.save());
-        tag.put("Terrain",terrain.save());
+        tag.put("Terrain",terrain.save(fileSnapshot));
         tag.put("Decorations", decorations.save());
         tag.put("AutoRoads", autoRoads.save());
-        tag.put("MobRecovery", mobRecovery.save());
+        if (natural) tag.putBoolean("NaturalSettlement", true);
+        if (autonomous) tag.putBoolean("Autonomous", true);
+        if (nextAutoRecruitment > 0) tag.putLong("NextAutoRecruitment",nextAutoRecruitment);
+        tag.put("MobRecovery", fileSnapshot ? mobRecovery.freezeForDisk() : mobRecovery.save());
 
         ListTag membersTag = new ListTag();
         memberIds.forEach(memberId -> membersTag.add(StringTag.valueOf(memberId.toString())));
         tag.put(MEMBERS_TAG, membersTag);
+        if (!unparsedMembers.isEmpty()) {
+            var retained = new ListTag();
+            unparsedMembers.forEach(value -> retained.add(StringTag.valueOf(value)));
+            tag.put("UnparsedMembers", retained);
+        }
 
         ListTag citizensTag = new ListTag();
         citizens.values().forEach(citizen -> citizensTag.add(citizen.save(registries)));
@@ -897,8 +977,15 @@ public final class SettlementRecord {
         tag.put(BUILDINGS_TAG, buildingsTag);
 
         ListTag blueprintsTag = new ListTag();
-        blueprints.values().forEach(blueprint -> blueprintsTag.add(blueprint.save()));
+        for (var blueprint : blueprints.values()) {
+            blueprintsTag.add(fileSnapshot ? blueprint.save(terrain::freezeProjectForDisk) : blueprint.save());
+        }
         tag.put(BLUEPRINTS_TAG, blueprintsTag);
+        if (!constructionRefunds.isEmpty()) {
+            var returns=new ListTag();
+            constructionRefunds.forEach(stock -> returns.add(stock.save()));
+            tag.put("ConstructionRefunds",returns);
+        }
         CompoundTag targetsTag = new CompoundTag();
         for (CitizenProfession profession : CitizenProfession.values()) {
             targetsTag.putInt(profession.serializedName(), professionTarget(profession));
@@ -910,9 +997,22 @@ public final class SettlementRecord {
 
     public static SettlementRecord load(CompoundTag tag, HolderLookup.Provider registries) {
         Set<UUID> members = new LinkedHashSet<>();
+        List<String> unparsed = new ArrayList<>();
+        if (tag.contains(MEMBERS_TAG) && (!(tag.get(MEMBERS_TAG) instanceof ListTag list)
+                || !list.isEmpty() && list.getElementType() != Tag.TAG_STRING)) {
+            throw new IllegalArgumentException("Unreadable settlement member list");
+        }
+        for (Tag value : tag.getList("UnparsedMembers", Tag.TAG_STRING)) unparsed.add(value.getAsString());
         ListTag membersTag = tag.getList(MEMBERS_TAG, Tag.TAG_STRING);
         for (int i = 0; i < membersTag.size(); i++) {
-            members.add(UUID.fromString(membersTag.getString(i)));
+            String value = membersTag.getString(i);
+            try {
+                members.add(UUID.fromString(value));
+            } catch (IllegalArgumentException invalidMember) {
+                unparsed.add(value);
+                com.hkin.exiledsettlement.ExiledSettlementMod.LOGGER.warn(
+                        "Preserved invalid member UUID at index {} in settlement {}.", i, tag.getString(ID_TAG));
+            }
         }
 
         Map<UUID, CitizenRecord> citizens = new LinkedHashMap<>();
@@ -976,7 +1076,10 @@ public final class SettlementRecord {
                 UUID.fromString(tag.getString(OWNER_TAG)),
                 members,
                 tag.getBoolean(ACTIVE_TAG),
-                Math.max(1, tag.getInt(BOUNDARY_RADIUS_TAG)),
+                tag.contains(BOUNDARY_RADIUS_TAG) ? Math.max(1, tag.getInt(BOUNDARY_RADIUS_TAG))
+                        // Historic records without a radius used the old 2..6
+                        // tier defaults. The data owner validates any expansion.
+                        : 2+SettlementLevel.fromSerializedName(tag.getString(LEVEL_TAG)).ordinal(),
                 citizens,
                 buildings,
                 blueprints,
@@ -1001,8 +1104,11 @@ public final class SettlementRecord {
                 , tag.contains(APPOINTMENT_PRODUCTION_DAY_TAG) ? tag.getLong(APPOINTMENT_PRODUCTION_DAY_TAG) : -1L
         );
         loaded.migrateLegacyWorkerTargets();
+        loaded.unparsedMembers.addAll(unparsed);
         loaded.dailyWarehouseLedger().load(tag.getCompound("DailyWarehouseLedger"));
         loaded.community.load(tag.getCompound("Community"));
+        loaded.ledger.load(tag.getCompound("TownLedger"));
+        loaded.construction.load(tag);
         if (tag.contains("Guardians", Tag.TAG_COMPOUND)) loaded.guardians.load(tag.getCompound("Guardians"));
         else loaded.guardians.enabled = false;
         if (tag.contains("Pets", Tag.TAG_COMPOUND)) loaded.pets.load(tag.getCompound("Pets"));
@@ -1014,9 +1120,19 @@ public final class SettlementRecord {
         }
         loaded.decorations.load(tag.getCompound("Decorations"));
         loaded.autoRoads.load(tag.getCompound("AutoRoads"));
+        loaded.natural = tag.getBoolean("NaturalSettlement");
+        loaded.resources.restore(tag,loaded);
+        loaded.setAutonomous(tag.getBoolean("Autonomous"));
+        loaded.nextAutoRecruitment = tag.getLong("NextAutoRecruitment");
         loaded.mobRecovery.load(tag.getCompound("MobRecovery"));
         if (tag.contains(MERCHANT_STATE_TAG, Tag.TAG_COMPOUND)) {
             loaded.merchantState.load(tag.getCompound(MERCHANT_STATE_TAG));
+        }
+        var returns=tag.getList("ConstructionRefunds",Tag.TAG_COMPOUND);
+        for (int i=0;i<returns.size();i++) {
+            var stock=new com.hkin.exiledsettlement.blueprint.SiteStock();
+            stock.load(returns.getCompound(i));
+            loaded.constructionRefunds.add(stock);
         }
         return loaded;
     }

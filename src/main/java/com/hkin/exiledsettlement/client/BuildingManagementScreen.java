@@ -1,6 +1,7 @@
 package com.hkin.exiledsettlement.client;
 
 import com.hkin.exiledsettlement.building.BuildingType;
+import com.hkin.exiledsettlement.settlement.SettlementInventoryLedgerService.Place;
 import com.hkin.exiledsettlement.building.WorksiteAssignmentMode;
 import com.hkin.exiledsettlement.building.WarehouseCategory;
 import com.hkin.exiledsettlement.building.BuildingProductionService;
@@ -24,7 +25,7 @@ import net.minecraft.world.item.Items;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.jetbrains.annotations.Nullable;
 
-public final class BuildingManagementScreen extends Screen {
+public final class BuildingManagementScreen extends SettlementPanel {
     private static final int WIDTH = 380;
     private static final int HEIGHT = 322;
     private static final int PAGE_SIZE = 5;
@@ -34,6 +35,7 @@ public final class BuildingManagementScreen extends Screen {
     @Nullable
     private final Screen parent;
     private int inventoryPage;
+    private int shortageIndex;
     private int personnelPage;
     private int snapshotTicks;
     private boolean warehousePersonnelView;
@@ -80,8 +82,10 @@ public final class BuildingManagementScreen extends Screen {
             return;
         }
         ClientPlacementController.updateManagedBuilding(payload.building());
-        Screen parent = minecraft.screen instanceof SettlementCoreScreen ? null : minecraft.screen;
-        minecraft.setScreen(new BuildingManagementScreen(payload, parent));
+        Screen parent = minecraft.screen;
+        var next = new BuildingManagementScreen(payload, parent);
+        if(parent instanceof SettlementCoreScreen) minecraft.pushGuiLayer(next);
+        else minecraft.setScreen(next);
     }
 
     @Override
@@ -103,8 +107,8 @@ public final class BuildingManagementScreen extends Screen {
     @Override
     protected void rebuildWidgets() {
         clearWidgets();
-        int left = width / 2 - WIDTH / 2;
-        int top = height / 2 - HEIGHT / 2;
+        int left = viewWidth() / 2 - WIDTH / 2;
+        int top = viewHeight() / 2 - HEIGHT / 2;
         nameField = null;
         brewTargetField = null;
         if (!payload.building().blueprint() && editingName) {
@@ -132,15 +136,28 @@ public final class BuildingManagementScreen extends Screen {
                 && payload.building().status() != com.hkin.exiledsettlement.building.BuildingStatus.CANCELLATION_QUEUED) {
             addRenderableWidget(Button.builder(
                     Component.translatable("gui.exiledsettlement.building_management.cancel_construction"),
-                    button -> send(BuildingActionPayload.Action.CANCEL_CONSTRUCTION, 0, air()))
-                    .bounds(left + 140, top + 72, 100, 20)
+                    button -> SettlementConfirm.ask("终止施工", Component.literal(displayName()+" · "+payload.building().position().toShortString()+"\n"+
+                            (fortification()?"相邻墙段仍在使用的交汇部分会保留。":"未用建材退回仓库，居民清理已施工部分。")),
+                            () -> send(BuildingActionPayload.Action.CANCEL_CONSTRUCTION, 0, air())))
+                    .bounds(left + 276, top + 72, 84, 20)
                     .tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.translatable(
                             "gui.exiledsettlement.building_management.cancel_cleanup_hint"))).build());
         } else if (!payload.building().blueprint() && !payload.building().demolitionQueued()
                 && payload.building().type() != BuildingType.WAGON) {
-            addRenderableWidget(Button.builder(Component.translatable("gui.exiledsettlement.building_management.demolish"),
-                    button -> send(BuildingActionPayload.Action.QUEUE_DEMOLITION, 0, air()))
+            addRenderableWidget(Button.builder(fortification()?Component.literal("拆除此墙段"):Component.translatable("gui.exiledsettlement.building_management.demolish"),
+                    button -> SettlementConfirm.ask("安排拆除", Component.literal(displayName()+" · "+payload.building().position().toShortString()+"\n"+
+                            (fortification()?"相邻墙段仍在使用的交汇部分会保留。":"居民将拆除这座建筑。")),
+                            () -> send(BuildingActionPayload.Action.QUEUE_DEMOLITION, 0, air())))
                     .bounds(left + 276, top + 72, 84, 20).build());
+        }
+        if(fortification()){
+            if(worksiteTaskMode())addWorksitePriorityWidgets(left,top);
+            else addRenderableWidget(Button.builder(Component.literal("检查并安排维修"),
+                    button->send(BuildingActionPayload.Action.INSPECT_FORTIFICATION,0,air()))
+                    .bounds(left+120,top+212,140,20).build());
+            addRenderableWidget(Button.builder(Component.translatable("gui.exiledsettlement.core.close"),button->onClose())
+                    .bounds(left+150,top+HEIGHT-27,80,18).build());
+            return;
         }
         boolean warehouse = !payload.building().blueprint() && (payload.building().type().isStorage() || payload.building().type()==BuildingType.MINE);
         if (warehouse) {
@@ -148,7 +165,7 @@ public final class BuildingManagementScreen extends Screen {
             if (warehousePersonnelView) addWarehouseStaffingWidgets(left, top);
             else addWarehouseWidgets(left, top);
         }
-        if (!payload.building().blueprint() && payload.building().type() == BuildingType.TOWN_HALL) {
+        if (townLedger()) {
             addLedgerWidgets(left, top);
         }
         if (!payload.building().blueprint() && (payload.building().type() == BuildingType.FARM_FIELD
@@ -167,7 +184,7 @@ public final class BuildingManagementScreen extends Screen {
         }
         if (worksiteTaskMode()) {
             addWorksitePriorityWidgets(left, top);
-        } else if (!payload.building().blueprint() && !warehouse) {
+        } else if (!payload.building().blueprint() && !warehouse && !townLedger()) {
             addStaffingWidgets(left, top);
         }
         addRenderableWidget(Button.builder(Component.translatable("gui.exiledsettlement.core.close"), button -> onClose())
@@ -175,6 +192,23 @@ public final class BuildingManagementScreen extends Screen {
     }
 
     private void addWorksitePriorityWidgets(int left, int top) {
+        if(!fortification() && payload.building().blueprint() && !payload.inventory().isEmpty()){
+            addRenderableWidget(Button.builder(Component.literal("查询缺料库存"),b->{
+                int i=Math.min(shortageIndex,payload.inventory().size()-1);
+                minecraft.pushGuiLayer(new WarehouseManagementScreen(this,payload.corePosition(),
+                        payload.inventory().get(i).itemId().toString()));
+            }).bounds(left+20,top+72,108,20).build());
+        }
+        if (payload.building().blueprint() && payload.inventory().size() > 1) {
+            shortageIndex = Math.min(shortageIndex, payload.inventory().size() - 1);
+            Component page = Component.translatable("gui.exiledsettlement.building_management.shortage_page",
+                    shortageLabel(shortageIndex), shortageIndex + 1, payload.inventory().size());
+            addRenderableWidget(Button.builder(page, button -> {
+                shortageIndex = (shortageIndex + 1) % payload.inventory().size();
+                rebuildWidgets();
+            }).bounds(left + 20, top + (fortification() ? 178 : 137), 220, 18)
+                    .tooltip(net.minecraft.client.gui.components.Tooltip.create(page)).build());
+        }
         WorksiteAssignmentMode nextMode = payload.building().worksiteAssignmentMode()
                 == WorksiteAssignmentMode.AUTO ? WorksiteAssignmentMode.MANUAL : WorksiteAssignmentMode.AUTO;
         addRenderableWidget(Button.builder(Component.translatable(
@@ -182,7 +216,7 @@ public final class BuildingManagementScreen extends Screen {
                                 ? "gui.exiledsettlement.building_management.worksite_mode_auto"
                                 : "gui.exiledsettlement.building_management.worksite_mode_manual"),
                 ignored -> send(BuildingActionPayload.Action.SET_WORKSITE_MODE, nextMode.ordinal(), air()))
-                .bounds(left + 252, top + (payload.building().blueprint() ? 137 : 88), 108, 18).build());
+                .bounds(left + 252, top + (fortification()?178:payload.building().blueprint() ? 137 : 88), 108, 18).build());
         int pageSize = personnelPageSize();
         int start = personnelPage * pageSize;
         int end = Math.min(payload.personnel().size(), start + pageSize);
@@ -217,7 +251,7 @@ public final class BuildingManagementScreen extends Screen {
     private void addProductionWidgets(int left, int top) {
         if (payload.building().type() == BuildingType.CHURCH) {
             addRenderableWidget(Button.builder(Component.translatable("gui.exiledsettlement.brewing.choose"),
-                    button -> minecraft.setScreen(new BrewingProductScreen(this, payload.building().productionId(),
+                    button -> minecraft.pushGuiLayer(new BrewingProductScreen(this, payload.building().productionId(),
                             id -> send(BuildingActionPayload.Action.SET_PRODUCTION, 0, id))))
                     .bounds(left + 20, top + 122, 110, 20).build());
             brewTargetField = new EditBox(font, left + 138, top + 151, 48, 20,
@@ -245,7 +279,7 @@ public final class BuildingManagementScreen extends Screen {
         if(payload.building().type()==BuildingType.BRICK_KILN) {
             var recipe=com.hkin.exiledsettlement.building.KilnRecipes.forOutput(BuiltInRegistries.ITEM.get(payload.building().productionId()));
             addRenderableWidget(Button.builder(Component.translatable("gui.exiledsettlement.kiln.choose"),
-                    b -> minecraft.setScreen(new KilnProductScreen(this,payload.building().productionId(),id -> send(BuildingActionPayload.Action.SET_PRODUCTION,0,id))))
+                    b -> minecraft.pushGuiLayer(new KilnProductScreen(this,payload.building().productionId(),id -> send(BuildingActionPayload.Action.SET_PRODUCTION,0,id))))
                     .bounds(left+58,top+137,112,20)
                     .tooltip(net.minecraft.client.gui.components.Tooltip.create(KilnProductScreen.details(recipe))).build());
             return;
@@ -341,7 +375,7 @@ public final class BuildingManagementScreen extends Screen {
         addLimitButtons(left, top, true, payload.toolStockLimit(), 91);
         addLimitButtons(left, top, false, payload.equipmentStockLimit(), 116);
         if(payload.building().type()==BuildingType.WAREHOUSE || payload.building().type()==BuildingType.MARKET) {
-            addRenderableWidget(Button.builder(Component.literal("统一库存与余量规则"),b->minecraft.setScreen(
+            addRenderableWidget(Button.builder(Component.literal("统一库存与余量规则"),b->minecraft.pushGuiLayer(
                     new WarehouseManagementScreen(this,payload.corePosition()))).bounds(left+20,top+143,340,20).build());
         } else for (WarehouseCategory category : WarehouseCategory.values()) {
             int x = left + 20 + category.ordinal() * 86;
@@ -459,17 +493,30 @@ public final class BuildingManagementScreen extends Screen {
     }
 
     @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        renderBackground(graphics, mouseX, mouseY, partialTick);
-        int left = width / 2 - WIDTH / 2;
-        int top = height / 2 - HEIGHT / 2;
+    protected void renderPanel(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+
+        int left = viewWidth() / 2 - WIDTH / 2;
+        int top = viewHeight() / 2 - HEIGHT / 2;
         graphics.fill(left, top, left + WIDTH, top + HEIGHT, 0xF2D8C79C);
         graphics.renderOutline(left, top, WIDTH, HEIGHT, 0xFF4A321E);
         graphics.fill(left + 1, top + 1, left + WIDTH - 1, top + 35, 0xFF6A472A);
-        super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(font, Component.literal(displayName()), width / 2, top + 12, 0xFFF8E8C8);
+        drawWidgets(graphics, mouseX, mouseY, partialTick);
+        SettlementStyle.heading(graphics,font,displayName(),viewWidth()/2,top+10,WIDTH-24);
+        if (payload.building().blueprint() && payload.inventory().size() == 1) {
+            Component line = shortageLabel(0);
+            int y = top + (fortification() ? 183 : 142);
+            graphics.drawString(font, font.plainSubstrByWidth(line.getString(), 220), left + 20, y, 0xFFA13A2A, false);
+            if (mouseX >= left + 20 && mouseX < left + 240 && mouseY >= y && mouseY < y + 10)
+                graphics.renderTooltip(font, line, mouseX, mouseY);
+        }
+        if(fortification()){
+            renderFortification(graphics,left,top);
+            return;
+        }
+        if(payload.building().blueprint())
+            graphics.drawString(font,payload.building().position().toShortString(),left+20,top+51,SettlementStyle.SUB,false);
         int typeStatusY = payload.building().blueprint() ? top + 51 : top + 73;
-        if (!displayName().equals(Component.translatable(payload.building().displayTypeKey()).getString()))
+        if (!payload.building().blueprint() && !displayName().equals(Component.translatable(payload.building().displayTypeKey()).getString()))
             graphics.drawString(font, Component.translatable(payload.building().displayTypeKey()),
                 left + 20, typeStatusY, 0xFF2C2118, false);
         graphics.drawString(font, Component.translatable(payload.building().status().translationKey()),
@@ -479,20 +526,25 @@ public final class BuildingManagementScreen extends Screen {
             if (editingName) graphics.drawString(font, Component.translatable("gui.exiledsettlement.core.building_name"),
                     left + 20, top + 51, 0xFF665647, false);
         } else {
-            graphics.drawCenteredString(font, Component.translatable(
+            SettlementStyle.centered(graphics,font, Component.translatable(
                             "gui.exiledsettlement.building_management.construction_progress",
                             payload.building().constructionProgress(), payload.building().constructionTotal()),
-                    width / 2, top + 108, 0xFF2C2118);
-            graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.ui.construction_details"),
-                    width / 2, top + 124, 0xFF665647);
+                    viewWidth() / 2, top + 108, 0xFF2C2118);
+            SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.ui.construction_details"),
+                    viewWidth() / 2, top + 124, 0xFF665647);
         }
         boolean warehouse = !payload.building().blueprint() && (payload.building().type().isStorage() || payload.building().type()==BuildingType.MINE);
         if (warehouse) {
             if (warehousePersonnelView) renderWarehouseStaffing(graphics, left, top);
             else renderWarehouse(graphics, left, top);
+            if(payload.building().type()==BuildingType.MINE){int y=top+164;
+                for(String line:payload.fortificationSummary().split("\n")){
+                    graphics.drawString(font,Component.literal(font.plainSubstrByWidth(line,WIDTH-40)),left+20,y,0xFF665647,false);y+=13;
+                }
+            }
         }
-        if (!payload.building().blueprint() && payload.building().type() == BuildingType.TOWN_HALL) {
-            renderTownHallLedger(graphics, left, top);
+        if (townLedger()) {
+            renderTownHallLedger(graphics,left,top,mouseX,mouseY);
         }
         if (!payload.building().blueprint() && (payload.building().type() == BuildingType.FARM_FIELD
                 || payload.building().type() == BuildingType.MELON_FIELD
@@ -502,12 +554,25 @@ public final class BuildingManagementScreen extends Screen {
             renderProduction(graphics, left, top);
         }
         if (worksiteTaskMode()) renderWorksitePriority(graphics, left, top);
-        else if (!payload.building().blueprint() && !warehouse) renderStaffing(graphics, left, top);
+        else if (!payload.building().blueprint() && !warehouse && !townLedger()) renderStaffing(graphics, left, top);
         renderDetailTooltip(graphics, mouseX, mouseY, left, top);
+    }
+
+    private Component shortageLabel(int index) {
+        var entry = payload.inventory().get(index);
+        var item = BuiltInRegistries.ITEM.get(entry.itemId());
+        var name = item == net.minecraft.world.item.Items.OAK_LOG ? Component.literal("任意原木")
+                : item == net.minecraft.world.item.Items.OAK_PLANKS ? Component.literal("木板（原木可制）")
+                : item == net.minecraft.world.item.Items.COBBLESTONE ? Component.literal("圆石类")
+                : Component.translatable(item.getDescriptionId());
+        return Component.translatable("gui.exiledsettlement.building_management.shortage_item", name, entry.count());
     }
 
     private void renderDetailTooltip(GuiGraphics graphics, int mouseX, int mouseY, int left, int top) {
         if (mouseX < left + 20 || mouseX >= left + WIDTH - 20) return;
+        if(payload.building().type()==BuildingType.MINE && mouseY>=top+162 && mouseY<top+190 && !payload.fortificationSummary().isEmpty()){
+            graphics.renderComponentTooltip(font,java.util.Arrays.stream(payload.fortificationSummary().split("\n")).map(Component::literal).map(c->(Component)c).toList(),mouseX,mouseY);return;
+        }
         if (!payload.building().blueprint() && payload.building().type() == BuildingType.CHURCH) {
             if (mouseX >= left + 138 && mouseY >= top + 121 && mouseY < top + 144) {
                 graphics.renderTooltip(font, BrewingRecipes.stack(payload.building().productionId()), mouseX, mouseY);
@@ -539,8 +604,8 @@ public final class BuildingManagementScreen extends Screen {
     }
 
     private void renderWorksitePriority(GuiGraphics graphics, int left, int top) {
-        graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.ui.worksite_workers", payload.building().assignedWorkers()),
-                width / 2, top + (payload.building().blueprint() ? 158 : 112), 0xFF2C2118);
+        SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.ui.worksite_workers", payload.building().assignedWorkers()),
+                viewWidth() / 2, top + (fortification()?204:payload.building().blueprint() ? 158 : 112), 0xFF2C2118);
         int pageSize = personnelPageSize();
         int start = personnelPage * pageSize;
         int end = Math.min(payload.personnel().size(), start + pageSize);
@@ -565,6 +630,7 @@ public final class BuildingManagementScreen extends Screen {
     }
 
     private int personnelPageSize() {
+        if(fortification())return 2;
         if (worksiteTaskMode()) return payload.building().blueprint() ? 4 : 5;
         if (payload.building().type() == BuildingType.CHURCH) return 2;
         return payload.building().type() == BuildingType.FARM_FIELD
@@ -575,28 +641,49 @@ public final class BuildingManagementScreen extends Screen {
     }
 
     private int worksiteRowStart() {
+        if(fortification())return 222;
         return payload.building().blueprint() ? 174 : 137;
+    }
+
+    private boolean fortification(){return payload.building().type()==BuildingType.CITY_WALL;}
+    private void renderFortification(GuiGraphics graphics,int left,int top){
+        graphics.drawString(font,Component.literal(payload.building().type()==BuildingType.CITY_GATE?"城门管理":"墙段管理"),left+20,top+73,0xFF2C2118,false);
+        graphics.drawString(font,Component.translatable(payload.building().status().translationKey()),left+120,top+73,
+                payload.building().operational()?0xFF287A31:0xFFA13A2A,false);
+        if(editingName)graphics.drawString(font,Component.literal("墙段名称"),left+20,top+51,0xFF665647,false);
+        String summary=payload.fortificationSummary().isEmpty()?"正在读取城防资料…":payload.fortificationSummary();
+        int y=top+102;for(String line:summary.split("\n")){
+            graphics.drawString(font,Component.literal(line),left+20,y,0xFF2C2118,false);y+=14;
+        }
+        if(payload.building().blueprint())graphics.drawString(font,Component.translatable(
+                "gui.exiledsettlement.building_management.construction_progress",payload.building().constructionProgress(),payload.building().constructionTotal()),left+20,top+164,0xFF2C2118,false);
+        else graphics.drawString(font,Component.literal("待维修 "+payload.building().repairCount()+" 处 · 维修用料直接扣仓"),left+20,top+164,0xFF665647,false);
+        if(worksiteTaskMode())renderWorksitePriority(graphics,left,top);
+        else{
+            graphics.drawString(font,Component.literal("维修消耗实际材料；拆段只回收本段独有部分。"),left+20,top+186,0xFF665647,false);
+            graphics.drawString(font,Component.literal("交汇处会保留给仍在使用的相邻墙段。"),left+20,top+252,0xFF665647,false);
+        }
     }
 
     private void renderStaffing(GuiGraphics graphics, int left, int top) {
         if (payload.building().staffingProfessionOrdinal() < 0) {
-            graphics.drawCenteredString(font, Component.translatable(
+            SettlementStyle.centered(graphics,font, Component.translatable(
                             "gui.exiledsettlement.building_management.staffing_not_connected"),
-                    width / 2, top + 121, 0xFF8A5B16);
+                    viewWidth() / 2, top + 121, 0xFF8A5B16);
             return;
         }
-        graphics.drawCenteredString(font, Component.translatable(
+        SettlementStyle.centered(graphics,font, Component.translatable(
                         "gui.exiledsettlement.building_management.staffing_numbers",
                         payload.building().assignedWorkers(),
                         payload.building().capacity()),
-                width / 2, top + 102, 0xFF2C2118);
+                viewWidth() / 2, top + 102, 0xFF2C2118);
         boolean productionArea = payload.building().type() == BuildingType.FARM_FIELD
                 || payload.building().type() == BuildingType.MELON_FIELD
                 || payload.building().type() == BuildingType.CHURCH
                 || payload.building().type() == BuildingType.BRICK_KILN
                 || payload.building().type() == BuildingType.PASTURE_AREA;
-        graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.ui.personnel_details"),
-                width / 2, top + (payload.building().type() == BuildingType.CHURCH ? 199 : productionArea ? 185 : 124), 0xFF2C2118);
+        SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.ui.personnel_details"),
+                viewWidth() / 2, top + (payload.building().type() == BuildingType.CHURCH ? 199 : productionArea ? 185 : 124), 0xFF2C2118);
         int rowStart = payload.building().type() == BuildingType.CHURCH ? 216 : payload.building().type() == BuildingType.FARM_FIELD
                 || payload.building().type() == BuildingType.MELON_FIELD
                 || payload.building().type() == BuildingType.CHURCH
@@ -634,15 +721,15 @@ public final class BuildingManagementScreen extends Screen {
                     payload.building().productionId()).getString(), 196), left + 163, top + 128, 0xFF2C2118, false);
             graphics.drawString(font, Component.translatable("gui.exiledsettlement.brewing.target"),
                     left + 20, top + 157, 0xFF665647, false);
-            graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.brewing.stock",
+            SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.brewing.stock",
                             payload.building().productionCount(), payload.building().productionCapacity()),
-                    width / 2, top + 179, 0xFF665647);
+                    viewWidth() / 2, top + 179, 0xFF665647);
             return;
         }
         ItemStack icon = new ItemStack(BuildingProductionService.displayItem(type, payload.building().productionId()));
-        graphics.drawCenteredString(font, Component.translatable((type == BuildingType.FARM_FIELD || type == BuildingType.MELON_FIELD)
+        SettlementStyle.centered(graphics,font, Component.translatable((type == BuildingType.FARM_FIELD || type == BuildingType.MELON_FIELD)
                         ? "gui.exiledsettlement.production.crop" : type == BuildingType.BRICK_KILN ? "gui.exiledsettlement.production.building_material" : type == BuildingType.MINE ? "gui.exiledsettlement.production.mineral" : "gui.exiledsettlement.production.animal"),
-                width / 2, top + 123, 0xFF665647);
+                viewWidth() / 2, top + 123, 0xFF665647);
         graphics.renderItem(icon, left + 181, top + 135);
         Component productionName = type == BuildingType.MELON_FIELD
                 ? Component.translatable("gui.exiledsettlement.production." + (payload.building().productionId().equals(BuildingProductionService.MIXED_MELONS)
@@ -653,7 +740,7 @@ public final class BuildingManagementScreen extends Screen {
                 : BuildingProductionService.animal(payload.building().productionId()) == null
                 ? icon.getHoverName()
                 : BuildingProductionService.animal(payload.building().productionId()).getDescription();
-        graphics.drawCenteredString(font, productionName, width / 2, top + 160, 0xFF2C2118);
+        SettlementStyle.centered(graphics,font, productionName, viewWidth() / 2, top + 160, 0xFF2C2118);
         net.minecraft.network.chat.MutableComponent detail = Component.empty();
         if (type == BuildingType.BRICK_KILN) detail.append(Component.translatable("gui.exiledsettlement.kiln.target"));
         if (type == BuildingType.PASTURE_AREA) detail.append(Component.translatable(
@@ -664,7 +751,7 @@ public final class BuildingManagementScreen extends Screen {
             detail.append(Component.translatable("gui.exiledsettlement.production.repairs",
                     payload.building().repairCount()));
         }
-        graphics.drawCenteredString(font, detail, width / 2, top + 173,
+        SettlementStyle.centered(graphics,font, detail, viewWidth() / 2, top + 173,
                 payload.building().repairCount() > 0 ? 0xFFAA3333 : 0xFF287A31);
     }
 
@@ -675,7 +762,7 @@ public final class BuildingManagementScreen extends Screen {
                         ? com.hkin.exiledsettlement.building.WarehouseStock.CAPACITY : payload.building().capacity()),
                 left + 220, top + 73, 0xFF2C2118, false);
         if(payload.building().type()==BuildingType.MINE) {
-            graphics.drawCenteredString(font,Component.translatable("gui.exiledsettlement.mine.mixed"),width/2,top+143,0xFF665647);
+            SettlementStyle.centered(graphics,font,Component.translatable("gui.exiledsettlement.mine.mixed"),viewWidth()/2,top+143,0xFF665647);
         } else {
         graphics.drawString(font, Component.translatable("gui.exiledsettlement.warehouse.tool_limit",
                         payload.toolStockLimit()), left + 178, top + 97, 0xFF2C2118, false);
@@ -697,18 +784,18 @@ public final class BuildingManagementScreen extends Screen {
             graphics.drawString(font, Component.literal("× " + entry.count()), left + 232, y + 2, 0xFF287A31, false);
         }
         if (payload.inventory().isEmpty()) {
-            graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.warehouse.empty"),
-                    width / 2, top + 222, 0xFF665647);
+            SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.warehouse.empty"),
+                    viewWidth() / 2, top + 222, 0xFF665647);
         }
     }
 
     private void renderWarehouseStaffing(GuiGraphics graphics, int left, int top) {
-        graphics.drawCenteredString(font, Component.translatable(
+        SettlementStyle.centered(graphics,font, Component.translatable(
                         "gui.exiledsettlement.building_management.staffing_numbers",
                         payload.building().assignedWorkers(), payload.building().capacity()),
-                width / 2, top + 143, 0xFF2C2118);
-        graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.ui.personnel_details"),
-                width / 2, top + 197, 0xFF2C2118);
+                viewWidth() / 2, top + 143, 0xFF2C2118);
+        SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.ui.personnel_details"),
+                viewWidth() / 2, top + 197, 0xFF2C2118);
         int pageSize = 3;
         int start = personnelPage * pageSize;
         int end = Math.min(payload.personnel().size(), start + pageSize);
@@ -728,42 +815,69 @@ public final class BuildingManagementScreen extends Screen {
         }
     }
 
-    private void addLedgerWidgets(int left, int top) {
-        int pages = Math.max(1, (payload.inventory().size() + PAGE_SIZE - 1) / PAGE_SIZE);
-        if (pages <= 1) return;
-        addRenderableWidget(Button.builder(Component.literal("<"), ignored -> {
-            inventoryPage = Math.max(0, inventoryPage - 1); rebuildWidgets();
-        }).bounds(left + 248, top + 153, 24, 18).build());
-        addRenderableWidget(Button.builder(Component.literal(">"), ignored -> {
-            inventoryPage = Math.min(pages - 1, inventoryPage + 1); rebuildWidgets();
-        }).bounds(left + 276, top + 153, 24, 18).build());
+    private boolean townLedger() {
+        return !payload.building().blueprint() && !worksiteTaskMode()
+                && payload.building().type()==BuildingType.TOWN_HALL;
     }
-
-    private void renderTownHallLedger(GuiGraphics graphics, int left, int top) {
-        graphics.drawString(font, Component.translatable("gui.exiledsettlement.town_hall.ledger"),
-                left + 20, top + 96, 0xFF2C2118, false);
-        graphics.drawString(font, Component.translatable("gui.exiledsettlement.town_hall.columns"),
-                left + 178, top + 96, 0xFF665647, false);
-        int start = inventoryPage * PAGE_SIZE;
-        int end = Math.min(payload.inventory().size(), start + PAGE_SIZE);
-        for (int index = start; index < end; index++) {
-            var entry = payload.inventory().get(index);
-            int y = top + 112 + (index - start) * 22;
-            ItemStack stack = new ItemStack(BuiltInRegistries.ITEM.get(entry.itemId()));
-            graphics.renderItem(stack, left + 20, y - 2);
-            graphics.drawString(font, stack.getHoverName(), left + 44, y + 2, 0xFF2C2118, false);
-            graphics.drawString(font, Component.literal(entry.count() + " / +" + entry.produced() + " / -" + entry.consumed()),
-                    left + 220, y + 2, 0xFF287A31, false);
+    private int ledgerPages(){return Math.max(1,(payload.inventory().size()+PAGE_SIZE-1)/PAGE_SIZE);}
+    private void addLedgerWidgets(int left,int top) {
+        if(ledgerPages()<=1)return;
+        var previous=addRenderableWidget(Button.builder(Component.literal("<"), ignored -> {
+            inventoryPage=Math.max(0,inventoryPage-1);rebuildWidgets();
+        }).bounds(left+121,top+265,24,18).build());
+        var next=addRenderableWidget(Button.builder(Component.literal(">"), ignored -> {
+            inventoryPage=Math.min(ledgerPages()-1,inventoryPage+1);rebuildWidgets();
+        }).bounds(left+235,top+265,24,18).build());
+        previous.active=inventoryPage>0;
+        next.active=inventoryPage+1<ledgerPages();
+    }
+    private void right(GuiGraphics graphics,String text,int x,int y,int color){
+        graphics.drawString(font,text,x-font.width(text),y,color,false);
+    }
+    private void renderTownHallLedger(GuiGraphics g,int left,int top,int mouseX,int mouseY){
+        String base="gui.exiledsettlement.town_hall.";
+        g.drawString(font,Component.translatable(base+"ledger"),left+20,top+99,SettlementStyle.INK,false);
+        String[] labels={"public","carried","home","other"};
+        for(int i=0;i<labels.length;i++)
+            right(g,Component.translatable(base+labels[i]).getString(),left+192+56*i,top+99,SettlementStyle.SUB);
+        var details=new java.util.ArrayList<Component>();
+        int start=inventoryPage*PAGE_SIZE;
+        for(int index=start;index<Math.min(payload.inventory().size(),start+PAGE_SIZE);index++){
+            var entry=payload.inventory().get(index);
+            int y=top+118+(index-start)*22;
+            var stack=new ItemStack(BuiltInRegistries.ITEM.get(entry.itemId()));
+            boolean hover=mouseX>=left+15 && mouseX<=left+364 && mouseY>=y-4 && mouseY<y+16;
+            if(hover)g.fill(left+15,y-4,left+365,y+16,0x35FFFFFF);
+            g.renderItem(stack,left+20,y-2);
+            g.drawString(font,font.plainSubstrByWidth(stack.getHoverName().getString(),90),left+41,y+2,SettlementStyle.INK,false);
+            long sum=entry.places().values().stream().mapToLong(Integer::longValue).sum();
+            long carried=(long)entry.at(Place.BAG)+entry.at(Place.EQUIPMENT);
+            long[] amounts={entry.count(),carried,entry.at(Place.HOME),sum-entry.count()-carried-entry.at(Place.HOME)};
+            for(int i=0;i<amounts.length;i++){
+                String value=Long.toString(amounts[i]);
+                if(font.width(value)>52)value=amounts[i]/1000+"k";
+                right(g,value,left+192+56*i,y+2,i==0?0xFF266430:SettlementStyle.INK);
+            }
+            if(hover){
+                details.add(stack.getHoverName().copy().append("  × "+sum));
+                for(var place:Place.values())if(entry.at(place)>0)
+                    details.add(Component.translatable(place.key()).append("  "+entry.at(place)));
+            }
         }
-        if (payload.inventory().isEmpty()) {
-            graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.warehouse.empty"),
-                    width / 2, top + 135, 0xFF665647);
-        }
+        if(payload.inventory().isEmpty())
+            SettlementStyle.centered(g,font,Component.translatable("gui.exiledsettlement.warehouse.empty"),left+WIDTH/2,top+151,SettlementStyle.SUB);
+        g.drawString(font,Component.translatable(base+"columns"),left+20,top+232,SettlementStyle.SUB,false);
+        g.drawString(font,Component.translatable(base+"hint"),left+20,top+246,SettlementStyle.SUB,false);
+        if(ledgerPages()>1)SettlementStyle.centered(g,font,Component.literal((inventoryPage+1)+" / "+ledgerPages()),left+WIDTH/2,top+270,SettlementStyle.INK);
+        if(!details.isEmpty())g.renderComponentTooltip(font,details,mouseX,mouseY);
     }
 
     @Override
     public void onClose() {
-        Minecraft.getInstance().setScreen(parent);
+        if(parent instanceof SettlementCoreScreen core){
+            minecraft.popGuiLayer();
+            if(minecraft.screen==core)core.refreshProjects();
+        } else minecraft.setScreen(parent);
     }
 
     private String displayName() {
@@ -771,11 +885,10 @@ public final class BuildingManagementScreen extends Screen {
             Component name = payload.building().workKind().publicWorks() && !payload.building().name().isBlank()
                     ? Component.literal(payload.building().name())
                     : Component.translatable(payload.building().displayTypeKey());
-            return Component.translatable("gui.exiledsettlement.building_management.construction_name",
-                    name).getString();
+            return name.getString();
         }
         return payload.building().name().isBlank()
-                ? Component.translatable(payload.building().type().translationKey()).getString()
+                ? Component.translatable(payload.building().displayTypeKey()).getString()
                 : payload.building().name();
     }
 

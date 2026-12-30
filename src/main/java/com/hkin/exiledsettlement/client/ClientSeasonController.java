@@ -123,18 +123,21 @@ public final class ClientSeasonController {
                 || !SeasonClientConfig.HUD.get()) return;
         long time = SeasonCalendar.shiftedTime(game.level.getDayTime(), snapshot.offsetDays());
         String date = SeasonCalendar.date(time, snapshot.days());
-        String next = snapshot.cycling() ? SeasonCalendar.countdown(time, snapshot.days()) : "日夜循环已关闭 · 季节暂停";
+        long remaining=SeasonCalendar.remainingTicks(time,snapshot.days());
+        String next = !snapshot.cycling()?"季节暂停":remaining<=3*SeasonCalendar.DAY_TICKS?
+                "距"+SeasonCalendar.name(SeasonCalendar.season(time,snapshot.days())+1)+"季约 "+
+                ((remaining+SeasonCalendar.DAY_TICKS-1)/SeasonCalendar.DAY_TICKS)+" 天":"";
         int width = Math.max(game.font.width(date), game.font.width(next));
         var graphics = event.getGuiGraphics(); int x = graphics.guiWidth() - width - 10;
         boolean storm=snapshot.stormStart()>=0 && game.level.getGameTime()<snapshot.stormEnd() && game.level.isRaining();
         String weather=storm?(stormIntensity()>.05F?"暴风雪 · 强度 "+Math.round(stormIntensity()*100)+"%":"暴风雪将至 · 检查衣物与燃料"):"";
         if(storm){width=Math.max(width,game.font.width(weather));x=graphics.guiWidth()-width-10;}
-        graphics.fill(x - 4, 5, graphics.guiWidth() - 6, storm?43:31, 0xA8202B24);
+        graphics.fill(x - 4, 5, graphics.guiWidth() - 6, (next.isEmpty()?20:31)+(storm?12:0), 0xA8202B24);
         int color = switch (SeasonCalendar.season(time, snapshot.days())) {
             case 0 -> 0xFFB6E68A; case 1 -> 0xFF8EE6A3; case 2 -> 0xFFFFCF73; default -> 0xFFE1F1FF;
         };
         graphics.drawString(game.font, date, x, 9, color, true);
-        graphics.drawString(game.font, next, x, 20, 0xFFE5E5E5, true);
-        if(storm)graphics.drawString(game.font,weather,x,32,0xFFFFCD8D,true);
+        if(!next.isEmpty())graphics.drawString(game.font, next, x, 20, 0xFFE5E5E5, true);
+        if(storm)graphics.drawString(game.font,weather,x,next.isEmpty()?21:32,0xFFFFCD8D,true);
     }
 }

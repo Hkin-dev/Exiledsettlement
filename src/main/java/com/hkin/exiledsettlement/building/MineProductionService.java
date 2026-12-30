@@ -1,6 +1,7 @@
 package com.hkin.exiledsettlement.building;
 
 import net.minecraft.util.RandomSource;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.*;
 import java.util.*;
 
@@ -30,10 +31,25 @@ public final class MineProductionService {
             new Find(Items.AMETHYST_BLOCK,3,1), new Find(Items.RED_SAND,8,3),
             new Find(Items.SANDSTONE,16,3), new Find(Items.RED_SANDSTONE,8,3));
     private static final int WEIGHT = FINDS.stream().mapToInt(Find::weight).sum();
+    private static final int DRAWS=3;
+    private static final int MAX_YIELD=DRAWS*FINDS.stream().mapToInt(Find::maximum).max().orElseThrow();
+
+    /** Maintenance runs independently of mining and haulage. A full bin
+     * can still be emptied in the rest shift. */
+    public static boolean open(BuildingRecord mine) {
+        return mine!=null && mine.type()==BuildingType.MINE && mine.active() && mine.operational()
+                && !mine.demolitionQueued();
+    }
+
+    /** Same room for a complete draw in dispatch, hiring and on arrival.
+     * Bind first so a reloaded bin is measured from the stored stacks. */
+    public static boolean canExtract(ServerLevel level, BuildingRecord mine) {
+        return open(mine) && mine.warehouseStock().bind(level).room()>=MAX_YIELD;
+    }
     public static boolean isOutput(ItemStack stack) { return FINDS.stream().anyMatch(f -> stack.is(f.item)); }
     public static List<ItemStack> roll(RandomSource random) {
         Map<Item,Integer> counts = new LinkedHashMap<>();
-        for(int draw=0;draw<3;draw++) {
+        for(int draw=0;draw<DRAWS;draw++) {
             int choice=random.nextInt(WEIGHT);
             for(Find find:FINDS) {
                 choice-=find.weight;

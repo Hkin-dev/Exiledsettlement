@@ -2,11 +2,15 @@ package com.hkin.exiledsettlement.blueprint;
 
 import com.hkin.exiledsettlement.building.BuildingFunctionService;
 import com.hkin.exiledsettlement.building.BuildingRecord;
+import com.hkin.exiledsettlement.fortification.WallJunctions;
 import com.hkin.exiledsettlement.building.BuildingType;
+import com.hkin.exiledsettlement.building.ConstructionOrder;
+import com.hkin.exiledsettlement.building.SettlementInventoryService;
 import com.hkin.exiledsettlement.registry.ExiledSettlementTags;
 import com.hkin.exiledsettlement.registry.ModBlocks;
 import com.hkin.exiledsettlement.registry.ModItems;
 import com.hkin.exiledsettlement.settlement.OperationResult;
+import com.hkin.exiledsettlement.settlement.AutonomyPlot;
 import com.hkin.exiledsettlement.settlement.SettlementRecord;
 import com.hkin.exiledsettlement.settlement.SettlementSavedData;
 import net.minecraft.ChatFormatting;
@@ -35,6 +39,7 @@ import net.minecraft.world.level.block.state.properties.Property;
 import net.neoforged.neoforge.common.util.BlockSnapshot;
 import net.neoforged.neoforge.common.CommonHooks;
 import net.neoforged.neoforge.event.EventHooks;
+import com.hkin.exiledsettlement.terrain.TerrainService;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -57,6 +62,7 @@ public final class BlueprintService {
     public static boolean cancelConstruction(SettlementRecord settlement, BlueprintRecord blueprint) {
         if (blueprint == null || settlement.blueprint(blueprint.id()) != blueprint) return false;
         boolean changed = blueprint.queueCancellation();
+        settlement.releaseConstructionStock(blueprint);
         return com.hkin.exiledsettlement.terrain.TerrainChildLifecycle.cancel(settlement, blueprint) || changed;
     }
 
@@ -69,6 +75,14 @@ public final class BlueprintService {
     }
 
     public static OperationResult<BlueprintRecord> placeBlueprint(
+            ServerLevel level, UUID actorId, BuildingType type, BlockPos anchor, Direction facing,
+            int templateVersion, boolean refundItem, @Nullable ServerPlayer feedbackPlayer
+    ) {
+        var prepared = proposeFixed(level, actorId, type, anchor, facing, templateVersion, refundItem, feedbackPlayer);
+        return publish(level, prepared, feedbackPlayer);
+    }
+
+    private static OperationResult<Proposal> proposeFixed(
             ServerLevel level, UUID actorId, BuildingType type, BlockPos anchor, Direction facing,
             int templateVersion, boolean refundItem, @Nullable ServerPlayer feedbackPlayer
     ) {
@@ -89,13 +103,115 @@ public final class BlueprintService {
             sendSiteFailure(feedbackPlayer, site);
             return OperationResult.failure(site.reason());
         }
+        return OperationResult.success(new Proposal(settlement,BlueprintRecord.create(type,anchor,anchor,facing,actorId,
+                refundItem,templateVersion,site.clearances())));
+    }
+
+    /** A validated proposal owns no goods and has no public work order.
+     * It never survives this server action. Re-evaluate before each retry. */
+    private record Proposal(SettlementRecord town, BlueprintRecord site) {}
+
+    private static OperationResult<BlueprintRecord> publish(ServerLevel level, OperationResult<Proposal> proposal,
+                                                              @Nullable ServerPlayer player) {
+        if (!proposal.success()) return OperationResult.failure(proposal.reason());
+        return order(level, proposal.value().town(), proposal.value().site(), player);
+    }
+
+    public enum Admission { UNSUITABLE, LOADING, OCCUPIED, SHORT, READY, ORDERED }
+
+    /** A tentative site is an observation, not an order. Do not expose the
+     * mutable draft to callers or keep it alive while comparing alternatives. */
+    public record AutonomousQuote(Admission state,Map<Item,Integer> bill,Map<Item,Integer> shortage,
+                                  int clearances,int installations,String reason) {
+        public AutonomousQuote {
+            bill=Map.copyOf(bill);
+            shortage=Map.copyOf(shortage);
+        }
+        private static AutonomousQuote rejected(Admission state,String reason){
+            return new AutonomousQuote(state,Map.of(),Map.of(),0,0,reason);
+        }
+    }
+    private static AutonomousQuote assess(ServerLevel level, SettlementRecord town, BuildingType type,
+                                           BlockPos first,BlockPos last,Direction facing,boolean commit,
+                                           @Nullable Map<Item,Integer> expected) {
+        if (!town.active() || !town.autonomous() || !PrimaryMaterials.supported(type))
+            return AutonomousQuote.rejected(Admission.UNSUITABLE,"INACTIVE");
+        if(town.community().constructionPaused())
+            return AutonomousQuote.rejected(Admission.UNSUITABLE,"CONSTRUCTION_PAUSED");
+        int version=BlueprintTemplates.currentTemplateVersion(type);
+        var proposal=type.isDynamicArea()
+                ? proposeArea(level,town.ownerId(),type,first,last,facing,version,null)
+                : proposeFixed(level,town.ownerId(),type,first,facing,version,false,null);
+        if (!proposal.success()) return AutonomousQuote.rejected("BLUEPRINT_AREA_NOT_LOADED".equals(proposal.reason())
+                ? Admission.LOADING : Admission.UNSUITABLE,proposal.reason());
+        var draft=proposal.value();
+        if (draft.town()!=town || town.blueprintAt(draft.site().markerPosition())!=null)
+            return AutonomousQuote.rejected(Admission.UNSUITABLE,"ALREADY_REGISTERED");
+        draft.site().usePrimaryMaterials();
+        var template=BlueprintTemplates.create(draft.site());
+        if (!new AutonomyPlot(template.minCorner(),template.maxCorner()).available(town))
+            return AutonomousQuote.rejected(Admission.UNSUITABLE,"BLUEPRINT_OVERLAP");
+        if (template.placements().stream().anyMatch(p -> !level.hasChunkAt(p.position())))
+            return AutonomousQuote.rejected(Admission.LOADING,"BLUEPRINT_AREA_NOT_LOADED");
+        var boundary=ConstructionAccess.excavation(level,draft.site().clearanceTargets().keySet());
+        if (boundary.isPresent()) return AutonomousQuote.rejected(boundary.get(),"UNSAFE_EXCAVATION");
+        var bill=ConstructionOrder.bill(level,template);
+        if(expected!=null && !expected.equals(bill))
+            return AutonomousQuote.rejected(Admission.UNSUITABLE,"SITE_QUOTE_CHANGED");
+        var missing=ConstructionOrder.withdraw(level,town,bill,null,type);
+        var access=ConstructionAccess.inspect(level,town,template,missing.isEmpty(),commit);
+        Admission state=access.orElse(missing.isEmpty()?Admission.READY:Admission.SHORT);
+        String reason=state==Admission.SHORT?"MATERIALS_MISSING":state==Admission.OCCUPIED?"OCCUPIED":"";
+        if (commit && state==Admission.READY) {
+            var result=publish(level,proposal,null);
+            if(result.success())state=Admission.ORDERED;
+            else {
+                reason=result.reason();
+                state="MATERIALS_MISSING".equals(reason)?Admission.SHORT:Admission.UNSUITABLE;
+            }
+        }
+        int units=(int)template.placements().stream().filter(p->p.mode().isFinalStructure()).count();
+        return new AutonomousQuote(state,bill,missing,draft.site().clearanceTargets().size(),units,reason);
+    }
+    public static AutonomousQuote quoteAutonomous(ServerLevel level, SettlementRecord town, BuildingType type,
+                                                   BlockPos first,BlockPos last,Direction facing) {
+        return assess(level,town,type,first,last,facing,false,null);
+    }
+    public static Admission requestAutonomous(ServerLevel level, SettlementRecord town, BuildingType type,
+                                              BlockPos first,BlockPos last,Direction facing) {
+        return assess(level,town,type,first,last,facing,true,null).state();
+    }
+    public static Admission acceptAutonomous(ServerLevel level, SettlementRecord town, BuildingType type,
+                                             BlockPos first,BlockPos last,Direction facing,AutonomousQuote quote) {
+        if(quote.state()!=Admission.READY && quote.state()!=Admission.OCCUPIED)return Admission.UNSUITABLE;
+        return assess(level,town,type,first,last,facing,true,quote.bill()).state();
+    }
+
+    private static OperationResult<BlueprintRecord> order(ServerLevel level, SettlementRecord settlement,
+                                                          BlueprintRecord site, @Nullable ServerPlayer player) {
+        if (settlement.blueprintAt(site.markerPosition())!=null) return OperationResult.failure("ALREADY_REGISTERED");
+        if (site.customTemplate()==null && PrimaryMaterials.supported(site.type())) site.usePrimaryMaterials();
+        var template=BlueprintTemplates.create(site);
+        if (site.customTemplate()!=null && WallJunctions.eligible(template)) {
+            try { template=ConstructionWorkArea.template(WallJunctions.preview(settlement,site.customTemplate()).template()); }
+            catch (IllegalArgumentException e) { return OperationResult.failure("ALREADY_REGISTERED"); }
+        }
+        for (var cell:template.placements()) if (!level.hasChunkAt(cell.position()))
+            return OperationResult.failure("BLUEPRINT_AREA_NOT_LOADED");
+        var bill=ConstructionOrder.bill(level,template);
+        var missing=ConstructionOrder.withdraw(level,settlement,bill,site.materials(),site.type());
+        if (!missing.isEmpty()) {
+            if (player!=null) sendMissing(player,PrimaryMaterials.display(missing,site.primaryMaterials()),site.primaryMaterials());
+            return OperationResult.failure("MATERIALS_MISSING");
+        }
+        site.materials().markOrdered();
         releaseUnstartedDecorations(settlement,template);
-        BlueprintRecord blueprint = settlement.addBlueprint(
-                type, anchor, anchor, facing, actorId, refundItem, templateVersion, site.clearances());
-        com.hkin.exiledsettlement.terrain.P0PlanningService.placed(level,settlement,blueprint);
-        data.touch();
-        if (feedbackPlayer != null) sendPlaced(feedbackPlayer, blueprint, template);
-        return OperationResult.success(blueprint);
+        settlement.publishConstruction(site);
+        if (site.customTemplate()!=null) WallJunctions.reconcile(level,settlement);
+        com.hkin.exiledsettlement.terrain.P0PlanningService.placed(level,settlement,site);
+        SettlementSavedData.get(level).touch();
+        if (player!=null) sendPlaced(player,site,template);
+        return OperationResult.success(site);
     }
 
     public static String validateCustomCell(ServerLevel level, SettlementRecord settlement, BuildingBlueprintTemplate template,
@@ -107,33 +223,26 @@ public final class BlueprintService {
     }
     public static OperationResult<BlueprintRecord> placeCustomValidated(ServerLevel level,UUID actorId,
             CustomTemplateSnapshot snapshot,@Nullable ServerPlayer player,Map<BlockPos,BlockState> clearances) {
-        var template=snapshot.template(); var data=SettlementSavedData.get(level);
+        var template=com.hkin.exiledsettlement.fortification.FortificationService.type(snapshot.template().type())?ConstructionWorkArea.template(snapshot.template()):snapshot.template(); var data=SettlementSavedData.get(level);
         var settlement=data.findContaining(template.anchor()).orElse(null);
         if (settlement==null || !settlement.isMember(actorId)) return OperationResult.failure("NO_PERMISSION");
         if (settlement.blueprintAt(template.anchor())!=null || settlement.buildingAt(template.anchor())!=null) return OperationResult.failure("ALREADY_REGISTERED");
         String reservationFailure=validateProjectionReservations(settlement,template);
         if(!reservationFailure.isEmpty())return OperationResult.failure(reservationFailure);
-        releaseUnstartedDecorations(settlement,template);
-        BlueprintRecord blueprint=settlement.addBlueprint(template.type(),template.anchor(),template.anchor(),template.facing(),actorId,
-                false,1,clearances).withCustomTemplate(snapshot);
-        com.hkin.exiledsettlement.terrain.P0PlanningService.placed(level,settlement,blueprint);
-        data.touch(); if (player!=null) sendPlaced(player,blueprint,template); return OperationResult.success(blueprint);
+        return order(level,settlement,BlueprintRecord.create(template.type(),template.anchor(),template.anchor(),
+                template.facing(),actorId,false,1,clearances).withCustomTemplate(snapshot),player);
     }
 
     /** Called after bounded server validation of a frozen client projection. */
     public static OperationResult<BlueprintRecord> placeCustom(ServerLevel level, UUID actorId,
             CustomTemplateSnapshot snapshot, @Nullable ServerPlayer player) {
-        var template=snapshot.template(); var data=SettlementSavedData.get(level);
+        var template=com.hkin.exiledsettlement.fortification.FortificationService.type(snapshot.template().type())?ConstructionWorkArea.template(snapshot.template()):snapshot.template(); var data=SettlementSavedData.get(level);
         var settlement=data.findContaining(template.anchor()).orElse(null);
         if (settlement==null || !settlement.isMember(actorId)) return OperationResult.failure("NO_PERMISSION");
         SiteCheck check=validateSite(level,settlement,template);
         if (!check.valid()) return OperationResult.failure(check.reason());
-        releaseUnstartedDecorations(settlement,template);
-        BlueprintRecord blueprint=settlement.addBlueprint(template.type(),template.anchor(),template.anchor(),template.facing(),
-                actorId,false,1,check.clearances()).withCustomTemplate(snapshot);
-        com.hkin.exiledsettlement.terrain.P0PlanningService.placed(level,settlement,blueprint);
-        data.touch(); if (player!=null) sendPlaced(player,blueprint,template);
-        return OperationResult.success(blueprint);
+        return order(level,settlement,BlueprintRecord.create(template.type(),template.anchor(),template.anchor(),
+                template.facing(),actorId,false,1,check.clearances()).withCustomTemplate(snapshot),player);
     }
 
     public static OperationResult<BlueprintRecord> placeAreaBlueprint(
@@ -145,6 +254,14 @@ public final class BlueprintService {
     }
 
     public static OperationResult<BlueprintRecord> placeAreaBlueprint(
+            ServerLevel level, UUID actorId, BuildingType type, BlockPos first, BlockPos second,
+            Direction facing, int templateVersion, @Nullable ServerPlayer feedbackPlayer
+    ) {
+        var prepared = proposeArea(level, actorId, type, first, second, facing, templateVersion, feedbackPlayer);
+        return publish(level, prepared, feedbackPlayer);
+    }
+
+    private static OperationResult<Proposal> proposeArea(
             ServerLevel level, UUID actorId, BuildingType type, BlockPos first, BlockPos second,
             Direction facing, int templateVersion, @Nullable ServerPlayer feedbackPlayer
     ) {
@@ -175,13 +292,8 @@ public final class BlueprintService {
             sendSiteFailure(feedbackPlayer, site);
             return OperationResult.failure(site.reason());
         }
-        releaseUnstartedDecorations(settlement,template);
-        BlueprintRecord blueprint = settlement.addAreaBlueprint(type, template.anchor(), center, facing, actorId,
-                false, first, second, templateVersion, site.clearances());
-        com.hkin.exiledsettlement.terrain.P0PlanningService.placed(level,settlement,blueprint);
-        data.touch();
-        if (feedbackPlayer != null) sendPlaced(feedbackPlayer, blueprint, template);
-        return OperationResult.success(blueprint);
+        return OperationResult.success(new Proposal(settlement,BlueprintRecord.createArea(type,template.anchor(),center,facing,actorId,false,
+                first,second,templateVersion,site.clearances())));
     }
 
     /** Administrative recovery hook. Normal creative and survival placement is completed by workers. */
@@ -194,6 +306,7 @@ public final class BlueprintService {
         }
         UUID actorId = player == null ? blueprint.ownerId() : player.getUUID();
         if (!settlement.isMember(actorId)) return OperationResult.failure("NO_PERMISSION");
+        if (!blueprint.temporaryFootings().isEmpty()) return OperationResult.failure("CONSTRUCTION_IN_PROGRESS");
         if(!com.hkin.exiledsettlement.terrain.TerrainService.dependenciesReady(settlement,blueprint.id()))
             return OperationResult.failure("TERRAIN_FOUNDATION_PENDING");
 
@@ -208,11 +321,17 @@ public final class BlueprintService {
             return OperationResult.failure(site.reason());
         }
         Map<Item, Integer> requirements = template.requirements(level);
-        if (!bypassMaterials) {
+        if (blueprint.cancellationQueued()) return OperationResult.failure("CONSTRUCTION_CANCELLED");
+        var outstanding=blueprint.materials().ordered() ? ConstructionOrder.bill(level,template) : Map.<Item,Integer>of();
+        if (blueprint.materials().ordered() && !bypassMaterials && !SettlementInventoryService.hasCreativeSupply(level,settlement)) {
+            for (var cost:outstanding.entrySet())
+                if (blueprint.materials().count(level,cost.getKey())<cost.getValue()) return OperationResult.failure("MATERIALS_MISSING");
+        }
+        if (!bypassMaterials && !blueprint.materials().ordered()) {
             if (player == null) return OperationResult.failure("MATERIALS_MISSING");
-            Map<Item, Integer> missing = BlueprintMaterials.missing(level, settlement, player, requirements);
+            Map<Item, Integer> missing = BlueprintMaterials.missing(level, settlement, player, requirements, blueprint.primaryMaterials());
             if (!missing.isEmpty()) {
-                sendMissing(player, missing);
+                sendMissing(player, missing, blueprint.primaryMaterials());
                 return OperationResult.failure("MATERIALS_MISSING");
             }
         }
@@ -239,10 +358,14 @@ public final class BlueprintService {
                 return OperationResult.failure("PROTECTED_AREA");
             }
         }
-        if (!bypassMaterials && player != null && !player.isCreative()) {
-            BlueprintMaterials.consume(level, settlement, player, requirements);
+        if (!bypassMaterials && !blueprint.materials().ordered() && player != null && !player.isCreative()) {
+            BlueprintMaterials.consume(level, settlement, player, requirements, blueprint.primaryMaterials());
         }
-        return complete(level, data, settlement, blueprint, template, actorId, player, snapshots);
+        var held=new SiteStock();
+        outstanding.forEach((item,count)->blueprint.materials().takeLots(level,item,count).forEach(part->held.add(level,item,part.stack(),part.warehouse())));
+        var result=complete(level, data, settlement, blueprint, template, actorId, player, snapshots);
+        if (!result.success()) held.transfer(level,blueprint.materials());
+        return result;
     }
 
     @Nullable
@@ -359,10 +482,18 @@ public final class BlueprintService {
     public static List<PendingPlacement> pendingPlacements(
             ServerLevel level, BlueprintRecord blueprint, Set<BlockPos> excludedPositions, BlockPos workerPosition
     ) {
+        return pendingPlacements(level,blueprint,excludedPositions,workerPosition,null);
+    }
+
+    public static List<PendingPlacement> pendingPlacements(
+            ServerLevel level, BlueprintRecord blueprint, Set<BlockPos> excludedPositions, BlockPos workerPosition,
+            @Nullable TerrainService.Selection selection
+    ) {
         if (blueprint.cancellationQueued()
                 || !BlueprintRecord.supportsStructureVersion(blueprint.structureVersion())) return List.of();
         if(blueprint.terrainProject()!=null) {
-            var work=com.hkin.exiledsettlement.terrain.TerrainService.pending(level,blueprint,excludedPositions);
+            var work=selection==null ? TerrainService.pending(level,blueprint,excludedPositions)
+                    : selection.pending(blueprint,excludedPositions);
             return blueprint.terrainProject().pitFill
                     ?work.stream().sorted(java.util.Comparator.comparingDouble(p->p.placement().position().distSqr(workerPosition))).toList():work;
         }
@@ -409,6 +540,7 @@ public final class BlueprintService {
     }
     private static boolean pendingGroup(ServerLevel level, BlueprintRecord blueprint,
                                         BuildingBlueprintTemplate template, BlueprintPlacement placement) {
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.reference(template,placement.position()))return false;
         if(blueprint.region()!=null) {
             if(!com.hkin.exiledsettlement.region.RegionGroundService.goalAllowed(level,blueprint,placement.position()))return false;
             if(waterBarrierSatisfied(level,blueprint,placement)) {
@@ -449,6 +581,7 @@ public final class BlueprintService {
     /** Inspect only the template cells already visited by the work scheduler. */
     private static void queueCurrentObstruction(ServerLevel level, BlueprintRecord blueprint,
             BuildingBlueprintTemplate template, BlueprintPlacement placement) {
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.reference(template,placement.position()))return;
         if (blueprint.cancellationQueued() || placement.mode() == BlueprintPlacementMode.CLEARANCE
                 && !BuildingPlacementRules.requiresClearance(template, placement.position())) return;
         List<BlueprintPlacement> parts = BlueprintPlacementGroups.isPaired(placement.state())
@@ -460,7 +593,7 @@ public final class BlueprintService {
                     || waitsForChestPartner(level, new PendingPlacement(0, part))) continue;
             if (part.mode() != BlueprintPlacementMode.CLEARANCE && part.mode() != BlueprintPlacementMode.STRUCTURE) continue;
             BlockState current = level.getBlockState(pos);
-            if(part.material()==Items.WATER_BUCKET && current.getBlock()==part.state().getBlock() && current.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && !current.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED))continue;
+            if((part.material()==Items.WATER_BUCKET || IrrigationConstructionService.waterlogging(template,part)) && current.getBlock()==part.state().getBlock() && current.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && !current.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED))continue;
             if(part.state().is(Blocks.DIRT_PATH) && canDirectlyTransformFarmGround(current))continue;
             if (isClearable(level, pos, current)
                     && blueprint.addClearanceTarget(pos, current)) SettlementSavedData.get(level).touch();
@@ -579,7 +712,32 @@ public final class BlueprintService {
         if(parts.isEmpty())return OperationResult.failure("BLUEPRINT_INVALID_PAIR");
         for(var part:parts)if(!settlement.contains(part.position()) || BuildingWorkPolicy.automaticForbidden(settlement,blueprint,part.position())
                 || BuildingWorkPolicy.suppressed(settlement,blueprint,part.position()))return OperationResult.failure("PROTECTED_AREA");
-        if(placement.material()!=null && (supplied.isEmpty() || !supplied.is(placement.material())))return OperationResult.failure("MATERIALS_MISSING");
+        // A saved access block is recovered by cleanup, never overwritten or sent to a builder's bag.
+        for (var part:parts) if (blueprint.hasTemporaryFooting(part.position()))
+            return OperationResult.failure("CONSTRUCTION_IN_PROGRESS");
+        if(!placement.suppliedBy(supplied))return OperationResult.failure("MATERIALS_MISSING");
+        // Blocks can be available a tick before the occupants of the chunk
+        // enter the entity index, especially when a rotation resumes a site.
+        for (var part:parts) if (!level.areEntitiesLoaded(net.minecraft.world.level.ChunkPos.asLong(part.position())))
+            return OperationResult.failure("BLUEPRINT_AREA_NOT_LOADED");
+        if (ExcavationAccess.wouldSealFloor(level,blueprint,template,placement)
+                || ConstructionAnimalSafety.waitForExit(level,settlement,blueprint,template,placement))
+            return OperationResult.failure(ConstructionOccupancy.FAILURE);
+        // Timed construction can reach a cell anywhere inside the assigned
+        // site. Check the actual collision volumes again at the instant of
+        // placement, including the far half of a door or bed.
+        var before = level.getBlockState(position);
+        boolean lift = false;
+        if (placement.mode()!=BlueprintPlacementMode.CLEARANCE
+                && ConstructionOccupancy.occupied(level,template,placement,worker)) {
+            var target = BlueprintBlockStateResolver.resolve(level,placement);
+            if (parts.size()!=1 || !ConstructionOccupancy.floor(template,placement)
+                    || !target.isCollisionShapeFullBlock(level,position)
+                    || com.hkin.exiledsettlement.terrain.FoundationPlacement.blocksFill(level,position,before,target,true,
+                            ExcavationAccess.floor(blueprint,template,placement)))
+                return OperationResult.failure(ConstructionOccupancy.FAILURE);
+            lift = true;
+        }
         if(placement.mode()==BlueprintPlacementMode.CLEARANCE) {
             var result=com.hkin.exiledsettlement.citizen.ResidentBlockDrops.run(level,worker,()-> {
                 var cleared=SiteClearance.clear(level,position,worker,worker.getMainHandItem(),part ->
@@ -604,7 +762,9 @@ public final class BlueprintService {
             if(!result.success())return OperationResult.failure(result.reason());
         } else if(!TimedConstructionService.put(level,position,BlueprintBlockStateResolver.resolve(level,placement),worker))
             return OperationResult.failure("PROTECTED_AREA");
-        if(placement.material()!=null)supplied.shrink(1);
+        if (lift) com.hkin.exiledsettlement.terrain.FoundationPlacement.lift(before,level.getBlockState(position),level,position);
+        if(placement.material()!=null)supplied.shrink(placement.materialCount());
+        FabricatedParts.installed(level,placement);
         IrrigationConstructionService.returnBucket(level,template,placement,worker);
         for(var part:parts) {blueprint.removeClearanceTarget(part.position());blueprint.removeTemporaryFooting(part.position());}
         data.touch();
@@ -624,6 +784,10 @@ public final class BlueprintService {
             return OperationResult.failure("CONSTRUCTION_INCOMPLETE");
         for(var at:blueprint.clearanceTargets().keySet())if(!level.hasChunkAt(at) || !level.getBlockState(at).isAir())
             return OperationResult.failure("CONSTRUCTION_INCOMPLETE");
+        // Keep the live order (and its stock) until the resident cleanup task has reclaimed all access.
+        if (!com.hkin.exiledsettlement.citizen.WorksiteReturn.readyToFinish(level,settlement,blueprint))
+            return OperationResult.success(null);
+        if (!blueprint.temporaryFootings().isEmpty()) return OperationResult.success(null);
         if(blueprint.region()!=null && !constructionComplete(level,blueprint))return OperationResult.success(null);
         return complete(level,data,settlement,blueprint,template,blueprint.ownerId(),null,new ArrayList<>(),true);
     }
@@ -684,8 +848,7 @@ public final class BlueprintService {
         if (worker != null && ConstructionClosureGuard.prerequisite(level, template, placement) != null) {
             return OperationResult.failure("CONSTRUCTION_WOULD_SEAL_GAP");
         }
-        if (placement.material() != null
-                && (suppliedMaterial.isEmpty() || !suppliedMaterial.is(placement.material()))) {
+        if (!placement.suppliedBy(suppliedMaterial)) {
             return OperationResult.failure("MATERIALS_MISSING");
         }
         List<BlockSnapshot> snapshots;
@@ -708,7 +871,8 @@ public final class BlueprintService {
             }
             snapshots = new ArrayList<>(List.of(snapshot));
         }
-        if (placement.material() != null) suppliedMaterial.shrink(1);
+        if (placement.material() != null) suppliedMaterial.shrink(placement.materialCount());
+        FabricatedParts.installed(level,placement);
         if(blueprint.region()!=null && placement.mode()==BlueprintPlacementMode.FARM_TILL)
             blueprint.region().cultivated.add(placement.position().asLong());
         if(blueprint.region()!=null && placement.state().is(Blocks.DIRT_PATH)) {
@@ -729,7 +893,7 @@ public final class BlueprintService {
             }
             if (!blueprint.temporaryFootings().isEmpty()) {IrrigationConstructionService.returnBucket(level,template,placement,worker);return OperationResult.success(null);}
             var result = complete(level, data, settlement, blueprint, template, blueprint.ownerId(), null, snapshots);
-            if (!result.success() && placement.material() != null) suppliedMaterial.grow(1);
+            if (!result.success() && placement.material() != null) suppliedMaterial.grow(placement.materialCount());
             if(result.success())IrrigationConstructionService.returnBucket(level,template,placement,worker);
             return result;
         }
@@ -744,10 +908,11 @@ public final class BlueprintService {
         if (blueprint.cancellationQueued()) return OperationResult.failure("CONSTRUCTION_CANCELLED");
         if (blueprint.hasTemporaryFooting(position)) return OperationResult.failure("CONSTRUCTION_TARGET_CHANGED");
         if (!blueprint.hasClearanceTarget(position)) return OperationResult.failure("CONSTRUCTION_TARGET_CHANGED");
-        BlueprintPlacement finalPlacement = BlueprintTemplates.create(blueprint).placementAt(position);
+        var template = BlueprintTemplates.create(blueprint);
+        BlueprintPlacement finalPlacement = template.placementAt(position);
         if (finalPlacement == null) return OperationResult.failure("CONSTRUCTION_TARGET_CHANGED");
         if (finalPlacement.mode()==BlueprintPlacementMode.CLEARANCE
-                && !BuildingPlacementRules.requiresClearance(BlueprintTemplates.create(blueprint),position)) {
+                && !BuildingPlacementRules.requiresClearance(template,position)) {
             blueprint.removeClearanceTarget(position); data.touch(); return OperationResult.success(List.of());
         }
         if (!settlement.contains(position) || !level.hasChunkAt(position)) {
@@ -756,7 +921,7 @@ public final class BlueprintService {
         if(blueprint.region()!=null && blueprint.region().plainSoil() && !com.hkin.exiledsettlement.region.RegionGroundService.goalAllowed(level,blueprint,position))return OperationResult.failure("ANIMAL_GROUND_OCCUPIED");
         BlockState current = level.getBlockState(position);
         if (current.isAir() || finalPlacement.mode() != BlueprintPlacementMode.CLEARANCE
-                && placementSatisfied(level, finalPlacement)) {
+                && placementSatisfied(level, template, finalPlacement)) {
             blueprint.removeClearanceTarget(position);
             data.touch();
             return OperationResult.success(List.of());
@@ -764,14 +929,13 @@ public final class BlueprintService {
         if (!isClearable(level, position, current)) {
             return OperationResult.failure("PROTECTED_AREA");
         }
-        var template = BlueprintTemplates.create(blueprint);
         var cleared = SiteClearance.clear(level, position, worker, tool, part -> {
             if (!settlement.contains(part) || blueprint.hasTemporaryFooting(part)
                     || reservedByOther(level,settlement,blueprint,part)) return false;
             if (part.equals(position)) return isClearable(level, part, level.getBlockState(part));
             var finalPart = template.placementAt(part);
             if (finalPart != null && finalPart.mode().isFinalStructure()
-                    && placementSatisfied(level, finalPart)) return false;
+                    && placementSatisfied(level, template, finalPart)) return false;
             return isClearable(level, part, level.getBlockState(part));
         });
         if (!cleared.failure().isEmpty()) return OperationResult.failure(cleared.failure());
@@ -791,7 +955,14 @@ public final class BlueprintService {
         if(blueprint.terrainProject()!=null)return !blueprint.cancellationQueued() && com.hkin.exiledsettlement.terrain.TerrainService.constructionComplete(level,blueprint.terrainProject());
         var settlement=SettlementSavedData.get(level).findContaining(blueprint.anchor()).orElse(null);
         if(settlement!=null && !com.hkin.exiledsettlement.terrain.TerrainService.allowed(settlement,blueprint))return false;
-        if (blueprint.cancellationQueued() || !blueprint.clearanceTargets().isEmpty()) return false;
+        if (blueprint.cancellationQueued()) return false;
+        if (!blueprint.clearanceTargets().isEmpty()) {
+            // Older crop fields can retain clearance entries for already suitable fruit-lane soil.
+            if (FarmEarthworkPlan.applies(blueprint.type())) {
+                reconcileClearanceTargets(level, SettlementSavedData.get(level), blueprint);
+            }
+            if (!blueprint.clearanceTargets().isEmpty()) return false;
+        }
         if (FarmEarthworkService.applies(blueprint)
                 && (blueprint.earthworkPlan()==null || !blueprint.earthworkPlan().done())) return false;
         if(FarmEarthworkService.applies(blueprint) && FarmEarthworkPlan.missingSupport(level,BlueprintTemplates.create(blueprint))!=null) return false;
@@ -818,7 +989,10 @@ public final class BlueprintService {
      */
     public static boolean readyForFootingCleanup(ServerLevel level, BlueprintRecord blueprint) {
         if (blueprint.cancellationQueued() || blueprint.temporaryFootings().isEmpty()) return false;
-        for (BlueprintPlacement placement : BlueprintTemplates.create(blueprint).placements()) {
+        var template = BlueprintTemplates.create(blueprint);
+        if (TimedConstructionService.building(blueprint) && blueprint.temporaryFootings().keySet().stream()
+                .anyMatch(at -> template.placementAt(at) != null)) return true;
+        for (BlueprintPlacement placement : template.placements()) {
             if (blueprint.hasTemporaryFooting(placement.position())) continue;
             if (!placementSatisfied(level, blueprint, placement)) return false;
         }
@@ -829,7 +1003,8 @@ public final class BlueprintService {
             ServerLevel level, SettlementSavedData data, SettlementRecord settlement, BlueprintRecord blueprint
     ) {
         if (blueprint.cancellationQueued()) return OperationResult.failure("CONSTRUCTION_CANCELLED");
-        if (!blueprint.temporaryFootings().isEmpty() || !constructionComplete(level, blueprint)) {
+        if (!com.hkin.exiledsettlement.citizen.WorksiteReturn.readyToFinish(level,settlement,blueprint)
+                || !blueprint.temporaryFootings().isEmpty() || !constructionComplete(level, blueprint)) {
             return OperationResult.failure("CONSTRUCTION_INCOMPLETE");
         }
         return complete(level, data, settlement, blueprint, BlueprintTemplates.create(blueprint),
@@ -878,6 +1053,7 @@ public final class BlueprintService {
         List<PendingPlacement> pending = new ArrayList<>();
         for (int index = 0; index < template.placements().size(); index++) {
             BlueprintPlacement placement = template.placements().get(index);
+            if(com.hkin.exiledsettlement.fortification.WallJunctions.reference(template,placement.position()))continue;
             if (BlueprintPlacementGroups.isPaired(placement.state())
                     && !BlueprintPlacementGroups.isPrimary(placement.state())) continue;
             if (blueprint.hasTemporaryFooting(placement.position())
@@ -887,11 +1063,17 @@ public final class BlueprintService {
                 pending.add(new PendingPlacement(index, placement));
             }
         }
+        var fortification=com.hkin.exiledsettlement.fortification.FortificationConstruction.inspect(level,template);
         PendingPlacement next = pending.stream()
+                .filter(work->work.placement().mode()==BlueprintPlacementMode.CLEARANCE || fortification.allowed().test(work.placement().position()))
                 .filter(work->debugStructureGuard(level,settlement,blueprint,template,work.placement()).isEmpty())
                 .min(constructionOrder(level, blueprint, template, blueprint.markerPosition()))
                 .orElse(null);
-        if(next==null && !pending.isEmpty())return DebugAdvanceResult.idle("PROTECTED_AREA");
+        if(next==null && !pending.isEmpty()){
+            var first=pending.getFirst().placement();
+            String reason=debugStructureGuard(level,settlement,blueprint,template,first);
+            return DebugAdvanceResult.idle((fortification.reason().isEmpty()?reason:fortification.reason())+" @ "+first.position().toShortString());
+        }
         if (next != null) {
             BlockPos position = next.placement().position();
             level.getChunkAt(position);
@@ -904,7 +1086,7 @@ public final class BlueprintService {
                 }
             } else if (!com.hkin.exiledsettlement.debug.ConstructionForceWork.putTerrain(level,settlement,blueprint,position,
                     BlueprintBlockStateResolver.resolve(level,next.placement()))) {
-                return DebugAdvanceResult.idle("DEBUG_WORLD_CHANGE_FAILED");
+                return DebugAdvanceResult.idle("DEBUG_WORLD_CHANGE_FAILED @ "+position.toShortString()+" "+level.getBlockState(position)+" -> "+next.placement().state());
             }
             blueprint.removeTemporaryFooting(position);
             blueprint.removeClearanceTarget(position);
@@ -982,6 +1164,7 @@ public final class BlueprintService {
     /** Debug bypasses work simulation, never another building's ownership or a revoked order. */
     private static String debugStructureGuard(ServerLevel level,SettlementRecord s,BlueprintRecord own,
             BuildingBlueprintTemplate template,BlueprintPlacement placement) {
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.reference(template,placement.position()))return "SHARED_WALL_PENDING";
         var project=own.terrainProject();
         if(project!=null && project.cancelled || !com.hkin.exiledsettlement.region.FarmConstructionPolicy.workerMayBuild(s,own))return "PROTECTED_AREA";
         var parts=BlueprintPlacementGroups.isPaired(placement.state())?BlueprintPlacementGroups.parts(template,placement):List.of(placement);
@@ -994,9 +1177,11 @@ public final class BlueprintService {
             if(!s.contains(at) || at.equals(s.corePosition()) || BuildingWorkPolicy.automaticForbidden(s,own,at) || s.community().danger(at)
                     || com.hkin.exiledsettlement.terrain.TerrainService.protectedPublicColumn(s,project,at))return "PROTECTED_AREA";
             for(var b:s.buildings())if(b.active() && !(own.region()!=null && (b.id().equals(own.region().workingBuilding)))) {
+                if(WallJunctions.compatible(template, b))continue;
                 if(b.contains(at) || buildingLayout(b).reserves(at))return "PROTECTED_AREA";
             }
             for(var other:s.formalBlueprints())if(other!=own && !other.cancellationQueued()) {
+                if(com.hkin.exiledsettlement.fortification.WallJunctions.compatible(template,BlueprintTemplates.create(other)))continue;
                 var target=BlueprintTemplates.create(other).placementAt(at);
                 if(target!=null && target.mode().isFinalStructure() && !target.state().isAir())return "PROTECTED_AREA";
             }
@@ -1007,15 +1192,22 @@ public final class BlueprintService {
     public static void showRequirements(ServerPlayer player, SettlementRecord settlement, BlueprintRecord blueprint) {
         BuildingBlueprintTemplate template = BlueprintTemplates.create(blueprint);
         sendPlaced(player, blueprint, template);
+        if (blueprint.materials().ordered()) return;
         Map<Item, Integer> missing = BlueprintMaterials.missing(
-                player.serverLevel(), settlement, player, template.requirements(player.serverLevel()));
-        if (!missing.isEmpty()) sendMissing(player, missing);
+                player.serverLevel(), settlement, player, template.requirements(player.serverLevel()), blueprint.primaryMaterials());
+        if (!missing.isEmpty()) sendMissing(player, missing, blueprint.primaryMaterials());
     }
 
     public static void tickLevel(ServerLevel level) {
         SettlementSavedData data = SettlementSavedData.get(level);
+        var simulated=data.simulation(level);
         for (SettlementRecord settlement : data.settlements()) {
+            if(!settlement.construction.clear())continue;
+            boolean running=simulated.contains(settlement);
+            if (settlement.pendingRefunds()>0 && level.getGameTime()%20==0) settlement.refundConstruction(level);
             for (BlueprintRecord blueprint : List.copyOf(settlement.blueprints())) {
+                if (blueprint.cancellationQueued()) settlement.releaseConstructionStock(blueprint);
+                if (!running) continue;
                 if(!com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),blueprint.id(),PREVIEW_INTERVAL_TICKS,7))continue;
                 if (!level.hasChunkAt(blueprint.anchor())) continue;
                 reconcileCompletedBlueprint(level, data, settlement, blueprint);
@@ -1065,6 +1257,9 @@ public final class BlueprintService {
             List<BlockSnapshot> snapshots, boolean timed
     ) {
         if(!timed && blueprint.region()!=null && !constructionComplete(level,blueprint)){rollback(snapshots);return OperationResult.failure("CONSTRUCTION_IN_PROGRESS");}
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.eligible(template)&&!constructionComplete(level,blueprint)){
+            rollback(snapshots);return OperationResult.failure("CONSTRUCTION_IN_PROGRESS");
+        }
         if(blueprint.terrainProject()==null && !com.hkin.exiledsettlement.terrain.TerrainService.dependenciesReady(settlement,blueprint.id())){rollback(snapshots);return OperationResult.failure("TERRAIN_FOUNDATION_PENDING");}
         if(blueprint.region()!=null && blueprint.region().workingBuilding!=null)
             return com.hkin.exiledsettlement.region.ProductionRegionService.completeMaintenance(level,data,settlement,blueprint);
@@ -1084,6 +1279,9 @@ public final class BlueprintService {
             rollback(snapshots);
             return OperationResult.failure(registration.reason());
         }
+        registration.value().inheritPrice(blueprint.constructionPrice());
+        if (settlement.autonomous() && blueprint.type() == BuildingType.FARM_FIELD && blueprint.primaryMaterials())
+            registration.value().setProductionId(com.hkin.exiledsettlement.building.BuildingProductionService.FARM_CROPS.get(1));
         if (blueprint.customTemplate() != null) {
             registration.value().withCustomTemplate(blueprint.customTemplate());
             registration.value().rename(blueprint.customTemplate().name());
@@ -1093,6 +1291,7 @@ public final class BlueprintService {
         for(var project:settlement.terrain().projects.values())if(project.dependencies.contains(blueprint.id()))project.dependencies.add(registration.value().id());
         com.hkin.exiledsettlement.road.AutoRoadService.transfer(settlement,blueprint.id(),registration.value().id());
         settlement.removeBlueprint(blueprint.markerPosition());
+        settlement.refundConstruction(level);
         data.touch();
         for (BlueprintPlacement placement : template.placements()) {
             level.updateNeighborsAt(placement.position(), placement.state().getBlock());
@@ -1100,7 +1299,8 @@ public final class BlueprintService {
         BuildingFunctionService.validateSingle(level, data, settlement, registration.value());
         if (player != null) {
             player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.completed",
-                    Component.translatable(blueprint.type().translationKey())).withStyle(ChatFormatting.GREEN), false);
+                    Component.translatable(com.hkin.exiledsettlement.decoration.DecorationCatalog.translationKey(
+                            blueprint.type(), blueprint.templateVersion()))).withStyle(ChatFormatting.GREEN), false);
         }
         return registration;
     }
@@ -1143,10 +1343,21 @@ public final class BlueprintService {
     private static void releaseUnstartedDecorations(SettlementRecord s,BuildingBlueprintTemplate template) {
         if(decorationTemplate(template))return;
         var min=template.minCorner();var max=template.maxCorner();int margin=template.transitionMargin();
+        // A bent or closed wall owns its actual construction columns, not the city enclosed by its bounds.
+        Set<Long> wallColumns=null;
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(template.type())) {
+            wallColumns=new HashSet<>();
+            for(var p:template.placements())wallColumns.add(BlockPos.asLong(p.position().getX(),0,p.position().getZ()));
+        }
         for(var other:s.blueprints())if(unstartedDecoration(s,other)) {
             var t=BlueprintTemplates.create(other);
-            if(min.getX()-margin<=t.maxCorner().getX() && max.getX()+margin>=t.minCorner().getX()
-                    && min.getZ()-margin<=t.maxCorner().getZ() && max.getZ()+margin>=t.minCorner().getZ()) {
+            boolean overlap;
+            if(wallColumns!=null) {
+                overlap=false;
+                for(var p:t.placements())if(wallColumns.contains(BlockPos.asLong(p.position().getX(),0,p.position().getZ()))) {overlap=true;break;}
+            } else overlap=min.getX()-margin<=t.maxCorner().getX() && max.getX()+margin>=t.minCorner().getX()
+                    && min.getZ()-margin<=t.maxCorner().getZ() && max.getZ()+margin>=t.minCorner().getZ();
+            if(overlap) {
                 other.queueCancellation();var f=s.decorations().owned(other.id());f.suppressed=true;f.siteReady=false;
             }
         }
@@ -1169,6 +1380,7 @@ public final class BlueprintService {
         for (var other:s.blueprints()) {
             if(other==own || other.cancellationQueued() || !decorationTemplate(t) && unstartedDecoration(s,other))continue;
             if(!decorationTemplate(t) && com.hkin.exiledsettlement.terrain.P0PlanningService.optional(s,other))continue;
+            if(com.hkin.exiledsettlement.fortification.WallJunctions.compatible(t,BlueprintTemplates.create(other)))continue;
             BlockPos conflict=candidate.conflict(BlueprintTemplates.create(other).placementLayout());
             if(conflict!=null)return SiteCheck.blocked("BLUEPRINT_OVERLAP",conflict);
         }
@@ -1176,13 +1388,19 @@ public final class BlueprintService {
             if(own!=null && own.region()!=null && (b.id().equals(own.region().workingBuilding)
                    ))continue;
             BuildingPlacementRules.Layout existing=buildingLayout(b);
+            if(WallJunctions.compatible(t, b))continue;
             BlockPos conflict=candidate.conflict(existing);
             if(conflict!=null)return SiteCheck.blocked("PLACEMENT_REGISTERED_STRUCTURE",conflict);
         }
         return SiteCheck.ready(t.anchor());
     }
 
-    private static BuildingPlacementRules.Layout buildingLayout(com.hkin.exiledsettlement.building.BuildingRecord b) {
+    public static BuildingPlacementRules.Layout buildingLayout(BuildingRecord b) {
+        if (b.type() == BuildingType.WAGON && b.customTemplate() == null) {
+            var storage = new java.util.HashSet<>(b.servicePositions());
+            storage.add(b.position());
+            return new BuildingPlacementRules.Layout(storage, Set.of());
+        }
         try { return BlueprintTemplates.createForBuilding(b).placementLayout(); }
         catch(IllegalArgumentException unavailable) { return new BuildingPlacementRules.Layout(Set.of(b.position()),Set.of()); }
     }
@@ -1192,9 +1410,24 @@ public final class BlueprintService {
         return check.valid()?"":check.reason()+"："+check.position().toShortString();
     }
 
+    /** Surveyed timber serving as a wall, column or pre-existing bearing
+     * stays in the world, never in the cut or loot.
+     * Scaffolds, adjacent jobs and temporary supports are not reusable posts. */
+    public static boolean retainsStandingLog(ServerLevel level, SettlementRecord town, BlueprintRecord site,
+                                              BuildingBlueprintTemplate template, BlockPos pos) {
+        var goal = template.placementAt(pos);
+        boolean post = goal != null && goal.mode() == BlueprintPlacementMode.STRUCTURE
+                && goal.state().is(net.minecraft.tags.BlockTags.LOGS)
+                && !site.hasTemporaryFooting(pos)
+                && matchesPlacedState(level.getBlockState(pos), goal.state());
+        return (post || FoundationFootprint.standingSupport(level,town,site,template,pos))
+                && !reservedByOther(level, town, site, pos);
+    }
+
     private static boolean reservedByOther(ServerLevel level,SettlementRecord s,BlueprintRecord own,BlockPos p) {
         for(var other:s.blueprints())if(other!=own && !other.cancellationQueued()
                 && BlueprintTemplates.create(other).placementLayout().reserves(p)) {
+            if(com.hkin.exiledsettlement.fortification.WallJunctions.compatible(BlueprintTemplates.create(own),BlueprintTemplates.create(other)))continue;
             // A public earthwork reservation is not a completed structure protecting grass on this site.
             var order=other.terrainProject();
             if(order!=null && (order.dependencies.contains(own.id())
@@ -1210,6 +1443,7 @@ public final class BlueprintService {
         }
         for(var b:s.buildings())if(b.active() && !(own.region()!=null
                 && (b.id().equals(own.region().workingBuilding)))) {
+            if(own.type() == BuildingType.CITY_WALL && WallJunctions.compatible(BlueprintTemplates.create(own), b))continue;
             if(buildingLayout(b).reserves(p))return true;
         }
         return p.equals(s.corePosition());
@@ -1240,7 +1474,7 @@ public final class BlueprintService {
             BlueprintPlacement finalPlacement = template.placementAt(position);
             boolean alreadyCompleted = finalPlacement != null
                     && finalPlacement.mode() != BlueprintPlacementMode.CLEARANCE
-                    && placementSatisfied(level, finalPlacement);
+                    && placementSatisfied(level, template, finalPlacement);
             boolean directPath=finalPlacement!=null && finalPlacement.state().is(Blocks.DIRT_PATH) && canDirectlyTransformFarmGround(level.getBlockState(position));
             if (blueprint.hasTemporaryFooting(position) || level.getBlockState(position).isAir() || alreadyCompleted || directPath
                     || finalPlacement!=null && finalPlacement.mode()==BlueprintPlacementMode.CLEARANCE
@@ -1277,6 +1511,8 @@ public final class BlueprintService {
                 || block == com.hkin.exiledsettlement.registry.ModBlocks.TOWN_HALL_MARKER.get()) {
             // An existing desk remains functional in the owner's chosen direction, including pre-facing saves.
             dynamicProperties = Set.of("facing");
+        } else if (block instanceof com.hkin.exiledsettlement.fortification.CityGateBlock) {
+            dynamicProperties = Set.of("open", "mode");
         } else if (block instanceof FenceBlock || block instanceof IronBarsBlock) {
             dynamicProperties = Set.of("north", "east", "south", "west");
         } else if (block instanceof WallBlock) {
@@ -1287,6 +1523,9 @@ public final class BlueprintService {
             dynamicProperties = Set.of("open", "powered");
         } else if (block instanceof net.minecraft.world.level.block.BedBlock) {
             dynamicProperties = Set.of("occupied");
+        } else if (block instanceof net.minecraft.world.level.block.AbstractFurnaceBlock) {
+            // A live fuel cycle must not trigger repairs or replacement of its inventory.
+            dynamicProperties = Set.of("lit");
         } else if (block instanceof net.minecraft.world.level.block.BrewingStandBlock) {
             // These flags show real bottle contents, not damage to the building.
             dynamicProperties = Set.of("has_bottle_0", "has_bottle_1", "has_bottle_2");
@@ -1326,7 +1565,7 @@ public final class BlueprintService {
         if (placement.state().getBlock() instanceof net.minecraft.world.level.block.ChestBlock) {
             BlueprintBlockStateResolver.refreshExisting(level, BlueprintTemplates.create(blueprint), placement);
         }
-        return placement.mode() == BlueprintPlacementMode.CLEARANCE || blueprint.region()!=null
+        return placement.mode() == BlueprintPlacementMode.CLEARANCE || blueprint.region()!=null || placement.state().is(Blocks.DIRT)
                 ? placementSatisfied(level, BlueprintTemplates.create(blueprint), placement)
                 : placementSatisfied(level, placement);
     }
@@ -1347,11 +1586,10 @@ public final class BlueprintService {
             if (!BuildingPlacementRules.requiresClearance(template,placement.position())) return true;
             BlueprintPlacement finished = template.placementAt(placement.position());
             if (finished != null && finished.mode().isFinalStructure()
-                    && placementSatisfied(level, finished)) return true;
+                    && placementSatisfied(level, template, finished)) return true;
         }
         var current=level.getBlockState(placement.position());
-        if((FarmEarthworkPlan.applies(template.type()) || template.type()==BuildingType.TREE_FARM || template.type()==BuildingType.PASTURE_AREA) && placement.state().is(Blocks.DIRT)
-                && FarmEarthworkPlan.soil(current) && current.isFaceSturdy(level,placement.position(),Direction.UP))return true;
+        if(BuildingPlacementRules.acceptsFieldSoil(level,template,placement,current))return true;
         return placementSatisfied(level, placement);
     }
 
@@ -1445,28 +1683,31 @@ public final class BlueprintService {
 
     private static void sendPlaced(ServerPlayer player, BlueprintRecord blueprint, BuildingBlueprintTemplate template) {
         player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.placed",
-                Component.translatable(blueprint.type().translationKey()), template.width(), template.depth(), template.height())
+                Component.translatable(com.hkin.exiledsettlement.decoration.DecorationCatalog.translationKey(
+                        blueprint.type(), blueprint.templateVersion())), template.width(), template.depth(), template.height())
                 .withStyle(ChatFormatting.AQUA), false);
-        player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.worker_hint"), false);
+        var balance=blueprint.materials().balance(player.serverLevel());
+        if (balance.isEmpty()) return;
         player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.material_header"), false);
-        if (blueprint.earthworkPlan()!=null) {
-            var plan=blueprint.earthworkPlan();
-            player.displayClientMessage(Component.translatable("message.exiledsettlement.farm_earthwork.summary",
-                    plan.soilY(),plan.digCount(),plan.fillCount()),false);
-        }
-        for (Map.Entry<Item, Integer> requirement : FarmEarthworkService.requirements(player.serverLevel(), blueprint).entrySet()) {
+        for (var requirement:balance.entrySet()) {
             player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.material_line",
-                    Component.translatable(requirement.getKey().getDescriptionId()), requirement.getValue())
+                    materialName(requirement.getKey(), blueprint.primaryMaterials()), requirement.getValue())
                     .withStyle(ChatFormatting.GRAY), false);
         }
     }
 
-    private static void sendMissing(ServerPlayer player, Map<Item, Integer> missing) {
+    private static Component materialName(Item item, boolean primary) {
+        if (primary && item == Items.OAK_LOG) return Component.literal("任意原木");
+        if (primary && item == Items.COBBLESTONE) return Component.literal("圆石类");
+        return Component.translatable(item.getDescriptionId());
+    }
+
+    private static void sendMissing(ServerPlayer player, Map<Item, Integer> missing, boolean primary) {
         player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.missing_header")
                 .withStyle(ChatFormatting.RED), false);
         for (Map.Entry<Item, Integer> entry : missing.entrySet()) {
             player.displayClientMessage(Component.translatable("message.exiledsettlement.blueprint.material_line",
-                    Component.translatable(entry.getKey().getDescriptionId()), entry.getValue())
+                    materialName(entry.getKey(), primary), entry.getValue())
                     .withStyle(ChatFormatting.RED), false);
         }
     }

@@ -39,7 +39,7 @@ public final class LayeredMineGameTests {
         var core=at.offset(-12,0,14);l.setBlock(core,ModBlocks.SETTLEMENT_CORE.get().defaultBlockState(),2);
         var s=SettlementSavedData.get(l).createOrRecover(core,UUID.randomUUID(),"Layered mine acceptance").value();
         s.upgradeLevel();s.upgradeLevel();s.terrain().enabled=false;s.autoRoads().enabled=false;s.decorations().enabled=false;
-        var t=BlueprintTemplates.create(BuildingType.MINE,at,facing);
+        var t=BlueprintTemplates.create(BuildingType.MINE,at,facing,2);
         for(var p:t.placements())l.setBlock(p.position(),p.state(),2|16);
         BlueprintBlockStateResolver.refreshCompleted(l,t);
         var mine=s.addBuilding(t.type(),at,facing,t.minCorner(),t.maxCorner(),0,2);

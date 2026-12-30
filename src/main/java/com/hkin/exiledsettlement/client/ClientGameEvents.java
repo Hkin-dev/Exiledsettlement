@@ -18,6 +18,13 @@ import org.lwjgl.glfw.GLFW;
 
 @EventBusSubscriber(modid = ExiledSettlementMod.MOD_ID, value = Dist.CLIENT)
 public final class ClientGameEvents {
+    @SubscribeEvent public static void residentNames(net.neoforged.neoforge.client.event.RenderNameTagEvent event){
+        if(!(event.getEntity() instanceof com.hkin.exiledsettlement.citizen.SettlementCitizenEntity resident))return;
+        int mode=SeasonClientConfig.NAME_MODE.get();
+        var game=Minecraft.getInstance();
+        if(mode==2 && game.crosshairPickEntity!=resident || mode==1 && game.gameRenderer.getMainCamera().getPosition().distanceToSqr(resident.position())>64)
+            event.setCanRender(net.neoforged.neoforge.common.util.TriState.FALSE);
+    }
     private ClientGameEvents() {
     }
     @SubscribeEvent public static void blizzardFog(net.neoforged.neoforge.client.event.ViewportEvent.RenderFog event) {
@@ -44,11 +51,16 @@ public final class ClientGameEvents {
             ClientPlacementController.confirm();
         } else if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
             event.setCanceled(true);
-            ClientPlacementController.cancel();
+            ClientPlacementController.secondaryAction();
         } else if (event.getButton() == GLFW.GLFW_MOUSE_BUTTON_MIDDLE) {
             event.setCanceled(true);
             ClientPlacementController.cycleFuturePreviewMode();
         }
+    }
+
+    @SubscribeEvent
+    public static void onFortificationKey(InputEvent.Key event) {
+        if(event.getAction()==GLFW.GLFW_PRESS)ClientPlacementController.fortificationKey(event.getKey());
     }
 
     @SubscribeEvent

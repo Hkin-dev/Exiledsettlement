@@ -20,6 +20,7 @@ public final class WarehouseDisplayMenu extends AbstractContainerMenu {
     private final int rows, displaySlots;
     private final int group, groups, offset;
     private final SimpleContainer view;
+    private ItemStack shownCursor = ItemStack.EMPTY;
     private long shownRevision=Long.MIN_VALUE;
     public WarehouseDisplayMenu(int id, Inventory inventory, net.minecraft.network.RegistryFriendlyByteBuf data) {
         this(id, inventory, null, null, null, BlockPos.ZERO, data==null?3:data.readVarInt());
@@ -29,7 +30,7 @@ public final class WarehouseDisplayMenu extends AbstractContainerMenu {
     }
     private WarehouseDisplayMenu(int id,Inventory inventory,ServerPlayer player,SettlementRecord s,BuildingRecord b,BlockPos p,int requestedRows) {
         super(com.hkin.exiledsettlement.registry.ModMenus.WAREHOUSE_DISPLAY.get(),id);
-        rows=requestedRows==6?6:3;displaySlots=rows*9;totals=new SimpleContainerData(displaySlots*2+2);
+        rows=requestedRows==6?6:3;displaySlots=rows*9;totals=new SimpleContainerData(displaySlots*2+4);
         owner=player;settlement=s;warehouse=b;box=p;view=new SimpleContainer(displaySlots);
         var layout=player==null || b==null ? new WarehouseDisplayLayout(0,1,0)
                 : WarehouseDisplayLayout.forBox(player.serverLevel(),b,p);
@@ -55,8 +56,24 @@ public final class WarehouseDisplayMenu extends AbstractContainerMenu {
                 .filter(category->category.columnIndex()%totalGroups==currentGroup).toList();
     }
     public int displayedCount(int slot) { return (totals.get(slot*2)&65535) | ((totals.get(slot*2+1)&65535)<<16); }
+    public int displayRevision() {
+        int index = displaySlots * 2 + 2;
+        return (totals.get(index) & 0xffff) | (totals.get(index + 1) << 16);
+    }
+
+    private void advanceDisplayRevision() {
+        int index = displaySlots * 2 + 2;
+        int next = displayRevision() + 1;
+        totals.set(index, next & 0xffff);
+        totals.set(index + 1, next >>> 16);
+    }
+
     private void refresh() {
         if(owner==null)return;
+        if (!ItemStack.matches(getCarried(), shownCursor)) {
+            shownCursor = getCarried().copy();
+            advanceDisplayRevision();
+        }
         var stock=WarehouseInventoryService.stock(owner.serverLevel(),warehouse);
         if(shownRevision==stock.revision())return;
         shownRevision=stock.revision();
@@ -72,11 +89,15 @@ public final class WarehouseDisplayMenu extends AbstractContainerMenu {
             if(index>=0)amounts.set(index,amounts.get(index)+item.getCount());
             else {indices.put(item,samples.size());samples.add(item.copyWithCount(1));amounts.add(item.getCount());}
         }
+        boolean changed = false;
         for(int i=0;i<displaySlots;i++) {
             int index=offset+i, count=index<amounts.size()?amounts.get(index):0;
-            view.setItem(i,index<samples.size()?samples.get(index):ItemStack.EMPTY);
+            var sample = index < samples.size() ? samples.get(index) : ItemStack.EMPTY;
+            changed |= count != displayedCount(i) || !ItemStack.matches(view.getItem(i), sample);
+            view.setItem(i,sample);
             totals.set(i*2,count&65535);totals.set(i*2+1,count>>>16);
         }
+        if (changed) advanceDisplayRevision();
     }
     @Override public boolean clickMenuButton(Player player,int button) { return false; }
     @Override public void broadcastChanges(){refresh();super.broadcastChanges();}
@@ -86,6 +107,21 @@ public final class WarehouseDisplayMenu extends AbstractContainerMenu {
                 && (owner.serverLevel().getBlockEntity(box) instanceof net.minecraft.world.Container
                     || warehouse.type().isHouse() && owner.serverLevel().getBlockState(box).getBlock() instanceof net.minecraft.world.level.block.BedBlock);
     }
+    public void clickDisplayedSlot(ServerPlayer player, int seenRevision, int slot, int button, ClickType action) {
+        if (!stillValid(player) || slot < 0 || slot >= displaySlots || button < 0 || button > 1) return;
+        if (action != ClickType.PICKUP && action != ClickType.QUICK_MOVE && action != ClickType.THROW) return;
+        // Publish intervening stock and cursor changes before interpreting this slot number.
+        broadcastChanges();
+        if (displayRevision() != seenRevision) {
+            sendAllDataToRemote();
+            player.displayClientMessage(net.minecraft.network.chat.Component.translatable(
+                    "multiplayer.exiledsettlement.stock_changed"), true);
+            return;
+        }
+        clicked(slot, button, action, player);
+        broadcastChanges();
+    }
+
     private ItemStack take(ItemStack sample,int count) {
         var stock=WarehouseInventoryService.stock(owner.serverLevel(),warehouse);var result=ItemStack.EMPTY;
         for(int i=0;i<stock.getContainerSize() && count>0;i++) {

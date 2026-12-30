@@ -2,16 +2,15 @@ package com.hkin.exiledsettlement.region;
 
 import com.hkin.exiledsettlement.building.*;
 import com.hkin.exiledsettlement.settlement.*;
-import com.hkin.exiledsettlement.citizen.CitizenWorkService;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.animal.Animal;
-import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.phys.AABB;
 import java.util.*;
 
-/** Persistent ownership with temporary, bounded return navigation for escaped animals. */
+/** The saved owner outlives the transient movement controller and its navigation. */
+@net.neoforged.fml.common.EventBusSubscriber(modid="exiledsettlement")
 public final class PastureResidentService {
     private PastureResidentService() {}
     private static final String SETTLEMENT="exiledsettlement.pastureSettlement", BUILDING="exiledsettlement.pastureBuilding";
@@ -49,11 +48,10 @@ public final class PastureResidentService {
         var old=CONTROLLED.get(a);
         if(old!=null && old.settlement==s && old.building==b)return;
         release(a);
-        if(!s.active() || !b.active() || !b.operational() || b.demolitionQueued())return;
         var goal=new StayGoal(level,s,b,a);
         CONTROLLED.put(a,goal);
-        // Panic, mating, temptation and following a parent keep their native priorities.
-        a.goalSelector.addGoal(5,goal);
+        if(goal.canUse())a.getNavigation().stop();
+        a.goalSelector.addGoal(-1,goal);
     }
     public static void reconcile(ServerLevel level,SettlementRecord s,BuildingRecord b) {
         if(!s.active() || !b.active() || !b.operational() || b.demolitionQueued()
@@ -65,28 +63,53 @@ public final class PastureResidentService {
             if(eligibleForClaim(a) || ownedBy(s,b,a))capture(level,s,b,a);
         }
     }
+    @net.neoforged.bus.api.SubscribeEvent
+    public static void firstTick(net.neoforged.neoforge.event.tick.EntityTickEvent.Pre event) {
+        if(event.getEntity() instanceof Animal a && a.tickCount<=1 && a.level() instanceof ServerLevel level
+                && hasOwnership(a) && !CONTROLLED.containsKey(a))restore(level,a);
+    }
+
+    @net.neoforged.bus.api.SubscribeEvent
+    public static void newborn(net.neoforged.neoforge.event.entity.living.BabyEntitySpawnEvent event) {
+        if(!(event.getParentA() instanceof Animal a) || !(event.getParentB() instanceof Animal b)
+                || !(event.getChild() instanceof Animal child) || !eligibleForClaim(child))return;
+        var home=CONTROLLED.get(a);
+        if(home!=null && ownedBy(home.settlement,home.building,b) && inside(home.building,a.blockPosition())
+                && inside(home.building,b.blockPosition()) && ProductionRegionService.matchesAnimal(home.building,child)){
+            child.getPersistentData().putUUID(SETTLEMENT,home.settlement.id());
+            child.getPersistentData().putUUID(BUILDING,home.building.id());
+        }
+    }
+
     public static void tick(Animal a) {
         com.hkin.exiledsettlement.citizen.PastureCaptureService.reconcile(a);
-        if(!(a.level() instanceof ServerLevel level) || (a.tickCount+a.getId())%40!=0)return;
+        if(a.level() instanceof ServerLevel level && (a.tickCount+a.getId())%40==0)restore(level,a);
+    }
+    private static void restore(ServerLevel level,Animal a){
         var tag=a.getPersistentData();
         if(!tag.hasUUID(SETTLEMENT)||!tag.hasUUID(BUILDING)){release(a);return;}
         var s=SettlementSavedData.get(level).findById(tag.getUUID(SETTLEMENT)).orElse(null);
         var b=s==null?null:s.building(tag.getUUID(BUILDING));
-        // A paused settlement or workplace still owns its animals. Only disappearance
-        // of the registered owner releases the persistent claim.
-        if(s==null || b==null || b.type()!=BuildingType.PASTURE_AREA) {
+        // Demolished buildings remain in the registry, marked inactive.
+        // A paused settlement or a pasture awaiting repair still owns its herd.
+        if(s==null || b==null || !b.active() || b.type()!=BuildingType.PASTURE_AREA) {
             release(a);
             tag.remove(SETTLEMENT);tag.remove(BUILDING);
             return;
         }
-        if(!s.active() || !b.active() || !b.operational() || b.demolitionQueued()
-                || !ProductionRegionService.matchesAnimal(b,a)) {
-            release(a);
-            return;
-        }
         attach(level,s,b,a);
     }
-    public static boolean controls(Animal a){var goal=CONTROLLED.get(a);return goal!=null && goal.running && goal.returnAllowed();}
+
+    public static boolean controls(Animal a){
+        var goal=CONTROLLED.get(a);
+        return goal!=null && goal.running && goal.canUse();
+    }
+
+    public static net.minecraft.world.phys.Vec3 constrain(Animal animal,net.minecraft.world.phys.Vec3 step){
+        var goal=CONTROLLED.get(animal);
+        return goal==null || !goal.canUse() ? step : goal.constrain(step);
+    }
+
     /** Entity unload and server stop remove only transient goals, never the saved owner. */
     public static void release(Animal a){
         var goal=CONTROLLED.remove(a);
@@ -109,59 +132,7 @@ public final class PastureResidentService {
                     || cell.use()==ProductionRegion.Use.PASTURE && b.region().readyPasture.contains(cell.ground().asLong()))
                     && Math.abs(p.getY()-cell.ground().getY()-1)<2;
         }
-        return p.getX()>b.minCorner().getX() && p.getX()<b.maxCorner().getX()
-                && p.getZ()>b.minCorner().getZ() && p.getZ()<b.maxCorner().getZ()
+        return b.workingLand().inside(p)
                 && p.getY()>=b.minCorner().getY() && p.getY()<=b.maxCorner().getY()+2;
-    }
-    private static final class StayGoal extends Goal {
-        final ServerLevel level;final SettlementRecord settlement;final BuildingRecord building;final Animal animal;
-        long retry;int failures;boolean running;
-        StayGoal(ServerLevel l,SettlementRecord s,BuildingRecord b,Animal a) {
-            level=l;settlement=s;building=b;animal=a;setFlags(EnumSet.of(Flag.MOVE,Flag.LOOK));
-        }
-        boolean returnAllowed() {
-            return animal.isAlive() && !animal.isRemoved() && settlement.active() && building.active() && building.operational()
-                    && !building.demolitionQueued() && ownedBy(settlement,building,animal)
-                    && !PastureGroundSafety.active(building.region()) && !animal.isLeashed() && !animal.isPassenger()
-                    && !animal.isVehicle()
-                    && !animal.isNoAi() && !animal.isInWaterOrBubble() && !animal.isOnFire() && animal.hurtTime==0
-                    && !animal.isInLove() && !animal.hasCustomName()
-                    && (!(animal instanceof TamableAnimal tame) || !tame.isTame())
-                    && ProductionRegionService.matchesAnimal(building,animal)
-                    && !inside(building,animal.blockPosition());
-        }
-        @Override public boolean canUse() {
-            return returnAllowed() && level.getGameTime()>=retry;
-        }
-        @Override public boolean canContinueToUse(){
-            return returnAllowed() && !animal.getNavigation().isDone();
-        }
-        @Override public void start(){
-            running=true;
-            animal.getNavigation().stop();
-            requestReturnPath();
-        }
-        @Override public void stop(){
-            if(running)animal.getNavigation().stop();
-            running=false;
-        }
-        @Override public void tick() {
-            if(!returnAllowed()) {
-                stop();
-                if(inside(building,animal.blockPosition())){failures=0;retry=0;}
-                return;
-            }
-            if(level.getGameTime()>=retry)requestReturnPath();
-        }
-        private void requestReturnPath() {
-            var target=CitizenWorkService.pastureCaptureDestination(level,building,animal.blockPosition());
-            boolean reached=false;
-            if(target!=null && level.hasChunkAt(target)) {
-                pathRequests++;
-                reached=animal.getNavigation().moveTo(target.getX()+.5,target.getY(),target.getZ()+.5,1.0);
-            }
-            failures=reached?0:Math.min(3,failures+1);
-            retry=level.getGameTime()+(reached?80:40L<<failures);
-        }
     }
 }

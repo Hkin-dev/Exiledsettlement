@@ -113,7 +113,7 @@ public final class RoadService {
             BlockState above = level.getBlockState(candidate.above());
             if (!state.isAir() && state.getFluidState().getType() != Fluids.WATER
                     && (state.isFaceSturdy(level, candidate, Direction.UP) || isRoadSurface(state))
-                    && above.getCollisionShape(level, candidate.above()).isEmpty()) {
+                    && (above.getCollisionShape(level, candidate.above()).isEmpty() || com.hkin.exiledsettlement.fortification.FortificationService.panel(above))) {
                 return candidate;
             }
         }

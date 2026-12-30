@@ -8,6 +8,7 @@ public final class BridgePalette {
     public static Block beam=Blocks.OAK_LOG,deck=Blocks.OAK_PLANKS,abutment=Blocks.COBBLESTONE;
     public static FenceBlock rail=(FenceBlock)Blocks.OAK_FENCE;
     public static StairBlock stair=(StairBlock)Blocks.OAK_STAIRS;
+    public static boolean timberDetails=true;
     private BridgePalette() { }
     private static Block block(JsonObject j,String key) {
         var id=ResourceLocation.parse(j.get(key).getAsString());
@@ -19,5 +20,6 @@ public final class BridgePalette {
         for(var solid:new Block[]{b,d,a})if(!Block.isShapeFullBlock(solid.defaultBlockState().getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,net.minecraft.core.BlockPos.ZERO)) || !solid.defaultBlockState().getFluidState().isEmpty())throw new IllegalArgumentException("Bridge beam/deck/abutment must be solid and dry");
         if(!(r instanceof FenceBlock) || !(t instanceof StairBlock))throw new IllegalArgumentException("Bridge rail/stair shape is invalid");
         beam=b;deck=d;abutment=a;rail=(FenceBlock)r;stair=(StairBlock)t;
+        timberDetails=j.has("timber_details") && j.get("timber_details").getAsBoolean();
     }
 }

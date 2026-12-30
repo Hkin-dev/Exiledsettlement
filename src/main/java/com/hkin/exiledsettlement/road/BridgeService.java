@@ -38,12 +38,15 @@ public final class BridgeService {
         // Shared routes can list the same crossings in opposite orders. Never create a
         // bridge-to-bridge scheduling cycle: actual rooted support and reachable work
         // positions decide which frontier a resident can build. Consumers still wait.
-        if(project.bridge)return true;
+        if(project.bridge || project.dependencies.isEmpty())return true;
         boolean roadConsumer=false;
         for(var route:s.autoRoads().routes.values())if(!route.suppressed && project.dependencies.contains(route.id)) {
             roadConsumer=true;
             var source=route.sourceBridges.stream().map(s.terrain().projects::get).filter(Objects::nonNull).filter(p->!p.completed && !p.cancelled).findFirst().orElse(null);
             if(source!=null){if(source==project)return true;continue;}
+            // With no open bridge project, every registered deck on this route is already passable
+            // for scheduling. Construction still checks the actual support and navigation at the site.
+            if (!s.terrain().hasUnfinishedBridge()) return true;
             TerrainProject first=null;int boundary=-1;
             for(int i=0;i<route.cells.size();i++) {
                 var bridge=owner(s,route.cells.get(i));
@@ -138,8 +141,8 @@ public final class BridgeService {
         // crossing as soon as residents trample that grass into a lower path.
         if(p.playerBridge!=null)return false;
         if(!actual.getFluidState().isEmpty() || actual.hasBlockEntity())return false;
-        if(p.bridgeAnchors.contains(at))return actual.is(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD) || actual.is(Blocks.STONE_BRICKS);
-        if(p.bridgeBeams.contains(at))return (!TerrainService.natural(actual) || actual.is(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD)) && actual.isFaceSturdy(level,at,Direction.UP) && actual.isFaceSturdy(level,at,Direction.DOWN);
+        if(p.bridgeAnchors.contains(at))return com.hkin.exiledsettlement.terrain.TerrainSurface.rock(actual) || actual.is(Blocks.STONE_BRICKS);
+        if(p.bridgeBeams.contains(at))return (!TerrainService.natural(actual) || com.hkin.exiledsettlement.terrain.TerrainSurface.rock(actual)) && actual.isFaceSturdy(level,at,Direction.UP) && actual.isFaceSturdy(level,at,Direction.DOWN);
         if(p.bridgeDeck.contains(at))return RoadSurfaceProfile.equivalent(level,at,actual,goal.state());
         return p.bridgeRails.contains(at) && actual.getBlock() instanceof FenceBlock;
     }
@@ -168,10 +171,10 @@ public final class BridgeService {
     }
     public static void tickLevel(ServerLevel level) {
         var saved=SettlementSavedData.get(level);
-        for(var s:saved.settlements())if(s.active())for(var p:s.terrain().unfinishedProjects())if(p.playerBridge!=null)PlayerBridgeWork.tick(level,s,p);
+        for(var s:saved.simulation(level))if(s.active())for(var p:s.terrain().unfinishedProjects())if(p.playerBridge!=null)PlayerBridgeWork.tick(level,s,p);
 
         var data=SettlementSavedData.get(level);
-        for(var s:data.settlements())if(s.active())for(var project:List.copyOf(s.terrain().projects.values()))if(project.bridge && !project.cancelled) {
+        for(var s:data.simulation(level))if(s.active())for(var project:s.terrain().bridgeProjects())if(project.bridge && !project.cancelled) {
             if(Math.floorMod(level.getGameTime()+(project.playerBridge==null?0:project.id.hashCode()),20)!=0)continue;
             for(var route:s.autoRoads().routes.values())if(project.playerBridge==null && project.dependencies.contains(route.id) && (route.suppressed || !AutoRoadService.parentValid(level,s,route)
                     || !route.sourceBridges.contains(project.id) && route.cells.stream().noneMatch(project.accessSurfaces::contains))) {
@@ -200,7 +203,10 @@ public final class BridgeService {
                 long connected=BridgeRoadConnections.entrances(s,project.id).stream().filter(end->s.autoRoads().routes.values().stream()
                         .anyMatch(r->r.building.equals(project.id)&&r.entrance.equals(end)&&!r.suppressed&&!r.p0Invalidated&&r.accessConnected)).count();
                 long deckRoads=project.accessSurfaces.stream().filter(RoadSpaceData.get(level)::contains).count();
-                project.connectionWarning="桥梁本体已完成；桥面路网 "+deckRoads+"/"+project.accessSurfaces.size()+"格；两端道路 "+connected+"/2 已接通";
+                long paved=BridgeRoadConnections.entrances(s,project.id).stream().filter(end->s.autoRoads().routes.values().stream()
+                        .anyMatch(r->r.building.equals(project.id)&&r.entrance.equals(end)&&!r.suppressed&&!r.p0Invalidated
+                                &&r.accessConnected&&!r.cells.isEmpty()&&r.completed.cardinality()==r.cells.size())).count();
+                project.connectionWarning="桥梁本体已完成，桥面路网 "+deckRoads+"/"+project.accessSurfaces.size()+" 格，两端可通行 "+connected+"/2，铺完 "+paved+"/2";
             }
             data.touch();
         }

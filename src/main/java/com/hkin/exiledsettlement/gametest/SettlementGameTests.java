@@ -549,7 +549,7 @@ public final class SettlementGameTests {
     }
 
     @GameTest(templateNamespace = "minecraft", template = "bastion/mobs/empty")
-    public static void builderIdleStillReservesConstructionStock(GameTestHelper helper) {
+    public static void idleBuilderReturnsLooseConstructionStock(GameTestHelper helper) {
         SettlementRecord settlement = settlement();
         var worker = settlement.citizens().iterator().next();
         worker.assignProfession(CitizenProfession.WORKER, null);
@@ -558,16 +558,17 @@ public final class SettlementGameTests {
         var material = BlueprintTemplates.create(site).placements().stream().filter(p -> p.material() != null)
                 .findFirst().orElseThrow().material();
         worker.clearWork();
-        helper.assertTrue(CitizenWorkService.protectedConstructionMaterial(settlement, worker, new ItemStack(material, 32)),
-                "Idle scheduler gap released construction supplies to warehouse delivery");
+        worker.insertIntoInventory(new ItemStack(material,32));
+        int slot = worker.findInventorySlot(stack->stack.is(material));
+        helper.assertTrue(slot>=0 && CitizenWorkService.constructionDeliveryCount(settlement,worker,slot)==32,
+                "Loose cargo must remain deliverable while the site is active");
         settlement.removeBlueprint(site.id());
-        helper.assertTrue(!CitizenWorkService.protectedConstructionMaterial(settlement, worker, new ItemStack(material, 32)),
-                "Finished site kept materials reserved forever");
+        helper.assertTrue(worker.inventoryItem(slot).getCount()==32, "Cancellation changed loose cargo");
         helper.succeed();
     }
 
     @GameTest(templateNamespace = "minecraft", template = "bastion/mobs/empty")
-    public static void sameSiteSharesRealStockAndPreservesLastUnit(GameTestHelper helper) {
+    public static void orderCannotSpendWorkersPersonalGoods(GameTestHelper helper) {
         var settlement = settlement();
         var workers = new java.util.ArrayList<>(settlement.citizens());
         var donor = workers.get(0); var receiver = workers.get(1);
@@ -587,16 +588,13 @@ public final class SettlementGameTests {
             projections.add(entity);
         }
         donor.insertIntoInventory(new ItemStack(Items.STONE_BRICKS, 32));
-        helper.assertTrue(CitizenWorkService.shareSiteMaterial(helper.getLevel(), settlement, receiver, Items.STONE_BRICKS, 64) == 31,
-                "Same-site construction did not share its existing batch");
-        helper.assertTrue(donor.inventoryItem(0).getCount() == 1 && receiver.inventoryItem(0).getCount() == 31,
-                "Sharing lost, duplicated or took the donor's last unit");
-        helper.assertTrue(CitizenWorkService.shareSiteMaterial(helper.getLevel(), settlement, receiver, Items.STONE_BRICKS, 64) == 0,
-                "Repeated sharing stole the donor's reserved last unit");
-        donor.insertIntoInventory(new ItemStack(Items.STONE_BRICKS, 32));
-        projections.getFirst().setPos(projections.getFirst().getX() + 32, projections.getFirst().getY(), projections.getFirst().getZ());
-        helper.assertTrue(CitizenWorkService.shareSiteMaterial(helper.getLevel(), settlement, receiver, Items.STONE_BRICKS, 64) == 0,
-                "Opposite-bank inventory was remotely transferred");
+        for (int distance : new int[]{1,32}) {
+            projections.getFirst().setPos(anchor.getX()+distance,anchor.getY(),anchor.getZ());
+            helper.assertTrue(!com.hkin.exiledsettlement.building.ConstructionOrder.fund(helper.getLevel(),settlement,site,Items.STONE_BRICKS,1),
+                    "Personal stock paid for a public order");
+            helper.assertTrue(donor.inventoryItem(0).getCount()==32 && receiver.inventoryItem(0).isEmpty()
+                    && site.materials().empty(), "Quotation or payment moved cargo");
+        }
         projections.forEach(net.minecraft.world.entity.Entity::discard);
         helper.succeed();
     }
@@ -2972,11 +2970,11 @@ public final class SettlementGameTests {
         helper.assertTrue(settlement.boundaryRadiusChunks() == 2, "Camp territory radius changed unexpectedly");
         settlement.upgradeLevel();
         settlement.upgradeLevel();
-        helper.assertTrue(settlement.level() == SettlementLevel.VILLAGE && settlement.boundaryRadiusChunks() == 4,
+        helper.assertTrue(settlement.level() == SettlementLevel.VILLAGE && settlement.boundaryRadiusChunks() == 6,
                 "Settlement upgrades did not expand territory to the village radius");
         SettlementRecord loaded = SettlementRecord.load(
                 settlement.save(helper.getLevel().registryAccess()), helper.getLevel().registryAccess());
-        helper.assertTrue(loaded.boundaryRadiusChunks() == 4,
+        helper.assertTrue(loaded.boundaryRadiusChunks() == 6,
                 "Expanded territory radius did not survive save/load");
         helper.succeed();
     }

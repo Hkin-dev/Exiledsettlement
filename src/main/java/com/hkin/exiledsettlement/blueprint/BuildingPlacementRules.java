@@ -26,19 +26,29 @@ public final class BuildingPlacementRules {
         if (p.mode() == BlueprintPlacementMode.OPTIONAL_SUPPORT) return READY;
         BlueprintPlacement finished = template.placementAt(p.position());
         if (p.mode() == BlueprintPlacementMode.CLEARANCE && finished != null && finished.mode().isFinalStructure()
-                && BlueprintService.matchesPlacedState(current,finished.state())) return READY;
-        if (p.mode() != BlueprintPlacementMode.CLEARANCE && BlueprintService.matchesPlacedState(current,p.state())) return READY;
+                && (BlueprintService.matchesPlacedState(current,finished.state())
+                    || acceptsFieldSoil(level,template,finished,current))) return READY;
+        if (p.mode() != BlueprintPlacementMode.CLEARANCE && (BlueprintService.matchesPlacedState(current,p.state())
+                || acceptsFieldSoil(level,template,p,current))) return READY;
         if (!current.getFluidState().isEmpty()) return new Cell(false,false,"PLACEMENT_FLUID");
         if (p.mode() == BlueprintPlacementMode.FARM_TILL || p.mode() == BlueprintPlacementMode.FARM_WATER
                 || p.state().is(Blocks.DIRT_PATH)) {
             if (soil(current)) return READY;
         }
-        if (p.material() == Items.WATER_BUCKET && current.getBlock() == p.state().getBlock()
+        if ((p.material() == Items.WATER_BUCKET || IrrigationConstructionService.waterlogging(template,p)) && current.getBlock() == p.state().getBlock()
                 && current.hasProperty(BlockStateProperties.WATERLOGGED)
                 && !current.getValue(BlockStateProperties.WATERLOGGED)) return READY;
         if (current.isAir()) return READY;
         return current.getDestroySpeed(level,p.position()) >= 0.0F ? CLEARABLE
                 : new Cell(false,false,"PLACEMENT_UNBREAKABLE");
+    }
+
+    static boolean acceptsFieldSoil(Level level, BuildingBlueprintTemplate template, BlueprintPlacement placement, BlockState current) {
+        return placement.state().is(Blocks.DIRT)
+                && (FarmEarthworkPlan.applies(template.type()) || template.type() == BuildingType.TREE_FARM
+                    || template.type() == BuildingType.PASTURE_AREA)
+                && FarmEarthworkPlan.soil(current)
+                && current.isFaceSturdy(level, placement.position(), net.minecraft.core.Direction.UP);
     }
 
     private static boolean soil(BlockState s) {
@@ -85,17 +95,21 @@ public final class BuildingPlacementRules {
             range[0]=Math.min(range[0],pos.getY()); range[1]=Math.max(range[1],pos.getY());
         }
         for (BlueprintPlacement p : t.placements()) if (p.mode()==BlueprintPlacementMode.CLEARANCE) {
+            if(com.hkin.exiledsettlement.fortification.WallJunctions.protectedClearance(t,p.position()))continue;
             BlockPos pos=p.position(); int[] range=columns.get(new BlockPos(pos.getX(),0,pos.getZ()).asLong());
             // Rooms under the actual shell retain their clearance. Empty bounding
             // columns outside an irregular building are not an exclusive volume.
             if (!FoundationFootprint.groundClearance(t,pos)
-                    && (ConstructionWorkArea.full(t) || t.type().isDynamicArea() || range!=null && pos.getY()>range[0] && pos.getY()<range[1])) air.add(pos);
+                    && (com.hkin.exiledsettlement.fortification.FortificationService.type(t.type()) || ConstructionWorkArea.full(t) || t.type().isDynamicArea() || range!=null && pos.getY()>range[0] && pos.getY()<range[1])) air.add(pos);
         }
         air.removeAll(structure);
+        air.removeIf(p->com.hkin.exiledsettlement.fortification.WallJunctions.protectedClearance(t,p));
         return new Layout(Collections.unmodifiableSet(structure),Collections.unmodifiableSet(air));
     }
 
     public static boolean requiresClearance(BuildingBlueprintTemplate t,BlockPos p) {
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.protectedClearance(t,p))return false;
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(t.type())){var cell=t.placementAt(p);return cell!=null&&cell.mode()==BlueprintPlacementMode.CLEARANCE;}
         if(FoundationFootprint.groundClearance(t,p))return false;
         return ConstructionWorkArea.full(t) || t.terrainWork() || t.type().isDynamicArea() || t.placementLayout().reserves(p);
     }

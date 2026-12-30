@@ -1,0 +1,552 @@
+{
+  "version": 2,
+  "groups": {
+    "equipment": {
+      "input": "iron_ingot",
+      "parts": [
+        "anvil"
+      ]
+    },
+    "glazing": {
+      "input": "cobblestone",
+      "parts": [
+        "glass",
+        "glass_pane",
+        "light_blue_stained_glass",
+        "light_gray_stained_glass",
+        "yellow_stained_glass"
+      ]
+    },
+    "hearth": {
+      "input": "cobblestone",
+      "parts": [
+        "blast_furnace",
+        "cauldron",
+        "furnace",
+        "grindstone",
+        "stonecutter"
+      ]
+    },
+    "channel": {
+      "input": "cobblestone",
+      "parts": [
+        "water_bucket"
+      ]
+    },
+    "furniture": {
+      "input": "oak_planks",
+      "parts": [
+        "barrel",
+        "blue_bed",
+        "bookshelf",
+        "brewing_stand",
+        "cartography_table",
+        "chest",
+        "composter",
+        "crafting_table",
+        "cyan_bed",
+        "enchanting_table",
+        "fletching_table",
+        "green_bed",
+        "lectern",
+        "light_blue_bed",
+        "loom",
+        "red_bed",
+        "smithing_table",
+        "smoker",
+        "white_bed"
+      ]
+    },
+    "lighting": {
+      "input": "oak_planks",
+      "parts": [
+        "lantern",
+        "torch",
+        "white_candle"
+      ]
+    },
+    "trim": {
+      "input": "oak_planks",
+      "parts": [
+        "azalea_leaves",
+        "azure_bluet",
+        "blue_carpet",
+        "blue_wool",
+        "brown_carpet",
+        "brown_wool",
+        "calcite",
+        "chain",
+        "coal_block",
+        "cornflower",
+        "flower_pot",
+        "flowering_azalea_leaves",
+        "green_carpet",
+        "green_wool",
+        "hay_block",
+        "light_gray_wool",
+        "melon",
+        "oak_leaves",
+        "orange_carpet",
+        "orange_wool",
+        "poppy",
+        "tripwire_hook",
+        "white_carpet",
+        "white_wool",
+        "yellow_carpet",
+        "yellow_wool"
+      ]
+    },
+    "timber": {
+      "input": "oak_log",
+      "parts": [
+        "dark_oak_log",
+        "oak_log",
+        "spruce_log",
+        "stripped_birch_log",
+        "stripped_birch_wood",
+        "stripped_dark_oak_log",
+        "stripped_oak_log",
+        "stripped_spruce_log"
+      ]
+    },
+    "joinery": {
+      "input": "oak_planks",
+      "parts": [
+        "birch_planks",
+        "birch_stairs",
+        "dark_oak_door",
+        "dark_oak_fence",
+        "dark_oak_planks",
+        "dark_oak_slab",
+        "dark_oak_stairs",
+        "dark_oak_trapdoor",
+        "oak_door",
+        "oak_fence",
+        "oak_fence_gate",
+        "oak_planks",
+        "oak_slab",
+        "oak_stairs",
+        "oak_trapdoor",
+        "red_carpet",
+        "spruce_door",
+        "spruce_fence",
+        "spruce_planks",
+        "spruce_slab",
+        "spruce_stairs",
+        "spruce_trapdoor"
+      ]
+    },
+    "masonry": {
+      "input": "cobblestone",
+      "parts": [
+        "andesite",
+        "blue_terracotta",
+        "brick_slab",
+        "brick_stairs",
+        "brick_wall",
+        "bricks",
+        "chiseled_sandstone",
+        "chiseled_stone_bricks",
+        "clay",
+        "coarse_dirt",
+        "cobblestone",
+        "cobblestone_stairs",
+        "cobblestone_wall",
+        "cut_sandstone",
+        "deepslate_brick_slab",
+        "deepslate_brick_stairs",
+        "deepslate_bricks",
+        "deepslate_tile_slab",
+        "deepslate_tile_stairs",
+        "deepslate_tiles",
+        "grass_block",
+        "gravel",
+        "green_terracotta",
+        "mud_bricks",
+        "polished_andesite",
+        "polished_granite",
+        "polished_granite_slab",
+        "polished_granite_stairs",
+        "smooth_quartz_slab",
+        "smooth_sandstone",
+        "smooth_sandstone_slab",
+        "smooth_stone",
+        "stone_brick_slab",
+        "stone_brick_stairs",
+        "stone_brick_wall",
+        "stone_bricks",
+        "stone_slab",
+        "terracotta",
+        "white_terracotta",
+        "yellow_terracotta"
+      ]
+    },
+    "kiln": {
+      "input": "bricks",
+      "parts": []
+    }
+  },
+  "overrides": {
+    "BRICK_KILN": {
+      "bricks": "kiln",
+      "brick_slab": "kiln",
+      "brick_stairs": "kiln"
+    },
+    "TOOL_WORKSHOP": {
+      "stonecutter": "equipment"
+    },
+    "SAWMILL": {
+      "stonecutter": "equipment"
+    }
+  },
+  "fields": [
+    "coarse_dirt",
+    "composter",
+    "gravel",
+    "hay_block",
+    "melon",
+    "oak_fence",
+    "oak_fence_gate",
+    "oak_log",
+    "oak_planks",
+    "oak_slab",
+    "spruce_log",
+    "spruce_planks",
+    "spruce_slab",
+    "spruce_stairs",
+    "stone_brick_slab"
+  ],
+  "mine": [
+    "cobblestone_stairs",
+    "spruce_log",
+    "spruce_slab",
+    "spruce_fence",
+    "torch",
+    "cobblestone"
+  ],
+  "buildings": {
+    "ADVANCED_HOUSE_1": {
+      "template": 7,
+      "units": {
+        "furniture": 10,
+        "glazing": 22,
+        "hearth": 1,
+        "joinery": 569,
+        "lighting": 3,
+        "masonry": 390,
+        "timber": 142,
+        "trim": 3
+      }
+    },
+    "ADVANCED_HOUSE_2": {
+      "template": 8,
+      "units": {
+        "furniture": 25,
+        "glazing": 44,
+        "hearth": 1,
+        "joinery": 820,
+        "lighting": 10,
+        "masonry": 676,
+        "timber": 308,
+        "trim": 2
+      }
+    },
+    "ADVANCED_HOUSE_3": {
+      "template": 7,
+      "units": {
+        "furniture": 32,
+        "glazing": 56,
+        "hearth": 2,
+        "joinery": 1214,
+        "lighting": 10,
+        "masonry": 1172,
+        "timber": 470,
+        "trim": 4
+      }
+    },
+    "APARTMENT": {
+      "template": 3,
+      "units": {
+        "furniture": 77,
+        "glazing": 122,
+        "hearth": 5,
+        "joinery": 2581,
+        "lighting": 29,
+        "masonry": 1408,
+        "timber": 836
+      }
+    },
+    "BRICK_KILN": {
+      "template": 2,
+      "units": {
+        "furniture": 7,
+        "glazing": 8,
+        "hearth": 4,
+        "joinery": 352,
+        "kiln": 220,
+        "lighting": 4,
+        "masonry": 805,
+        "timber": 83,
+        "trim": 8
+      }
+    },
+    "CHURCH": {
+      "template": 3,
+      "units": {
+        "furniture": 16,
+        "glazing": 44,
+        "hearth": 2,
+        "joinery": 558,
+        "lighting": 20,
+        "masonry": 910,
+        "timber": 150
+      }
+    },
+    "COURTYARD_HOME": {
+      "template": 2,
+      "units": {
+        "furniture": 7,
+        "glazing": 18,
+        "hearth": 1,
+        "joinery": 106,
+        "lighting": 3,
+        "masonry": 172,
+        "timber": 139,
+        "trim": 3
+      }
+    },
+    "FARM_FIELD": {
+      "template": 7,
+      "field": true
+    },
+    "FISHING_HUT": {
+      "template": 5,
+      "units": {
+        "furniture": 8,
+        "glazing": 12,
+        "hearth": 1,
+        "joinery": 233,
+        "lighting": 4,
+        "masonry": 66,
+        "timber": 122,
+        "trim": 81
+      }
+    },
+    "FORESTER_LODGE": {
+      "template": 3,
+      "units": {
+        "furniture": 5,
+        "glazing": 10,
+        "joinery": 215,
+        "lighting": 2,
+        "masonry": 91,
+        "timber": 68,
+        "trim": 2
+      }
+    },
+    "GALLERY_HOME": {
+      "template": 2,
+      "units": {
+        "furniture": 6,
+        "glazing": 14,
+        "hearth": 1,
+        "joinery": 196,
+        "lighting": 4,
+        "masonry": 52,
+        "timber": 123
+      }
+    },
+    "HOUSE": {
+      "template": 5,
+      "units": {
+        "furniture": 6,
+        "glazing": 8,
+        "joinery": 294,
+        "lighting": 3,
+        "masonry": 87,
+        "timber": 85
+      }
+    },
+    "HOUSE_2": {
+      "template": 2,
+      "units": {
+        "furniture": 18,
+        "glazing": 13,
+        "hearth": 2,
+        "joinery": 350,
+        "lighting": 7,
+        "masonry": 209,
+        "timber": 129
+      }
+    },
+    "HOUSE_3": {
+      "template": 6,
+      "units": {
+        "furniture": 11,
+        "glazing": 16,
+        "hearth": 1,
+        "joinery": 766,
+        "lighting": 3,
+        "masonry": 87,
+        "timber": 196
+      }
+    },
+    "HUNTING_LODGE": {
+      "template": 5,
+      "units": {
+        "furniture": 13,
+        "glazing": 14,
+        "hearth": 1,
+        "joinery": 605,
+        "lighting": 3,
+        "masonry": 170,
+        "timber": 146,
+        "trim": 2
+      }
+    },
+    "LEISURE_GARDEN": {
+      "template": 2,
+      "units": {
+        "channel": 5,
+        "joinery": 16,
+        "lighting": 4,
+        "masonry": 168,
+        "timber": 8,
+        "trim": 72
+      }
+    },
+    "MARKET": {
+      "template": 4,
+      "units": {
+        "furniture": 16,
+        "glazing": 6,
+        "joinery": 1106,
+        "lighting": 9,
+        "masonry": 355,
+        "timber": 227,
+        "trim": 59
+      }
+    },
+    "MELON_FIELD": {
+      "template": 7,
+      "field": true
+    },
+    "MINE": {
+      "template": 3,
+      "units": {
+        "furniture": 14,
+        "glazing": 10,
+        "hearth": 2,
+        "joinery": 331,
+        "lighting": 13,
+        "masonry": 744,
+        "timber": 145,
+        "trim": 2
+      }
+    },
+    "PASTURE_AREA": {
+      "template": 7,
+      "field": true
+    },
+    "RESTAURANT": {
+      "template": 3,
+      "units": {
+        "furniture": 4,
+        "glazing": 24,
+        "joinery": 328,
+        "lighting": 3,
+        "masonry": 296,
+        "timber": 78
+      }
+    },
+    "SAWMILL": {
+      "template": 7,
+      "units": {
+        "equipment": 2,
+        "furniture": 4,
+        "glazing": 14,
+        "joinery": 597,
+        "lighting": 5,
+        "masonry": 187,
+        "timber": 263
+      }
+    },
+    "SCHOOL": {
+      "template": 6,
+      "units": {
+        "furniture": 21,
+        "glazing": 51,
+        "joinery": 1038,
+        "lighting": 9,
+        "masonry": 380,
+        "timber": 343,
+        "trim": 128
+      }
+    },
+    "SPRUCE_HOME": {
+      "template": 2,
+      "units": {
+        "furniture": 5,
+        "glazing": 10,
+        "hearth": 1,
+        "joinery": 148,
+        "lighting": 2,
+        "masonry": 38,
+        "timber": 95
+      }
+    },
+    "TAVERN": {
+      "template": 4,
+      "units": {
+        "furniture": 18,
+        "glazing": 39,
+        "hearth": 3,
+        "joinery": 1591,
+        "lighting": 15,
+        "masonry": 393,
+        "timber": 348,
+        "trim": 6
+      }
+    },
+    "TOOL_WORKSHOP": {
+      "template": 6,
+      "units": {
+        "equipment": 6,
+        "furniture": 11,
+        "glazing": 44,
+        "hearth": 8,
+        "joinery": 848,
+        "lighting": 10,
+        "masonry": 942,
+        "timber": 287,
+        "trim": 3
+      }
+    },
+    "TOWN_HALL": {
+      "template": 8,
+      "units": {
+        "furniture": 54,
+        "glazing": 84,
+        "joinery": 2072,
+        "lighting": 20,
+        "masonry": 1463,
+        "timber": 507,
+        "trim": 53
+      }
+    },
+    "TREE_FARM": {
+      "template": 5,
+      "field": true
+    },
+    "WAREHOUSE": {
+      "template": 8,
+      "units": {
+        "furniture": 48,
+        "joinery": 112,
+        "lighting": 6,
+        "masonry": 592,
+        "timber": 116
+      }
+    }
+  }
+}

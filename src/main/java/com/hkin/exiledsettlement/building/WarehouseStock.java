@@ -16,10 +16,9 @@ public final class WarehouseStock implements Container {
     private final Map<String, Rule> rules = new LinkedHashMap<>();
     private CompoundTag pending;
     private ServerLevel level;
-    private long importedTick = Long.MIN_VALUE;
     private long revision;
     private int cachedQuantity = -1;
-    private Map<Item,Integer> summary;
+    private Map<Item,Integer> summary,plainSummary;
     private com.hkin.exiledsettlement.settlement.SettlementRecord ledgerOwner;
     private Map<Item,Integer> ledgerSnapshot;
     public void attachLedger(ServerLevel world, BuildingRecord building) {
@@ -27,9 +26,9 @@ public final class WarehouseStock implements Container {
         ledgerOwner = SettlementSavedData.get(world).settlements().stream()
                 .filter(s -> s.building(building.id()) == building).findFirst().orElse(null);
         if (ledgerOwner != null) {
-            // Loading and initial legacy-box import establish stock, never fabricate an inbound transaction.
+            // Attach only an in-memory baseline. A read never advances the day
+            // or imports delivered goods. The first actual transfer dates itself.
             ledgerSnapshot = Map.copyOf(summary());
-            if (ledgerOwner.dailyWarehouseLedger().beginDay(Math.floorDiv(world.getDayTime(), 24000L))) SettlementSavedData.get(world).touch();
         }
     }
     private void recordLedgerChange() {
@@ -51,6 +50,15 @@ public final class WarehouseStock implements Container {
             summary=Collections.unmodifiableMap(counts);
         }
         return summary;
+    }
+    public Map<Item,Integer> plainSummary() {
+        if(plainSummary==null){
+            var plain=new LinkedHashMap<Item,Integer>();
+            for(var stack:stacks)if(WarehouseCrafting.plain(stack))
+                plain.merge(stack.getItem(),stack.getCount(),Integer::sum);
+            plainSummary=Collections.unmodifiableMap(plain);
+        }
+        return plainSummary;
     }
     public long revision() { return revision; }
     /** Atomic server-thread replacement after a read-only crafting simulation. */
@@ -81,23 +89,11 @@ public final class WarehouseStock implements Container {
             }
             rules.clear(); var saved=pending.getCompound("Rules");
             for(String id:saved.getAllKeys()) { var r=saved.getCompound(id); rules.put(id,new Rule(Math.max(0,r.getInt("Keep")),r.getBoolean("Discard"))); }
-            pending=null; cachedQuantity=-1; summary=null; revision++;
+            pending=null; cachedQuantity=-1; summary=null;plainSummary=null; revision++;
         }
         // Grow only at the API boundary, never during a container iterator.
         if(stacks.isEmpty()) for(int i=0;i<64;i++) stacks.add(ItemStack.EMPTY);
         return this;
-    }
-    public void importBoxes(ServerLevel world, BuildingRecord building) {
-        if(importedTick<=world.getGameTime() && world.getGameTime()-importedTick>=0 && world.getGameTime()-importedTick<20)return;
-        importedTick=world.getGameTime();
-        for(var at:WarehouseInventoryService.physicalContainers(world,building)) {
-            var box=at.container();
-            for(int i=0;i<box.getContainerSize();i++) {
-                var stack=box.getItem(i); if(stack.isEmpty())continue;
-                var remaining=insert(stack);
-                if(remaining.getCount()!=stack.getCount()) { box.setItem(i,remaining);box.setChanged(); }
-            }
-        }
     }
     public int quantity() { if(cachedQuantity<0)cachedQuantity=stacks.stream().mapToInt(ItemStack::getCount).sum();return cachedQuantity; }
     public int room() { return Math.max(0,CAPACITY-quantity()); }
@@ -132,7 +128,7 @@ public final class WarehouseStock implements Container {
     @Override public ItemStack removeItem(int slot,int amount){var result=getItem(slot).split(Math.max(0,amount));if(!result.isEmpty())setChanged();return result;}
     @Override public ItemStack removeItemNoUpdate(int slot){var result=getItem(slot);if(slot>=0 && slot<stacks.size())stacks.set(slot,ItemStack.EMPTY);setChanged();return result;}
     @Override public void setItem(int slot,ItemStack stack){while(stacks.size()<=slot)stacks.add(ItemStack.EMPTY);stacks.set(slot,stack);setChanged();}
-    @Override public void setChanged(){cachedQuantity=-1;summary=null;revision++;recordLedgerChange();if(level!=null)SettlementSavedData.get(level).touch();}
+    @Override public void setChanged(){cachedQuantity=-1;summary=null;plainSummary=null;revision++;recordLedgerChange();if(level!=null)SettlementSavedData.get(level).touch();}
     @Override public boolean stillValid(Player player){return true;}
     @Override public void clearContent(){stacks.clear();setChanged();}
 }

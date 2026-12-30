@@ -82,6 +82,9 @@ public final class ManualRoadPlacementService {
                 if (at == null || !s.contains(at) || !s.contains(at.above())) {
                     fail("道路地形不通或区块未就绪，整次手动选择已取消"); return;
                 }
+                if(com.hkin.exiledsettlement.terrain.InstantTerrainService.reserved(s,at) && !com.hkin.exiledsettlement.fortification.FortificationService.passage(s,at)){
+                    fail("道路遇到正式建筑或城墙，请从城门穿过");return;
+                }
                 surfaces.add(at.immutable()); validated++; return;
             }
             if (written < surfaces.size()) {
@@ -89,6 +92,7 @@ public final class ManualRoadPlacementService {
                 if (!at.equals(RoadService.findSurface(level, at.getX(), at.getZ(), expectedY))) {
                     fail("道路检查后地形发生变化，整次手动选择已取消"); return;
                 }
+                if(com.hkin.exiledsettlement.fortification.FortificationService.passage(s,at))return;
                 var roads = RoadSpaceData.get(level);
                 if (!RoadService.shouldConvert(level.getBlockState(at), tier, roads.levelAt(at))) return;
                 var snapshot = BlockSnapshot.create(level.dimension(), level, at, Block.UPDATE_CLIENTS);

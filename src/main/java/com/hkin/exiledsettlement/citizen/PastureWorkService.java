@@ -12,7 +12,6 @@ import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.phys.AABB;
 
 import java.util.*;
 
@@ -112,28 +111,7 @@ public final class PastureWorkService {
             return false;
         }
         if (PastureBreedingService.assign(level, settlement, citizen, claimed)) return true;
-        long incoming = settlement.citizens().stream().filter(c -> c.workState() == CitizenWorkState.TO_CAPTURE
-                && pasture.id().equals(c.targetBuildingId())).count();
-        {
-            var bounds = new AABB(pasture.position()).inflate(32, 8, 32);
-            for (var animal : level.getEntitiesOfClass(Animal.class, bounds,
-                    a -> manageable(settlement, pasture, a) && a.canBeLeashed()
-                            && (!a.isBaby() || PastureResidentService.ownedBy(settlement, pasture, a))
-                            && ProductionRegionService.matchesAnimal(pasture, a)).stream()
-                    .sorted(Comparator.comparingDouble(a -> a.blockPosition().distSqr(citizen.lastPosition()))).toList()) {
-                if (claimed.contains(animal.getUUID()) || PastureResidentService.inside(pasture, animal.blockPosition())
-                        || PastureCaptureService.deferred(level, citizen, animal.getUUID())) continue;
-                if (!PastureResidentService.ownedBy(settlement, pasture, animal)) {
-                    if (animals.size() + incoming >= BuildingProductionService.animalCapacity(pasture)
-                            || CitizenWorkService.protectedFromHunting(level, settlement, animal)) continue;
-                }
-                var destination = PastureCaptureService.destination(level, pasture, animal.blockPosition());
-                if (destination != null && citizen.startCapture(pasture.id(), destination, animal.getUUID())) {
-                    claimed.add(animal.getUUID());
-                    return true;
-                }
-            }
-        }
+        if (PastureSearch.assign(level, settlement, pasture, citizen, animals, claimed)) return true;
         if (woolReady && !citizen.hasInventoryItem(stack -> stack.is(Items.SHEARS)))
             citizen.updateWorkFailure("PASTURE_NEEDS_SHEARS");
         else if (!priorFailure.isBlank() && (hasDeferred(level, citizen)
@@ -205,7 +183,7 @@ public final class PastureWorkService {
             }
             worker.swing(InteractionHand.MAIN_HAND);
             if (animal.isAlive()) { data.touch(); return; }
-            CitizenWorkService.collectVisibleHuntingDrops(level, citizen, worker);
+            CitizenWorkService.collectVisibleHuntingDrops(level, settlement, citizen, worker);
         } else if (animal instanceof Sheep sheep) {
             var tool = citizen.inventoryItem(shears);
             boolean settlementWasActive = settlement.active();

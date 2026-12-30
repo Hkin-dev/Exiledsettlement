@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_lamp_double_20261127",
+  "building_type": "lamp_double",
+  "source_interior_facing": "north",
+  "size": [
+    5,
+    5,
+    1
+  ],
+  "anchor": [
+    2,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        2,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        2,
+        0,
+        0
+      ],
+      "block": "minecraft:stone_bricks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        1,
+        0
+      ],
+      "block": "minecraft:cobblestone_wall",
+      "role": "decoration",
+      "state": {
+        "up": "true"
+      }
+    },
+    {
+      "pos": [
+        2,
+        2,
+        0
+      ],
+      "block": "minecraft:spruce_fence",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        3,
+        0
+      ],
+      "block": "minecraft:lantern",
+      "role": "decoration",
+      "state": {
+        "hanging": "true"
+      }
+    },
+    {
+      "pos": [
+        1,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "east",
+        "half": "top",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        2,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_fence",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        3,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "west",
+        "half": "top",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        4,
+        3,
+        0
+      ],
+      "block": "minecraft:lantern",
+      "role": "decoration",
+      "state": {
+        "hanging": "true"
+      }
+    },
+    {
+      "pos": [
+        0,
+        4,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        1,
+        4,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        2,
+        4,
+        0
+      ],
+      "block": "minecraft:stripped_spruce_log",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        3,
+        4,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        4,
+        4,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 package com.hkin.exiledsettlement.blueprint;
 
+import com.hkin.exiledsettlement.terrain.TerrainSurface;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.BlockTags;
@@ -53,6 +54,7 @@ public final class FoundingCampPlacementRules {
                 String reason=bounds(level,pos);
                 if(!reason.isEmpty()) return failure(pos,reason);
                 var current=level.getBlockState(pos);
+                if(TerrainSurface.unstableSediment(level,pos,current)) return failure(pos,"FOUNDING_CAMP_GROUND");
                 boolean sturdy=current.isFaceSturdy(level,pos,Direction.UP)
                         && !current.is(BlockTags.LOGS) && !current.is(BlockTags.LEAVES)
                         && current.getFluidState().isEmpty();

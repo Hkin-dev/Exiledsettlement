@@ -19,6 +19,23 @@ public final class BuildingRepairService {
     private BuildingRepairService() {
     }
 
+    /** Use the same ownership checks at inspection, assignment and arrival. */
+    public static boolean automaticAt(SettlementRecord town, BlockPos at) {
+        return at!=null && town.contains(at) && !town.terrain().suppressed.contains(at.asLong())
+                && !MobRecoveryService.owns(town,at) && !town.community().danger(at)
+                && !com.hkin.exiledsettlement.blueprint.BuildingWorkPolicy.automaticForbidden(town,null,at);
+    }
+
+    public static boolean irrigationMaintenance(ServerLevel level, SettlementRecord town, BuildingRecord field) {
+        if (!town.autonomous() || !field.active() || field.demolitionQueued()
+                || field.type()!=BuildingType.FARM_FIELD && field.type()!=BuildingType.MELON_FIELD) return false;
+        var service = com.hkin.exiledsettlement.blueprint.IrrigationConstructionService.inspect(level,field);
+        if (!service.observed()) return false;
+        boolean changed = false;
+        for (var at : service.refill()) if (automaticAt(town,at)) changed |= field.markDamaged(at);
+        return changed;
+    }
+
     public static void recordExplosionDamage(ServerLevel level, List<BlockPos> affectedBlocks) {
         SettlementSavedData data = SettlementSavedData.get(level);
         RoadSpaceData roads = RoadSpaceData.get(level);
@@ -52,12 +69,14 @@ public final class BuildingRepairService {
     public static boolean clearRepair(
             SettlementRecord settlement, @Nullable BuildingRecord building, BlockPos position
     ) {
+        settlement.repairs.completed(building,position);
         if (building == null) return settlement.clearRoadRepair(position);
         boolean changed = building.clearRepairPosition(position);
         var template = BlueprintTemplates.createForBuilding(building);
         var placement = template.placementAt(position);
         if (placement != null && BlueprintPlacementGroups.isPaired(placement.state())) {
             for (var part : BlueprintPlacementGroups.parts(template, placement)) {
+                settlement.repairs.completed(building,part.position());
                 changed |= building.clearRepairPosition(part.position());
             }
         }
@@ -75,11 +94,10 @@ public final class BuildingRepairService {
 
     @Nullable
     private static BlockState expectedBuildingState(BuildingRecord building, BlockPos position) {
-        if (!BlueprintTemplates.supports(building.type())) return null;
-        for (BlueprintPlacement placement : BlueprintTemplates.createForBuilding(building).placements()) {
-            if (placement.position().equals(position) && placement.mode().isFinalStructure()
-                    && !placement.state().isAir()) return placement.state();
-        }
-        return null;
+        if (!BlueprintTemplates.hasTemplate(building)) return null;
+        var template=BlueprintTemplates.createForBuilding(building);
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.reference(template,position))return null;
+        var goal=template.placementAt(position);
+        return goal!=null && goal.mode().isFinalStructure() && !goal.state().isAir() ? goal.state() : null;
     }
 }

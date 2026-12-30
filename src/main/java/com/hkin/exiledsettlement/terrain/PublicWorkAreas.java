@@ -11,6 +11,26 @@ public final class PublicWorkAreas {
     public static final int SIZE=16;
     private PublicWorkAreas() {}
     public static long area(BlockPos at){return BlockPos.asLong(Math.floorDiv(at.getX(),SIZE),0,Math.floorDiv(at.getZ(),SIZE));}
+    /** A column supporting a road is still earthwork. The road flag
+     * controls its grade, ownership and dispatch order, not the worker's
+     * ability to stand on the bank or to return safely from a cut. */
+    public static boolean embankment(TerrainProject p) {
+        return p!=null && p.publicGround && !p.explicit && !p.pitFill && !p.bridge
+                && !p.areaClearance && !p.roadReclaim && p.escapeFor==null;
+    }
+    /** Bridge approach construction already has a surveyed grade per
+     * column. Use that same grade for dispatch and for arrival. */
+    public static BlockPos approach(SettlementRecord town,TerrainProject p,BlockPos at) {
+        if(p==null || at==null)return null;
+        if(!p.road)return BridgeBankGrading.shoulder(town,p,at);
+        var route=com.hkin.exiledsettlement.road.BridgeRoadConnections.approach(town,p,at);
+        return route==null?null:route.cellInColumn(at);
+    }
+    public static boolean unattended(SettlementRecord town,BlueprintRecord site) {
+        return town.autonomous() && site!=null && embankment(site.terrainProject())
+                && site.assignmentMode()==com.hkin.exiledsettlement.building.WorksiteAssignmentMode.AUTO
+                && applies(town,site);
+    }
     public static boolean applies(SettlementRecord s,BlueprintRecord b){
         var p=b==null?null:b.terrainProject();
         return p!=null && (p.publicGround || p.road) && !p.bridge && p.escapeFor==null

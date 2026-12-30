@@ -10,7 +10,7 @@ public final class NavigationJourney {
     private BlockPos target;
     private static final class Attempt {
         int failures,detourStage;
-        long retryAt,progressAt,lastSeen,bestAt;
+        long retryAt,progressAt,lastSeen,bestAt,avoidRoadsUntil;
         double best=Double.POSITIVE_INFINITY;
         BlockPos last;
         boolean loop;
@@ -20,6 +20,10 @@ public final class NavigationJourney {
     }
     private record Edge(BlockPos from,BlockPos to) { }
     public void begin(BlockPos destination,BlockPos feet,double distance,long now){
+        // A caller may start the next leg as soon as it reaches the adjacent stand.
+        // Keep interrupted searches, but never make a return trip inherit the path
+        // already walked on arrival. This is route memory only, not a work-range check.
+        if (target != null && !destination.equals(target) && feet.distSqr(target) <= 2.0) arrived(now);
         attempts.entrySet().removeIf(e->now-e.getValue().lastSeen>2400);
         target=destination.immutable();active=attempts.computeIfAbsent(target,k->{var a=new Attempt();a.progressAt=now;a.bestAt=now;return a;});
         active.detourStage=Math.max(active.detourStage,(int)Math.min(3,Math.max(0,now-active.bestAt)/200));
@@ -43,6 +47,13 @@ public final class NavigationJourney {
         return progress && !active.loop;
     }
     public boolean waiting(long now){return active!=null && now<active.retryAt;}
+    /** CPU admission wait is neither physical progress nor a failed route. */
+    public void excludeBudgetWait(long ticks,long now){
+        if(active==null || ticks<=0)return;
+        active.progressAt=Math.min(now,active.progressAt+ticks);
+        active.bestAt=Math.min(now,active.bestAt+ticks);
+        active.lastSeen=now;
+    }
     public long progressAt(){return active==null?0:active.progressAt;}
     public int failures(){return active==null?0:active.failures;}
     public boolean looping(){return active!=null && active.loop;}
@@ -63,7 +74,15 @@ public final class NavigationJourney {
     }
     public void arrived(long now){
         if(active==null)return;
-        active.failures=0;active.detourStage=0;active.bestAt=now;active.retryAt=0;active.progressAt=now;active.loop=false;active.edges.clear();active.rejected.clear();
+        attempts.remove(target);
+        active = null;
+        target = null;
+    }
+    public void avoidRoadsUntil(long until) {
+        if (active != null) active.avoidRoadsUntil = until;
+    }
+    public boolean canUseRoads(long now) {
+        return active == null || now >= active.avoidRoadsUntil;
     }
     public void geometryChanged(long now){if(active!=null)active.retryAt=Math.min(active.retryAt,now);}
     /** Vanilla ends within its arrival tolerance; remember the requested endpoint too. */

@@ -38,6 +38,8 @@ public final class SettlementSavedData extends SavedData {
     private static final Factory<SettlementSavedData> FACTORY = new Factory<>(SettlementSavedData::new, SettlementSavedData::load);
 
     private final Map<UUID, SettlementRecord> settlements = new LinkedHashMap<>();
+    private final Map<Integer, CompoundTag> preservedSettlements = new java.util.TreeMap<>();
+    private CompoundTag unreadableRoot;
 
     public static SettlementSavedData get(ServerLevel level) {
         return level.getDataStorage().computeIfAbsent(FACTORY, DATA_NAME);
@@ -51,6 +53,7 @@ public final class SettlementSavedData extends SavedData {
                     "Settlement data schema {} is outside the supported range {}-{}. "
                             + "The settlement data was not loaded to avoid silent corruption.",
                     schemaVersion, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION);
+            data.unreadableRoot = tag.copy();
             return data;
         }
         if (schemaVersion < SCHEMA_VERSION) {
@@ -60,23 +63,102 @@ public final class SettlementSavedData extends SavedData {
                     schemaVersion, SCHEMA_VERSION);
         }
 
+        if (tag.contains(SETTLEMENTS_TAG) && (!(tag.get(SETTLEMENTS_TAG) instanceof ListTag list)
+                || !list.isEmpty() && list.getElementType() != Tag.TAG_COMPOUND)) {
+            ExiledSettlementMod.LOGGER.error("Settlement list has an unreadable type. Preserving the original data.");
+            data.unreadableRoot = tag.copy();
+            return data;
+        }
         ListTag settlementsTag = tag.getList(SETTLEMENTS_TAG, Tag.TAG_COMPOUND);
+        var lastReadableIndex = new java.util.HashMap<UUID, Integer>();
         for (int i = 0; i < settlementsTag.size(); i++) {
             try {
                 SettlementRecord settlement = SettlementRecord.load(settlementsTag.getCompound(i), registries);
+                var previous = lastReadableIndex.put(settlement.id(), i);
+                if (previous != null) {
+                    // Older versions select the last readable record for an ID. Retain its predecessors verbatim.
+                    data.preservedSettlements.put(previous, settlementsTag.getCompound(previous).copy());
+                    data.settlements.remove(settlement.id());
+                    ExiledSettlementMod.LOGGER.warn("Preserving earlier settlement {} at index {}, using index {}.",
+                            settlement.id(), previous, i);
+                }
                 data.settlements.put(settlement.id(), settlement);
             } catch (RuntimeException exception) {
-                ExiledSettlementMod.LOGGER.error("Skipped an invalid settlement record at index {}.", i, exception);
+                data.preservedSettlements.put(i, settlementsTag.getCompound(i).copy());
+                ExiledSettlementMod.LOGGER.error("Preserving unreadable settlement record at index {}.", i, exception);
             }
         }
+        for (var town : data.settlements.values()) {
+            int merged = com.hkin.exiledsettlement.terrain.TerrainChildLifecycle.reconcileSharedClearance(town);
+            if (merged > 0) {
+                ExiledSettlementMod.LOGGER.info("Merged {} repeated public clearance requests in {}", merged, town.id());
+                data.setDirty();
+            }
+        }
+        data.expandLoadedBoundaries();
         return data;
+    }
+
+    /** No world/chunk access. Resolve only after every original boundary loaded.
+     * Competing expansions both wait, independent of NBT record order. */
+    private void expandLoadedBoundaries(){
+        for(var settlement:settlements.values()){
+            int desired=Math.max(settlement.boundaryRadiusChunks(),settlement.level().boundaryRadiusChunks());
+            if(!settlement.active() || desired==settlement.boundaryRadiusChunks())continue;
+            boolean conflict=settlements.values().stream().filter(other->other!=settlement && other.active()).anyMatch(other->{
+                var a=new net.minecraft.world.level.ChunkPos(settlement.corePosition());
+                var b=new net.minecraft.world.level.ChunkPos(other.corePosition());
+                int otherDesired=Math.max(other.boundaryRadiusChunks(),other.level().boundaryRadiusChunks());
+                return Math.abs((long)a.x-b.x)<=desired+(long)otherDesired && Math.abs((long)a.z-b.z)<=desired+(long)otherDesired
+                        || overlapsProposedBoundary(other,settlement.corePosition(),desired);
+            });
+            if(!conflict){settlement.expandBoundaryTo(desired);setDirty();}
+            else {
+                String message="领地扩边至半径"+desired+"区块暂缓：与邻近聚落领土或扩边范围冲突，保留当前领地。";
+                if(settlement.community().events.stream().noneMatch(e->e.endsWith(message))){
+                    settlement.community().event(Math.max(0,settlement.community().lastDay),message);setDirty();
+                }
+                ExiledSettlementMod.LOGGER.warn("Territory expansion deferred: settlement={}, current={}, desired={}",settlement.id(),settlement.boundaryRadiusChunks(),desired);
+            }
+        }
+    }
+
+    public boolean canExpandBoundary(SettlementRecord settlement,int radius){
+        return settlements.values().stream().filter(other->other!=settlement && other.active())
+                .noneMatch(other->overlapsProposedBoundary(other,settlement.corePosition(),Math.max(radius,settlement.boundaryRadiusChunks())));
     }
 
     @Override
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
+        return save(tag, registries, false);
+    }
+
+    @Override
+    public void save(java.io.File file, HolderLookup.Provider registries) {
+        if (!isDirty()) return;
+        // Let NeoForge own the copy, write ordering, atomic replacement and shutdown flush.
+        // A separate view keeps write-only tags out of snapshots requested by other callers.
+        var fileView = new SavedData() {
+            @Override public CompoundTag save(CompoundTag tag, HolderLookup.Provider lookup) {
+                return SettlementSavedData.this.save(tag, lookup, true);
+            }
+        };
+        fileView.setDirty();
+        fileView.save(file, registries);
+        setDirty(false);
+    }
+
+    private CompoundTag save(CompoundTag tag, HolderLookup.Provider registries, boolean fileSnapshot) {
+        if (unreadableRoot != null) return unreadableRoot.copy();
         tag.putInt(SCHEMA_VERSION_TAG, SCHEMA_VERSION);
         ListTag settlementsTag = new ListTag();
-        settlements.values().forEach(settlement -> settlementsTag.add(settlement.save(registries)));
+        var readable = settlements.values().iterator();
+        for (var preserved : preservedSettlements.entrySet()) {
+            while (readable.hasNext() && settlementsTag.size() < preserved.getKey())
+                settlementsTag.add(readable.next().save(registries, fileSnapshot));
+            settlementsTag.add(preserved.getValue().copy());
+        }
+        readable.forEachRemaining(settlement -> settlementsTag.add(settlement.save(registries, fileSnapshot)));
         tag.put(SETTLEMENTS_TAG, settlementsTag);
         return tag;
     }
@@ -87,6 +169,7 @@ public final class SettlementSavedData extends SavedData {
     }
 
     public OperationResult<SettlementRecord> createOrRecover(BlockPos corePosition, UUID ownerId, String name) {
+        if (unreadableRoot != null) return OperationResult.failure("聚落存档格式无法读取，原始数据已保留");
         SettlementRecord existing = findByCore(corePosition).orElse(null);
         if (existing != null) {
             if (!existing.isOwner(ownerId)) {
@@ -95,6 +178,9 @@ public final class SettlementSavedData extends SavedData {
             if (existing.active()) {
                 return OperationResult.failure("ALREADY_REGISTERED");
             }
+            int desired=Math.max(existing.boundaryRadiusChunks(),existing.level().boundaryRadiusChunks());
+            if(!canExpandBoundary(existing,desired))return OperationResult.failure("TERRITORY_EXPANSION_BLOCKED");
+            existing.expandBoundaryTo(desired);
             if (existing.activate()) {
                 setDirty();
             }
@@ -408,6 +494,30 @@ public final class SettlementSavedData extends SavedData {
                 .min(Comparator.comparingDouble(settlement -> settlement.corePosition().distSqr(position)));
     }
 
+    // Server-thread view shared by the scheduled services for this tick.
+    // A FULL chunk can be visible while its entities are not being simulated.
+    // Foreground play and other legitimate ticket owners still count. Manual
+    // settlements retain their own existing service-specific loading rules.
+    private int rosterTick;
+    private java.util.Set<SettlementRecord> simulationRoster;
+
+    public java.util.Set<SettlementRecord> simulation(ServerLevel level) {
+        int tick=level.getServer().getTickCount();
+        if (simulationRoster==null || tick!=rosterTick) {
+            var participants=new java.util.LinkedHashSet<SettlementRecord>();
+            boolean running=level.getServer().tickRateManager().runsNormally();
+            for (var town:settlements.values()) {
+                if (!town.active() || !town.autonomous()
+                        || running && level.isPositionEntityTicking(town.corePosition())) participants.add(town);
+            }
+            simulationRoster=Collections.unmodifiableSet(participants);
+            rosterTick=tick;
+        }
+        return simulationRoster;
+    }
+
+    // Ownership, protection, registration, refunds and persistence always
+    // consult the complete registry, including towns waiting for their turn.
     public Collection<SettlementRecord> settlements() {
         return Collections.unmodifiableCollection(settlements.values());
     }

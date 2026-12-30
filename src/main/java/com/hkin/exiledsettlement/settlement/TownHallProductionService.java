@@ -14,7 +14,7 @@ public final class TownHallProductionService {
     public static void tickLevel(ServerLevel level) {
         long day = Math.floorDiv(level.getDayTime(), 24000L);
         SettlementSavedData data = SettlementSavedData.get(level);
-        for (SettlementRecord settlement : data.settlements()) {
+        for (SettlementRecord settlement : data.simulation(level)) {
             if (!settlement.active() || settlement.appointmentProductionDay() >= day) continue;
             BuildingRecord hall = settlement.buildings().stream()
                     .filter(BuildingRecord::operational)

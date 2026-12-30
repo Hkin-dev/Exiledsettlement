@@ -50,6 +50,7 @@ public final class CustomProjectionService {
    try {
     if (u.snapshot==null) {
      u.snapshot=u.decoding.join(); var data=SettlementSavedData.get(level); var t=u.snapshot.template();
+     if(!CustomTemplateSnapshot.fortificationData(t).isEmpty() || u.snapshot.hasJunctionSource())throw new IllegalArgumentException("城防请使用服务端墙线规划，不能上传城防归属记录");
      u.settlement=data.findContaining(t.anchor()).orElse(null);
      if (u.settlement==null || !u.settlement.isMember(player.getUUID()) || u.settlement.blueprintAt(t.anchor())!=null || u.settlement.buildingAt(t.anchor())!=null) throw new IllegalArgumentException("没有建筑权限，或该登记位置已占用");
      for (var e:t.entrances()) if (!u.settlement.contains(e.position()) || !level.hasChunkAt(e.position())) throw new IllegalArgumentException("入口不在已加载领土内");
@@ -64,8 +65,8 @@ public final class CustomProjectionService {
     }
     if (u.index==t.placements().size()) {
      var result=BlueprintService.placeCustomValidated(level,player.getUUID(),u.snapshot,player,u.clearances);
-     if (!result.success()) throw new IllegalArgumentException(result.reason());
-     player.displayClientMessage(Component.literal("已创建自定义建筑工地："+u.snapshot.name()+"；已建方块自动计入，居民从公共库存取料施工"),false); iterator.remove();
+     if (!result.success()) throw new IllegalArgumentException("MATERIALS_MISSING".equals(result.reason()) ? "仓库建材不足，未登记工地" : result.reason());
+     player.displayClientMessage(Component.literal("已创建自定义建筑工地："+u.snapshot.name()+"，已扣除剩余部分所需的建材。"),false); iterator.remove();
     }
    } catch (RuntimeException error) { iterator.remove(); Throwable cause=error.getCause()==null?error:error.getCause(); fail(player,"投影导入失败："+cause.getMessage()); }
    if (budget<=0) break;

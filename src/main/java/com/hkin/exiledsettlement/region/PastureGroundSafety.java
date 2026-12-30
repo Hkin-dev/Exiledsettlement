@@ -235,9 +235,7 @@ public final class PastureGroundSafety {
         if(parent!=null){var r=parent.region();if(r.groundPaused)return "GROUND_MAINTENANCE_PAUSED";
             if(!site.terrainProject().name.startsWith("牧场安全") && !RegionGroundService.columnWait(l,s,parent,p).isEmpty())return r.type==BuildingType.TREE_FARM?"FORESTRY_CLEARANCE_PENDING":"ANIMAL_GROUND_OCCUPIED";
         }
-        for(var a:l.getEntitiesOfClass(Animal.class,new AABB(p).inflate(1,2,1),Entity::isAlive))
-            if(step.fill()?a.getBoundingBox().intersects(new AABB(p)):a.blockPosition().below().equals(p))return "ANIMAL_GROUND_OCCUPIED";
-        return "";
+        return com.hkin.exiledsettlement.blueprint.ConstructionAnimalSafety.ground(l,s,project,step,parent!=null);
     }
     private static BlueprintRecord job(SettlementRecord s,UUID building){return s.blueprints().stream().filter(b->b.region()!=null && b.region().type==BuildingType.PASTURE_AREA && building!=null && building.equals(b.region().workingBuilding) && !b.cancellationQueued()).findFirst().orElse(null);}
     private static BlockPos destination(ServerLevel l,ProductionRegion r,boolean into){

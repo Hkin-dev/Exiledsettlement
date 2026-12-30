@@ -96,7 +96,7 @@ public final class SettlementWildlifeService {
     /** Called by the normal server tick; one settlement per ten seconds per dimension. */
     public static void tickLevel(ServerLevel level) {
         if(level.getGameTime()%CHECK_INTERVAL_TICKS!=73)return;
-        var settlements=SettlementSavedData.get(level).settlements().stream().filter(SettlementRecord::active)
+        var settlements=SettlementSavedData.get(level).simulation(level).stream().filter(SettlementRecord::active)
                 .sorted(Comparator.comparing(s->s.id().toString())).toList();
         if(settlements.isEmpty())return;
         State state=state(level);if(state.lastCheck==level.getGameTime())return;
@@ -219,7 +219,7 @@ public final class SettlementWildlifeService {
         for(var settlement:SettlementSavedData.get(level).settlements()) {
             for(var building:settlement.buildings())if(inBounds(feet,building.minCorner(),building.maxCorner(),3))return true;
             for(var blueprint:settlement.blueprints()) {
-                if(BlueprintTemplates.supports(blueprint.type())) {
+                if(BlueprintTemplates.hasTemplate(blueprint)) {
                     var template=BlueprintTemplates.create(blueprint);
                     if(inBounds(feet,template.minCorner(),template.maxCorner(),3))return true;
                 }else if(inBounds(feet,blueprint.areaMin(),blueprint.areaMax(),3))return true;

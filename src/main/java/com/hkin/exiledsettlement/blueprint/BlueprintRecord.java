@@ -71,7 +71,7 @@ public final class BlueprintRecord {
     public FarmEarthworkPlan earthworkPlan() { return earthworkPlan; }
     public BlueprintRecord withEarthworkPlan(FarmEarthworkPlan plan) { earthworkPlan=plan; return this; }
     public CustomTemplateSnapshot customTemplate() { return customTemplate; }
-    public BlueprintRecord withCustomTemplate(CustomTemplateSnapshot snapshot) { customTemplate=snapshot; return this; }
+    public BlueprintRecord withCustomTemplate(CustomTemplateSnapshot snapshot) { customTemplate=snapshot; BlueprintTemplates.invalidate(this); return this; }
     private final UUID id;
     private final BuildingType type;
     private final BlockPos anchor;
@@ -80,6 +80,34 @@ public final class BlueprintRecord {
     private final UUID ownerId;
     private final boolean refundItem;
     private final int structureVersion;
+    // The opening belongs to the building work order. It is a physical
+    // obligation to restore the shell, not a worker lock or a stock credit.
+    private TemporaryPassage.Opening passage;
+    TemporaryPassage.Opening passage() { return passage; }
+    void setPassage(TemporaryPassage.Opening value) { passage=value; }
+    private SiteStock materials = new SiteStock();
+    private SiteStock access = new SiteStock();
+    public SiteStock materials() { return materials.forSite(id); }
+    public SiteStock accessStock() { return access.forSite(id); }
+    public void releaseStock(java.util.List<SiteStock> refunds) {
+        if (!materials.empty()) refunds.add(materials);
+        if (!access.empty()) refunds.add(access);
+        materials = new SiteStock();
+        access = new SiteStock();
+    }
+    public final com.hkin.exiledsettlement.building.WorksitePermission permission = new com.hkin.exiledsettlement.building.WorksitePermission();
+    public final com.hkin.exiledsettlement.citizen.ConstructionEffort effort = new com.hkin.exiledsettlement.citizen.ConstructionEffort();
+    private int constructionPrice;
+    public int constructionPrice() { return constructionPrice; }
+    public boolean primaryMaterials() { return constructionPrice!=0; }
+    public void usePrimaryMaterials() {
+        int price=PrimaryMaterials.forOrder(type,templateVersion);
+        if (constructionPrice!=0 && constructionPrice!=price) throw new IllegalStateException("Existing order already priced");
+        if (constructionPrice!=price) {
+            constructionPrice=price;
+            BlueprintTemplates.invalidate(this);
+        }
+    }
     private final int templateVersion;
     private int progressIndex;
     private final BlockPos areaMin;
@@ -92,6 +120,15 @@ public final class BlueprintRecord {
     private final Map<BlockPos, BlockPos> temporaryFootingParents;
     private final Map<BlockPos, Integer> temporaryFootingOrders;
     private int nextTemporaryFootingOrder;
+    // The placement key describes the support in the world. A recoverable
+    // receipt remembers the single physical stack behind it and its store.
+    // Missing = a legacy support. Empty = a creative placement, no refund.
+    private final Map<BlockPos,SiteStock> supportReceipts=new LinkedHashMap<>();
+    public void bindSupport(BlockPos pos, SiteStock payment){
+        if(!hasTemporaryFooting(pos) || supportReceipts.putIfAbsent(pos.immutable(),payment)!=null)
+            throw new IllegalStateException("Support payment without a unique placement");
+    }
+    public SiteStock supportReceipt(BlockPos pos){return supportReceipts.get(pos);}
     // Runtime coordination only: never persist a lock across a world reload.
     private UUID scaffoldWorker;
     private final com.hkin.exiledsettlement.citizen.ConstructionSiteController constructionController =
@@ -336,8 +373,18 @@ public final class BlueprintRecord {
                 default -> 1;
             };
         }
-        if (structureVersion >= STRUCTURE_VERSION) {
-            return BlueprintTemplates.currentTemplateVersion(type);
+        if (structureVersion >= 19) {
+            // Untagged version-19 plans used the pre-promotion shapes. An in-progress
+            // plan must reconstruct the same ordered placements after an update.
+            return switch (type) {
+                case WAREHOUSE, TOWN_HALL, ADVANCED_HOUSE_2 -> 7;
+                case ADVANCED_HOUSE_1, ADVANCED_HOUSE_3, FARM_FIELD, MELON_FIELD, PASTURE_AREA -> 6;
+                case HOUSE_3, TOOL_WORKSHOP, SAWMILL, SCHOOL, WOODSHED -> 5;
+                case STARTER_CAMP, HOUSE, HUNTING_LODGE, FISHING_HUT, TREE_FARM, SIGNPOST -> 4;
+                case MARKET, TAVERN, BENCH, FLOWERBED -> 3;
+                case MINE, APARTMENT, FORESTER_LODGE, LAMP_SMALL, LAMP_ARM, LAMP_DOUBLE, WELL -> 2;
+                default -> 1;
+            };
         }
         if (structureVersion >= 12 && structureVersion <= 14) {
             return switch (type) {
@@ -401,6 +448,7 @@ public final class BlueprintRecord {
     public BlockPos areaMax() { return productionSite!=null?productionSite.template().maxCorner():region!=null && region.surveyed?region.max():customTemplate == null ? areaMax : customTemplate.template().maxCorner(); }
     /** The stored area corners are selection data; ordinary buildings store only their anchor there. */
     public boolean containsColumn(BlockPos position) {
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(type)&&customTemplate!=null)return com.hkin.exiledsettlement.fortification.FortificationService.column(customTemplate.template(),position);
         if(productionSite!=null)return productionSite.containsColumn(position);
         if(region!=null) {
             if(region.surveyed)return region.cell(position)!=null;
@@ -427,6 +475,10 @@ public final class BlueprintRecord {
     }
     public Map<BlockPos, Item> temporaryFootings() {
         return Collections.unmodifiableMap(temporaryFootings);
+    }
+
+    public boolean hasTemporaryFootings() {
+        return !temporaryFootings.isEmpty();
     }
 
     public boolean hasTemporaryFooting(BlockPos position) {
@@ -457,6 +509,7 @@ public final class BlueprintRecord {
 
     public boolean removeTemporaryFooting(BlockPos position) {
         if (temporaryFootings.remove(position) == null) return false;
+        supportReceipts.remove(position);
         temporaryFootingParents.remove(position);
         // Vanilla scaffolding can collapse several cells after one support
         // changes. If the vanished cell was in the middle of a recorded access
@@ -519,9 +572,14 @@ public final class BlueprintRecord {
     }
 
     public CompoundTag save() {
+        return save(com.hkin.exiledsettlement.terrain.TerrainProject::save);
+    }
+
+    public CompoundTag save(java.util.function.Function<com.hkin.exiledsettlement.terrain.TerrainProject, CompoundTag> terrainWriter) {
         CompoundTag tag = new CompoundTag();
-        if(terrainProject!=null)tag.put("TerrainProject",terrainProject.save());
+        if(terrainProject!=null)tag.put("TerrainProject",terrainWriter.apply(terrainProject));
         if (earthworkPlan != null) tag.put("FarmEarthwork", earthworkPlan.save());
+        if (passage != null) tag.put("TemporaryPassage",passage.save());
         if(productionSite!=null)tag.put("ProductionSite",productionSite.save());
         else if(region!=null)tag.put("ProductionRegion",region.save());
         if (customTemplate != null) tag.put("CustomTemplate", customTemplate.save());
@@ -534,6 +592,10 @@ public final class BlueprintRecord {
         tag.putBoolean(REFUND_ITEM_TAG, refundItem);
         tag.putInt(STRUCTURE_VERSION_TAG, structureVersion);
         tag.putInt(TEMPLATE_VERSION_TAG, templateVersion);
+        if (materials.ordered() || !materials.empty()) tag.put("SiteMaterials",materials.save());
+        if (!access.empty()) tag.put("AccessMaterials",access.save());
+        effort.saveInto(tag);
+        if (primaryMaterials()) tag.putInt("ConstructionPrice", constructionPrice);
         tag.putInt(PROGRESS_INDEX_TAG, progressIndex);
         if (dynamicArea) {
             tag.putLong(AREA_MIN_TAG, areaMin.asLong());
@@ -547,6 +609,8 @@ public final class BlueprintRecord {
             CompoundTag footing = new CompoundTag();
             footing.putLong(FOOTING_POSITION_TAG, position.asLong());
             footing.putString(FOOTING_ITEM_TAG, BuiltInRegistries.ITEM.getKey(item).toString());
+            var payment=supportReceipts.get(position);
+            if(payment!=null)footing.put("Payment",payment.save());
             BlockPos parent = temporaryFootingParents.get(position);
             if (parent != null) footing.putLong(FOOTING_PARENT_TAG, parent.asLong());
             footing.putInt(FOOTING_ORDER_TAG, temporaryFootingOrder(position));
@@ -580,6 +644,7 @@ public final class BlueprintRecord {
         Map<BlockPos, Item> temporaryFootings = new LinkedHashMap<>();
         Map<BlockPos, BlockPos> temporaryFootingParents = new LinkedHashMap<>();
         Map<BlockPos, Integer> temporaryFootingOrders = new LinkedHashMap<>();
+        Map<BlockPos,SiteStock> receipts=new LinkedHashMap<>();
         ListTag footings = tag.getList(TEMPORARY_FOOTINGS_TAG, Tag.TAG_COMPOUND);
         for (int index = 0; index < footings.size(); index++) {
             CompoundTag footing = footings.getCompound(index);
@@ -588,7 +653,19 @@ public final class BlueprintRecord {
             Item item = BuiltInRegistries.ITEM.get(itemId);
             if (item != Items.AIR) {
                 BlockPos position = BlockPos.of(footing.getLong(FOOTING_POSITION_TAG));
-                temporaryFootings.put(position, item);
+                if(temporaryFootings.putIfAbsent(position,item)!=null)
+                    throw new IllegalArgumentException("Duplicate temporary support");
+                if(footing.contains("Payment")){
+                    var payment=footing.getCompound("Payment");
+                    var lots=payment.getList("Items",Tag.TAG_COMPOUND);
+                    if(!payment.contains("Items",Tag.TAG_LIST) || lots.size()>1
+                            || lots.size()==1 && (!lots.getCompound(0).getString("Price").equals(itemId.toString())
+                            || lots.getCompound(0).getCompound("Goods").getInt("count")!=1))
+                        throw new IllegalArgumentException("Invalid temporary support payment");
+                    var record=new SiteStock();
+                    record.load(payment);
+                    receipts.put(position,record);
+                }
                 if (footing.contains(FOOTING_PARENT_TAG)) {
                     temporaryFootingParents.put(position, BlockPos.of(footing.getLong(FOOTING_PARENT_TAG)));
                 }
@@ -640,6 +717,13 @@ public final class BlueprintRecord {
         if (tag.contains("CustomTemplate")) loaded.withCustomTemplate(CustomTemplateSnapshot.load(tag.getCompound("CustomTemplate")));
         if(tag.contains("TerrainProject"))loaded.withTerrainProject(com.hkin.exiledsettlement.terrain.TerrainProject.load(tag.getCompound("TerrainProject")));
         if (tag.contains("FarmEarthwork")) loaded.withEarthworkPlan(FarmEarthworkPlan.load(tag.getCompound("FarmEarthwork")));
+        loaded.materials.load(tag.getCompound("SiteMaterials"));
+        if (tag.contains("TemporaryPassage",Tag.TAG_COMPOUND))
+            loaded.passage=TemporaryPassage.Opening.load(tag.getCompound("TemporaryPassage"));
+        loaded.access.load(tag.getCompound("AccessMaterials"));
+        loaded.supportReceipts.putAll(receipts);
+        loaded.effort.load(tag);
+        loaded.constructionPrice = com.hkin.exiledsettlement.blueprint.PrimaryMaterials.readVersion(tag);
         return loaded;
     }
 

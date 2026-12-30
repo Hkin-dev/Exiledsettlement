@@ -25,6 +25,7 @@ public final class BlueprintCancellationService {
             List<BlueprintPlacement> placements = template.placements();
             for (int index = placements.size() - 1; index >= 0; index--) {
                 BlueprintPlacement placement = placements.get(index);
+                if(com.hkin.exiledsettlement.fortification.WallJunctions.retained(level,blueprint.id(),blueprint.type(),placement.position()))continue;
                 if(blueprint.terrainProject()!=null || blueprint.region()!=null || blueprint.productionSite()!=null || retainedFarmSoil(blueprint,placement)) continue;
                 if (!placement.mode().isFinalStructure()
                         || BlueprintPlacementGroups.claimed(template, placement, claimedPositions)
@@ -66,6 +67,7 @@ public final class BlueprintCancellationService {
     public static boolean removePlacedBlock(
             ServerLevel level, BlueprintRecord blueprint, BlockPos position, Entity worker
     ) {
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.retained(level,blueprint.id(),blueprint.type(),position))return false;
         var settlement=com.hkin.exiledsettlement.settlement.SettlementSavedData.get(level).findContaining(position).orElse(null);
         if(settlement!=null && com.hkin.exiledsettlement.terrain.TerrainService.protectedPublicColumn(settlement,blueprint.terrainProject(),position))return false;
         Item footingItem = blueprint.temporaryFootingItem(position);
@@ -75,9 +77,7 @@ public final class BlueprintCancellationService {
                 blueprint.removeTemporaryFooting(position);
                 return true;
             }
-            if (!com.hkin.exiledsettlement.citizen.ResidentBlockDrops.destroy(level, position, worker)) return false;
-            blueprint.removeTemporaryFooting(position);
-            return true;
+            return com.hkin.exiledsettlement.citizen.ResidentBlockDrops.recoverAccess(level, position, worker, blueprint);
         }
         if(blueprint.productionSite()!=null)return false;
         BlueprintPlacement placement = BlueprintTemplates.create(blueprint).placements().stream()
@@ -90,7 +90,7 @@ public final class BlueprintCancellationService {
         if (placement == null) return false;
         return BlueprintPlacementGroups.isPaired(placement.state())
                 ? BlueprintPlacementGroups.remove(level, BlueprintTemplates.create(blueprint), placement, worker)
-                : com.hkin.exiledsettlement.citizen.ResidentBlockDrops.destroy(level, position, worker);
+                : com.hkin.exiledsettlement.citizen.ResidentBlockDrops.destroy(level, position, worker, placement);
     }
 
     private static boolean supportsResident(ServerLevel level, BlockPos position) {

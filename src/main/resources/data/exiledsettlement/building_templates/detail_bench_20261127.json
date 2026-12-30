@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_bench_20261127",
+  "building_type": "bench",
+  "source_interior_facing": "north",
+  "size": [
+    5,
+    2,
+    2
+  ],
+  "anchor": [
+    2,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        2,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        0,
+        0,
+        1
+      ],
+      "block": "minecraft:andesite",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        0,
+        1
+      ],
+      "block": "minecraft:gravel",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        0,
+        1
+      ],
+      "block": "minecraft:gravel",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        3,
+        0,
+        1
+      ],
+      "block": "minecraft:gravel",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        4,
+        0,
+        1
+      ],
+      "block": "minecraft:andesite",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        1
+      ],
+      "block": "minecraft:stone_brick_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        1,
+        1,
+        1
+      ],
+      "block": "minecraft:spruce_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "south",
+        "half": "bottom",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        2,
+        1,
+        1
+      ],
+      "block": "minecraft:spruce_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "south",
+        "half": "bottom",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        3,
+        1,
+        1
+      ],
+      "block": "minecraft:spruce_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "south",
+        "half": "bottom",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        4,
+        1,
+        1
+      ],
+      "block": "minecraft:stone_brick_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    }
+  ]
+}

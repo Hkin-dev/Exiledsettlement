@@ -8,42 +8,163 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.*;
 import java.util.*;
-import java.util.function.Predicate;
 
 /** Saved two-leg delivery: warehouse -> carried stacks -> occupied home. */
 public final class HomeDeliveryService {
     private HomeDeliveryService() {}
     private static final String TASK="steward:home";
     public static boolean handles(CitizenRecord c){return TASK.equals(c.life().task);}
+
+    private enum Supply {
+        MEAL, FUEL, CLOTHING;
+        boolean matches(ItemStack stack){
+            if(stack.isEmpty())return false;
+            return switch(this){
+                case MEAL -> CommunityLifeService.food(stack);
+                case FUEL -> CitizenClothingService.heatingFuel(stack);
+                case CLOTHING -> CitizenClothingService.isGarment(stack);
+            };
+        }
+        int target(){
+            return switch(this){
+                case MEAL -> CommunityContent.carriedFoodTarget;
+                case FUEL -> CommunityContent.homeFuelTarget;
+                case CLOTHING -> CommunityContent.homeGarmentTarget;
+            };
+        }
+        int missing(ServerLevel level,SettlementRecord town,BuildingRecord home){
+            int residents=(int)town.citizens().stream().filter(c->c.alive() && home.id().equals(c.homeBuildingId())).count();
+            var stock=WarehouseInventoryService.stock(level,home);
+            int need=residents*target();
+            for(int i=0;i<stock.getContainerSize() && need>0;i++){
+                var stack=stock.getItem(i);
+                if(matches(stack))need-=stack.getCount();
+            }
+            return Math.clamp(need,0,stock.room());
+        }
+    }
+
+    /** Never infer a load from a matching item id. Select one real stack of
+     * surplus and remember its slot until the immediately following transfer. */
+    private record Load(int slot,ItemStack stack) {}
+    private static Load carried(CitizenRecord c,Supply kind,Item item,int limit){
+        for(int i=0;i<CitizenRecord.INVENTORY_SIZE && limit>0;i++){
+            var stack=c.inventoryItem(i);
+            if(!kind.matches(stack))continue;
+            if(handles(c) && c.life().deliverySlots!=0){
+                if(!c.life().deliverySlot(i))continue;
+            }else if(item!=null && !stack.is(item))continue;
+            int amount=Math.min(limit,CitizenEquipmentService.deliverableCount(c,i));
+            if(amount>0)return new Load(i,stack.copyWithCount(amount));
+        }
+        return null;
+    }
+
+    /** Plan one warehouse visit. The house owns only the quantity remaining
+     * after the courier's allowance. A trip with no deliverable cargo cannot
+     * reserve a house. Existing replenishment handles personal needs alone. */
+    private record Visit(List<ItemStack> pickup,int freight) {
+        Item item(){return pickup.getFirst().getItem();}
+    }
+    private static Visit visit(ServerLevel level,SettlementRecord town,BuildingRecord source,CitizenRecord c,
+                               Supply kind,int needed){
+        if(needed<=0)return null;
+        int personal=switch(kind){
+            case MEAL -> CommunityLifeService.missingRations(c);
+            case FUEL -> CitizenClothingService.missingHeatingFuel(c);
+            case CLOTHING -> 0;
+        };
+        var lots=new it.unimi.dsi.fastutil.objects.Object2IntLinkedOpenCustomHashMap<ItemStack>(ItemStackLinkedSet.TYPE_AND_TAG);
+        int limit=needed+personal;
+        if(kind==Supply.MEAL){
+            limit=Math.min(limit,FoodSupply.read(level,town).forTravel(source,c,lots::addTo));
+        }else{
+            var stock=WarehouseInventoryService.stock(level,source);
+            for(int i=0;i<stock.getContainerSize();i++){
+                var stack=stock.getItem(i);
+                if(kind.matches(stack) && !CitizenClothingService.isWornGarment(stack))lots.addTo(stack,stack.getCount());
+            }
+        }
+        if(limit<=personal)return null;
+        var choices=new ArrayList<>(lots.keySet());
+        choices.sort(Comparator.<ItemStack>comparingInt(lots::getInt).reversed()
+                .thenComparing(stack->BuiltInRegistries.ITEM.getKey(stack.getItem())));
+        int empty=0;
+        for(int i=0;i<CitizenRecord.INVENTORY_SIZE;i++)if(!c.pitReserveSlot(i) && c.inventoryItem(i).isEmpty())empty++;
+        int total=0,availableSlots=empty;
+        var loading=new ArrayList<ItemStack>();
+        for(var sample:choices){
+            int max=sample.getMaxStackSize();
+            int shared=c.inventoryCapacityFor(sample)-empty*max;
+            int count=Math.min(limit-total,Math.min(lots.getInt(sample),shared+availableSlots*max));
+            if(count<=0)continue;
+            availableSlots-=Math.ceilDiv(Math.max(0,count-shared),max);
+            loading.add(sample.copyWithCount(count));
+            total+=count;
+            if(total==limit)break;
+        }
+        return total>personal?new Visit(loading,total-personal):null;
+    }
+
+    private static String itemId(Item item){return BuiltInRegistries.ITEM.getKey(item).toString();}
+    private static boolean collect(ServerLevel level,SettlementRecord town,CitizenRecord c,
+                                   SettlementCitizenEntity body,BuildingRecord source,Visit visit){
+        var l=c.life();
+        long cells=0;
+        int[] before=new int[CitizenRecord.INVENTORY_SIZE];
+        for(int i=0;i<before.length;i++)before[i]=c.inventoryItem(i).getCount();
+        int obtained=0,expected=0;
+        for(var part:visit.pickup){
+            expected+=part.getCount();
+            var taken=WarehouseInventoryService.extractItemForResident(level,source,body,part.getItem(),
+                    part.getCount(),stack->ItemStack.isSameItemSameComponents(stack,part)?c.inventoryCapacityFor(stack):0);
+            if(taken.isEmpty())continue;
+            var remainder=c.insertIntoInventory(taken);
+            if(!remainder.isEmpty())throw new IllegalStateException("Preflighted home delivery did not fit");
+            obtained+=taken.getCount();
+            SaveAcceptanceService.action(level,c,"home_delivery_fetch",body.blockPosition(),itemId(taken.getItem()),taken.getCount());
+        }
+        if(obtained>0)CommunityStock.invalidate(level,town);
+        for(int i=0;i<before.length;i++)if(c.inventoryItem(i).getCount()>before[i])cells|=1L<<i;
+        l.cookingOutputCount=Math.max(0,visit.freight-(expected-obtained));
+        l.cookingInput=itemId(visit.item());
+        l.deliverySlots=cells;
+        l.cookingStage=1;
+        return l.cookingOutputCount>0;
+    }
+
+    private static boolean residence(SettlementRecord town,BuildingRecord home){
+        return home!=null && home.type().isHouse() && home.active() && home.operational() && !home.demolitionQueued()
+                && !town.community().danger(home.position());
+    }
+
     public static boolean assign(ServerLevel level,SettlementRecord s,CitizenRecord c,BuildingRecord source) {
-        if(!source.type().isStorage())return false;
-        var stock=WarehouseInventoryService.summarize(level,source);
-        var homes=s.buildings().stream().filter(b->b.type().isHouse() && b.active() && b.operational()
-                && !s.community().danger(b.position()))
+        if(!PublicStores.eligible(level,s,source) || !WarehouseStock.applies(source))return false;
+        var choices=new EnumMap<Supply,Optional<Visit>>(Supply.class);
+        var homes=s.buildings().stream().filter(b->residence(s,b))
                 .sorted(Comparator.comparingDouble(b->b.position().distSqr(source.position()))).toList();
         for(var home:homes) {
-            int residents=(int)s.citizens().stream().filter(r->r.alive() && home.id().equals(r.homeBuildingId())).count();
-            if(residents==0 || s.citizens().stream().anyMatch(r->r.alive() && handles(r) && home.id().equals(r.life().deliveryHome)))continue;
-            var held=WarehouseInventoryService.summarize(level,home);
-            for(int kind=0;kind<3;kind++) {
-                Predicate<ItemStack> matches=switch(kind) {
-                    case 0 -> CommunityLifeService::food;
-                    case 1 -> stack->stack.is(Items.COAL)||stack.is(Items.CHARCOAL);
-                    default -> CitizenClothingService::isGarment;
-                };
-                int target=residents*(kind==0?CommunityContent.carriedFoodTarget:kind==1?CommunityContent.homeFuelTarget:CommunityContent.homeGarmentTarget);
-                int missing=target-held.entrySet().stream().filter(v->matches.test(new ItemStack(v.getKey()))).mapToInt(Map.Entry::getValue).sum();
+            if(s.citizens().stream().anyMatch(r->r.alive() && handles(r) && home.id().equals(r.life().deliveryHome)))continue;
+            for(var kind:Supply.values()) {
+                int missing=Math.min(64,kind.missing(level,s,home));
                 if(missing<=0)continue;
-                var carried=c.inventory().stream().filter(v->!v.isEmpty() && matches.test(v)).findFirst().orElse(ItemStack.EMPTY);
-                var item=!carried.isEmpty()?carried.getItem():stock.entrySet().stream().filter(v->v.getValue()>0 && matches.test(new ItemStack(v.getKey())))
-                        .filter(v->c.inventoryCapacityFor(new ItemStack(v.getKey()))>0)
-                        .sorted(Comparator.<Map.Entry<Item,Integer>>comparingInt(Map.Entry::getValue).reversed()
-                                .thenComparing(v->BuiltInRegistries.ITEM.getKey(v.getKey()).toString())).map(Map.Entry::getKey).findFirst().orElse(null);
-                if(item==null)continue;
-                int amount=Math.min(64,Math.min(missing,!carried.isEmpty()?carried.getCount():Math.min(stock.get(item),c.inventoryCapacityFor(new ItemStack(item)))));
-                amount=Math.min(amount,WarehouseInventoryService.stock(level,home).room());if(amount<=0)continue;
-                var l=c.life();l.task=TASK;l.destination=source.id();l.deliveryHome=home.id();l.taskStarted=level.getGameTime();
-                l.cookingInput=BuiltInRegistries.ITEM.getKey(item).toString();l.cookingInputCount=amount;l.cookingOutputCount=carried.isEmpty()?0:amount;l.cookingStage=carried.isEmpty()?0:1;
+                var load=carried(c,kind,null,missing);
+                Item item;
+                int amount;
+                if(load!=null){
+                    item=load.stack.getItem();
+                    amount=load.stack.getCount();
+                }else{
+                    var trip=choices.computeIfAbsent(kind,k->Optional.ofNullable(visit(level,s,source,c,k,64)));
+                    if(trip.isEmpty())continue;
+                    item=trip.get().item();
+                    amount=Math.min(missing,trip.get().freight());
+                }
+                var l=c.life();
+                l.task=TASK;l.destination=source.id();l.deliveryHome=home.id();l.taskStarted=level.getGameTime();
+                l.cookingInput=itemId(item);l.cookingInputCount=amount;
+                l.deliverySlots=load==null?0L:1L<<load.slot;
+                l.cookingOutputCount=load==null?0:amount;l.cookingStage=load==null?0:1;
                 SettlementSavedData.get(level).touch();return true;
             }
         }
@@ -52,39 +173,41 @@ public final class HomeDeliveryService {
     public static boolean work(ServerLevel level,SettlementSavedData data,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e) {
         var l=c.life();var source=s.building(l.destination);var home=s.building(l.deliveryHome);
         var key=ResourceLocation.tryParse(l.cookingInput);Item item=key==null?Items.AIR:BuiltInRegistries.ITEM.get(key);
-        if(c.profession()!=CitizenProfession.WAREHOUSE_KEEPER || !s.community().stewardEnabled
-                || source==null || !source.active() || !source.operational() || !Objects.equals(c.workBuildingId(),source.id())
-                || home==null || !home.active() || !home.operational() || s.community().danger(home.position()) || s.community().danger(source.position())
-                || item==Items.AIR || level.getGameTime()<l.taskStarted || level.getGameTime()-l.taskStarted>2400
+        var kind=Arrays.stream(Supply.values()).filter(k->k.matches(new ItemStack(item))).findFirst().orElse(null);
+        if(!handles(c) || c.profession()!=CitizenProfession.WAREHOUSE_KEEPER || !s.community().stewardEnabled
+                || source==null || !PublicStores.eligible(level,s,source) || !WarehouseStock.applies(source)
+                || !Objects.equals(c.workBuildingId(),source.id()) || !residence(s,home)
+                || kind==null || level.getGameTime()<l.taskStarted || level.getGameTime()-l.taskStarted>2400
                 || s.citizens().stream().noneMatch(r->r.alive() && home.id().equals(r.homeBuildingId()))) {
             finish(level,data,c,e);return false;
         }
         if(l.cookingStage==0) {
             s.community().stewardStatus="仓管进入仓库领取家庭补给";
             if(!CommunityLifeService.atStorage(level,c,e,source,item,CitizenActivity.TO_WAREHOUSE))return true;
-            var taken=WarehouseInventoryService.extractItemForResident(level,source,e,item,l.cookingInputCount,c::inventoryCapacityFor);
-            if(taken.isEmpty()){finish(level,data,c,e);return false;}
-            var remainder=c.insertIntoInventory(taken);
-            if(!remainder.isEmpty())throw new IllegalStateException("Preflighted home delivery did not fit");
-            l.cookingOutputCount=taken.getCount();l.cookingStage=1;
-            SaveAcceptanceService.action(level,c,"home_delivery_fetch",e.blockPosition(),l.cookingInput,taken.getCount());
-            CommunityStock.invalidate(level,s);WarehouseInventoryService.releaseInteractionPosition(level,e);
+            int requested=Math.min(l.cookingInputCount,kind.missing(level,s,home));
+            var trip=visit(level,s,source,c,kind,requested);
+            if(trip==null || !collect(level,s,c,e,source,trip)){finish(level,data,c,e);return false;}
+            WarehouseInventoryService.releaseInteractionPosition(level,e);
         } else {
             s.community().stewardStatus="仓管送货到住宅";
-            var carried=c.inventory().stream().filter(stack->stack.is(item)).findFirst().orElse(ItemStack.EMPTY);
-            if(carried.isEmpty() || l.cookingOutputCount<=0){finish(level,data,c,e);return false;}
-            var offered=carried.copyWithCount(Math.min(l.cookingOutputCount,carried.getCount()));
+            int gap=kind.missing(level,s,home);
+            var load=carried(c,kind,item,Math.min(gap,l.cookingOutputCount));
+            if(load==null){finish(level,data,c,e);return false;}
             var station=WarehouseInventoryService.approachPosition(level,home,e);
-            if(station==null)station=WarehouseInventoryService.reserveInsertionPosition(level,home,e,offered);
-            if(station==null){CommunityLifeService.blocked(c,e,"送货暂停：住宅内部不可达，补给保留在背包");return true;}
+            if(station==null)station=WarehouseInventoryService.reserveInsertionPosition(level,home,e,load.stack);
+            if(station==null){CommunityLifeService.blocked(c,e,"送货暂停，住宅内部不可达，补给保留在背包");return true;}
             CommunityLifeService.move(c,e,station,CitizenActivity.TO_WAREHOUSE,"正在向住宅送货");
             if(WarehouseInventoryService.canInteract(level,home,e)) {
-                int moved=offered.getCount()-WarehouseInventoryService.insertForResident(level,home,e,offered).getCount();
+                int requested=load.stack.getCount();
+                if(requested<=0){finish(level,data,c,e);return false;}
+                var offered=load.stack.copyWithCount(requested);
+                int moved=requested-WarehouseInventoryService.insertForResident(level,home,e,offered).getCount();
                 if(moved>0) {
-                    c.extractInventoryItem(stack->ItemStack.isSameItemSameComponents(stack,offered),moved);l.cookingOutputCount-=moved;
-                    SaveAcceptanceService.action(level,c,"home_delivery_arrive",e.blockPosition(),l.cookingInput,moved);
+                    c.extractInventorySlot(load.slot,moved);
+                    l.cookingOutputCount-=moved;
+                    SaveAcceptanceService.action(level,c,"home_delivery_arrive",e.blockPosition(),itemId(load.stack.getItem()),moved);
                 }
-                if(l.cookingOutputCount<=0 || moved==0)finish(level,data,c,e);
+                if(l.cookingOutputCount<=0 || moved==0 || moved==gap)finish(level,data,c,e);
             }
         }
         data.touch();return true;

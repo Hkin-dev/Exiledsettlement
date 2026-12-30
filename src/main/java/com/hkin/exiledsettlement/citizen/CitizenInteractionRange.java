@@ -19,7 +19,23 @@ public final class CitizenInteractionRange {
  }
  public static boolean visible(LivingEntity e, BlockPos p) {
   if (!contains(e,p)) return false;
-  var hit=e.level().clip(new ClipContext(e.getEyePosition(),Vec3.atCenterOf(p),ClipContext.Block.COLLIDER,ClipContext.Fluid.NONE,e));
+  return visibleFrom(e.level(),e.getEyePosition(),p,e);
+ }
+ /** For pruning the headroom of a personal step the worker stands
+  * directly below the obstruction. Measure from their eyes to the
+  * exposed underside, not from their feet to a row of the work site. */
+ static boolean visibleOverhead(LivingEntity e,BlockPos p) {
+  var eye=e.getEyePosition();
+  if(p.getX()!=e.getBlockX() || p.getZ()!=e.getBlockZ() || p.getY()<eye.y
+       || p.getY()-eye.y>2.0)return false;
+  return visibleFrom(e.level(),eye,p,e);
+ }
+ public static boolean visibleAt(net.minecraft.server.level.ServerLevel level, LivingEntity e, BlockPos stand, BlockPos target) {
+  if (!containsAt(stand,target)) return false;
+  return visibleFrom(level,new Vec3(stand.getX()+.5,stand.getY()+e.getEyeHeight(),stand.getZ()+.5),target,e);
+ }
+ private static boolean visibleFrom(net.minecraft.world.level.Level level, Vec3 eye, BlockPos p, LivingEntity e) {
+  var hit=level.clip(new ClipContext(eye,Vec3.atCenterOf(p),ClipContext.Block.COLLIDER,ClipContext.Fluid.NONE,e));
   return hit.getType()==HitResult.Type.MISS || hit.getBlockPos().equals(p);
  }
  /** The exposed upper face of an empty beam slot can be visible while its

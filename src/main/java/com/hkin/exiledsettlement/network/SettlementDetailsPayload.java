@@ -190,7 +190,8 @@ public record SettlementDetailsPayload(BlockPos corePosition, int boundaryRadius
         }
 
         public String displayTypeKey() {
-            return workKind.publicWorks() ? workKind.translationKey() : type.translationKey();
+            return workKind.publicWorks() ? workKind.translationKey() :
+                    com.hkin.exiledsettlement.decoration.DecorationCatalog.translationKey(type, templateVersion);
         }
 
         /** Wire-compatible flag: geometry comes from the server, not a built-in type template.

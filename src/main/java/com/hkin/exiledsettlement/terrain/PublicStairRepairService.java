@@ -21,8 +21,15 @@ public final class PublicStairRepairService {
         var scan=SCANS.get(s);
         if(scan==null || scan.count()!=s.terrain().projects.size()){
             var list=new ArrayList<Candidate>();
-            for(var project:s.terrain().projects.values())if(!project.cancelled && project.stairLayoutVersion==0)for(int i=0;i<project.steps.size();i++)
-                if(!project.road && !project.publicGround && project.accessSurfaces.contains(project.steps.get(i).position()) && project.steps.get(i).target().getBlock() instanceof StairBlock)list.add(new Candidate(project,i));
+            for (var project : s.terrain().projects.values()) {
+                if (project.cancelled || project.stairLayoutVersion != 0 || project.road || project.publicGround
+                        || project.accessSurfaces.isEmpty()) continue;
+                for (int i = 0; i < project.steps.size(); i++) {
+                    var step = project.steps.get(i);
+                    if (step.target().getBlock() instanceof StairBlock && project.accessSurfaces.contains(step.position()))
+                        list.add(new Candidate(project, i));
+                }
+            }
             scan=new Scan(s.terrain().projects.size(),list,0);
         }
         int cursor=scan.cursor();

@@ -4,7 +4,9 @@ import com.hkin.exiledsettlement.building.BuildingType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.LevelReader;
+import net.minecraft.world.level.block.Blocks;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -20,6 +22,10 @@ public final class BuildingBlueprintTemplate {
     private boolean terrainWork;
     public boolean terrainWork(){return terrainWork;}
     public BuildingBlueprintTemplate asTerrainWork(){terrainWork=true;return this;}
+    private final int constructionPrice;
+    public int constructionPrice() { return constructionPrice; }
+    private final boolean primaryMaterials;
+    public boolean primaryMaterials() { return primaryMaterials; }
     private final BuildingType type;
     private final BlockPos anchor;
     private final Direction facing;
@@ -28,12 +34,23 @@ public final class BuildingBlueprintTemplate {
     private final int height;
     private final List<BlueprintPlacement> placements;
     private final List<BlueprintPlacement> gatePlacements;
+    private volatile List<BlueprintPlacement> irrigation;
+    /** Only the addresses are immutable. Never cache wetness or a repair decision. */
+    public List<BlueprintPlacement> irrigation() {
+        if (irrigation == null) irrigation = placements.stream()
+                .filter(goal -> IrrigationConstructionService.applies(this,goal)).toList();
+        return irrigation;
+    }
     private final Map<BlockPos, BlueprintPlacement> placementsByPosition;
     private final Map<Item, Integer> requirements;
     private final BlockPos minCorner;
     private final BlockPos maxCorner;
     private final int transitionMargin;
+    private final int constructionClearanceInset;
     private final List<BlueprintEntrance> entrances;
+    private final boolean immutableFootprintGeometry;
+    private final int footprintFloor;
+    private volatile FoundationFootprint.ClearanceGeometry clearanceGeometry;
     private final Map<BlockPos, Integer> constructionPhases;
     private final Map<BlockPos, ConstructionNode> constructionNodes;
     private final Map<ConstructionNode, List<BlockPos>> nodePrerequisites;
@@ -70,6 +87,39 @@ public final class BuildingBlueprintTemplate {
             List<BlueprintPlacement> placements,
             List<BlueprintEntrance> entrances
     ) {
+        this(type, anchor, facing, width, depth, height, minCorner, maxCorner,
+                transitionMargin, placements, entrances, 0);
+    }
+
+    BuildingBlueprintTemplate(
+            BuildingType type, BlockPos anchor, Direction facing, int width, int depth, int height,
+            BlockPos minCorner, BlockPos maxCorner, int transitionMargin, List<BlueprintPlacement> placements,
+            List<BlueprintEntrance> entrances, int constructionClearanceInset
+    ) {
+        this(type, anchor, facing, width, depth, height, minCorner, maxCorner, transitionMargin,
+                placements, entrances, constructionClearanceInset, 0, false);
+    }
+
+    BuildingBlueprintTemplate(BuildingBlueprintTemplate base,int price) {
+        this(base.type, base.anchor, base.facing, base.width, base.depth, base.height, base.minCorner,
+                base.maxCorner, base.transitionMargin, base.placements, base.entrances, base.constructionClearanceInset, price, false);
+    }
+    /** Completed extensions already have separately paid steps. Adding them
+     * cannot redistribute the frozen cost of the original mine. */
+    public BuildingBlueprintTemplate extendedMine(BlockPos min,BlockPos max,List<BlueprintPlacement> paid) {
+        if (type!=BuildingType.MINE || constructionPrice!=PrimaryMaterials.CURRENT)
+            throw new IllegalStateException("Requires an independently priced mine");
+        return new BuildingBlueprintTemplate(type,anchor,facing,max.getX()-min.getX()+1,max.getZ()-min.getZ()+1,
+                max.getY()-min.getY()+1,min,max,transitionMargin,paid,entrances,constructionClearanceInset,constructionPrice,true);
+    }
+
+    private BuildingBlueprintTemplate(
+            BuildingType type, BlockPos anchor, Direction facing, int width, int depth, int height,
+            BlockPos minCorner, BlockPos maxCorner, int transitionMargin, List<BlueprintPlacement> placements,
+            List<BlueprintEntrance> entrances, int constructionClearanceInset, int price, boolean alreadyPriced
+    ) {
+        this.constructionPrice=price;
+        this.primaryMaterials = price>0;
         this.type = type;
         this.anchor = anchor.immutable();
         this.facing = facing;
@@ -79,9 +129,11 @@ public final class BuildingBlueprintTemplate {
         this.minCorner = minCorner.immutable();
         this.maxCorner = maxCorner.immutable();
         this.transitionMargin = Math.max(0, transitionMargin);
+        this.constructionClearanceInset = constructionClearanceInset;
         // Imported snapshots historically charged each half separately. Keep their
         // block states/coordinates unchanged; only the primary owns the single item.
-        this.placements = BuildingPlacementRules.withEntranceClearances(type, placements.stream()
+        this.placements = alreadyPriced ? List.copyOf(placements) : PrimaryMaterials.allocate(type,price,
+                BuildingPlacementRules.withEntranceClearances(type, placements.stream()
                 .map(placement -> (type==BuildingType.FARM_FIELD || type==BuildingType.MELON_FIELD)
                         && placement.state().is(net.minecraft.world.level.block.Blocks.FARMLAND)
                         ? new BlueprintPlacement(placement.position(),placement.state(),null,BlueprintPlacementMode.FARM_TILL)
@@ -90,7 +142,7 @@ public final class BuildingBlueprintTemplate {
                         ? new BlueprintPlacement(placement.position(), placement.state(),
                         BlueprintPlacementGroups.isPrimary(placement.state())
                                 ? placement.state().getBlock().asItem() : null, placement.mode())
-                        : placement).toList(), entrances);
+                        : placement).toList(), entrances));
         // Only immutable template geometry is indexed; gate state is read from the world on every update.
         this.gatePlacements = this.placements.stream()
                 .filter(placement -> placement.state().getBlock() instanceof net.minecraft.world.level.block.FenceGateBlock)
@@ -108,14 +160,20 @@ public final class BuildingBlueprintTemplate {
         }
         this.placementsByPosition = Collections.unmodifiableMap(indexedPlacements);
         this.entrances = List.copyOf(entrances);
+        // The list and records are immutable, but public callers may retain a
+        // MutableBlockPos (or a subclass with mutable coordinates) inside them.
+        // Preserve those aliases and use the uncached footprint logic for them.
+        this.immutableFootprintGeometry = this.anchor.getClass() == BlockPos.class
+                && this.minCorner.getClass() == BlockPos.class && this.maxCorner.getClass() == BlockPos.class
+                && this.placements.stream().allMatch(p -> p.position().getClass() == BlockPos.class)
+                && this.entrances.stream().allMatch(e -> e.position().getClass() == BlockPos.class);
+        this.footprintFloor = immutableFootprintGeometry ? FoundationFootprint.floor(this) : 0;
 
         Map<Item, Integer> materialCounts = new LinkedHashMap<>();
         for (BlueprintPlacement placement : this.placements) {
-            if (placement.material() != null) {
-                materialCounts.merge(placement.material(), 1, Integer::sum);
-            }
+            countRequiredMaterials(materialCounts, placement);
         }
-        this.requirements = Collections.unmodifiableMap(materialCounts);
+        this.requirements = PrimaryMaterials.bill(materialCounts,primaryMaterials);
         this.constructionPhases = ConstructionSequence.compile(this);
         Map<BlockPos, ConstructionNode> nodes = new LinkedHashMap<>();
         for (BlueprintPlacement placement : this.placements) {
@@ -145,6 +203,19 @@ public final class BuildingBlueprintTemplate {
 
     public BuildingType type() {
         return type;
+    }
+
+    /** Pure geometry only; terrainWork and all world state remain live checks. */
+    boolean hasImmutableFootprintGeometry() { return immutableFootprintGeometry; }
+    int groundClearanceFloor() { return footprintFloor; }
+    FoundationFootprint.ClearanceGeometry groundClearanceGeometry() {
+        if (!immutableFootprintGeometry) return null;
+        var geometry = clearanceGeometry;
+        if (geometry == null) synchronized (this) {
+            geometry = clearanceGeometry;
+            if (geometry == null) clearanceGeometry = geometry = FoundationFootprint.clearanceGeometry(this);
+        }
+        return geometry;
     }
 
     public int constructionPhase(BlueprintPlacement placement) {
@@ -177,6 +248,10 @@ public final class BuildingBlueprintTemplate {
 
     public int transitionMargin() {
         return transitionMargin;
+    }
+
+    int constructionClearanceInset() {
+        return constructionClearanceInset;
     }
 
     public Direction facing() {
@@ -215,18 +290,26 @@ public final class BuildingBlueprintTemplate {
         return requirements;
     }
 
+    private void countRequiredMaterials(Map<Item, Integer> counts, BlueprintPlacement placement) {
+        if (IrrigationConstructionService.applies(this, placement)) {
+            counts.merge(IrrigationConstructionService.waterCost(this), 1, Integer::sum);
+            if (!placement.state().is(Blocks.WATER)) {
+                counts.merge(primaryMaterials ? placement.material() : placement.state().getBlock().asItem(), 1, Integer::sum);
+            }
+        } else if (placement.material() != null) {
+            counts.merge(placement.material(), placement.materialCount(), Integer::sum);
+        }
+    }
+
     public Map<Item, Integer> requirements(LevelReader level) {
         Map<Item, Integer> materialCounts = new LinkedHashMap<>();
         for (BlueprintPlacement placement : placements) {
-            if (placement.material() == null) {
-                continue;
-            }
             if (placement.mode() == BlueprintPlacementMode.OPTIONAL_SUPPORT
                     && !level.getBlockState(placement.position()).isAir()) {
                 continue;
             }
-            materialCounts.merge(placement.material(), 1, Integer::sum);
+            countRequiredMaterials(materialCounts, placement);
         }
-        return Collections.unmodifiableMap(materialCounts);
+        return PrimaryMaterials.bill(materialCounts,primaryMaterials);
     }
 }

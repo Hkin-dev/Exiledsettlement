@@ -22,6 +22,7 @@ import com.hkin.exiledsettlement.network.StartPlacementPayload;
 import com.hkin.exiledsettlement.registry.ExiledSettlementTags;
 import com.hkin.exiledsettlement.road.RoadService;
 import com.hkin.exiledsettlement.road.RoadTier;
+import com.hkin.exiledsettlement.road.BridgeSelection;
 import com.hkin.exiledsettlement.settlement.SettlementRecord;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -139,7 +140,7 @@ public final class ClientPlacementController {
     @Nullable
     private static Component targetConflictLabel;
     private static Component targetPlacementFailure;
-    private static final Map<UUID, BuildingBlueprintTemplate> PLACEMENT_TEMPLATE_CACHE = new LinkedHashMap<>();
+    private static final Map<UUID, CachedPlacement> PLACEMENT_TEMPLATE_CACHE = new LinkedHashMap<>();
     @Nullable
     private static BlockPos clearanceConfirmationAnchor;
     private static Direction clearanceConfirmationFacing = Direction.NORTH;
@@ -151,42 +152,110 @@ public final class ClientPlacementController {
     private static BlockPos areaStart;
     private static RoadTier roadTier = RoadTier.LEVEL_1;
     private static String worksMode="";
-    private static com.hkin.exiledsettlement.network.PlanBridgePayload bridgeRequest;
+    private static final FortificationEditorState fortificationEditor=new FortificationEditorState();
+    private static boolean fortificationSurveyPending,fortificationExactPreview;
+    private static final BridgeSelection bridgeDraft=new BridgeSelection();
     private static final java.util.List<BlockPos> bridgeRows=new java.util.ArrayList<>(),bridgeCuts=new java.util.ArrayList<>(),bridgeSupports=new java.util.ArrayList<>(),bridgeConflicts=new java.util.ArrayList<>();
-    private static boolean bridgeAxis;private static int bridgeWidth,bridgeSuggested;private static Integer bridgeHeight;
     public static void receiveBridgePreview(com.hkin.exiledsettlement.network.BridgePreviewPayload p){
-        if(!worksMode.equals("bridge"))return;
-        if(p.reset()){bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();}bridgeAxis=p.alongX();bridgeWidth=p.width();bridgeRows.addAll(p.rows());bridgeCuts.addAll(p.cuts());bridgeSupports.addAll(p.supports());bridgeConflicts.addAll(p.conflicts());bridgeSuggested=p.suggestedSurface();
-        if(bridgeRequest!=null && bridgeRequest.surface()==Integer.MIN_VALUE && bridgeSuggested!=Integer.MIN_VALUE)bridgeRequest=new com.hkin.exiledsettlement.network.PlanBridgePayload(bridgeRequest.first(),bridgeRequest.second(),bridgeRequest.alongX(),bridgeSuggested);
+        if(worksMode.equals("bridge")){bridgeDraft.accept(p);return;}
+        if(!fortificationActive())return;
+        if(p.reset()){bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();}
+        bridgeRows.addAll(p.rows());bridgeCuts.addAll(p.cuts());bridgeSupports.addAll(p.supports());bridgeConflicts.addAll(p.conflicts());
     }
     public static void changeBridge(int height,boolean rotate){
-        if(bridgeRequest==null)return;
-        bridgeRequest=new com.hkin.exiledsettlement.network.PlanBridgePayload(bridgeRequest.first(),bridgeRequest.second(),rotate?!bridgeRequest.alongX():bridgeRequest.alongX(),bridgeRequest.surface()+height);
-        PacketDistributor.sendToServer(bridgeRequest);Minecraft.getInstance().setScreen(null);
+        if(!bridgeDraft.ready())return;
+        PacketDistributor.sendToServer(bridgeDraft.adjust(height,rotate,false));
+        Minecraft.getInstance().setScreen(null);
     }
-    public static void suggestedBridge(){if(bridgeRequest!=null){
-        bridgeRequest=new com.hkin.exiledsettlement.network.PlanBridgePayload(bridgeRequest.first(),bridgeRequest.second(),bridgeRequest.alongX(),Integer.MIN_VALUE);
-        PacketDistributor.sendToServer(bridgeRequest);Minecraft.getInstance().setScreen(null);
-    }}
-    public static void editBridge(){roadStart=null;bridgeHeight=null;bridgeRequest=null;bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();}
+    public static String bridgeRecheckLabel(){
+        return bridgeDraft.hasSuggestion()?"复勘高度 "+bridgeDraft.suggestedHeight():"重新核算";
+    }
+    public static void recheckBridge(){
+        if(!bridgeDraft.ready())return;
+        PacketDistributor.sendToServer(bridgeDraft.resurvey());
+        Minecraft.getInstance().setScreen(null);
+    }
+    public static void suggestedBridge(){
+        if(!bridgeDraft.ready())return;
+        PacketDistributor.sendToServer(bridgeDraft.adjust(0,false,true));
+        Minecraft.getInstance().setScreen(null);
+    }
+    public static void editBridge(){roadStart=null;bridgeDraft.reset();}
+    public static void editFortification(){
+        fortificationExactPreview=false;fortificationSurveyPending=false;
+        bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();
+    }
+    public static boolean fortificationActive(){return active() && placementMode==PlacementMode.ROAD && com.hkin.exiledsettlement.fortification.FortificationPlan.mode(worksMode);}
+    static FortificationEditorState fortificationDraft(){return fortificationEditor;}
+    static boolean fortificationPending(){return fortificationSurveyPending;}
+    public static void secondaryAction(){
+        if(fortificationActive()){
+            if(fortificationEditor.standaloneGate())cancel();
+            else surveyFortification();
+        }else cancel();
+    }
+    static void changeFortificationTool(FortificationEditorState.Part part,FortificationEditorState.Action action){
+        if(fortificationSurveyPending)return;editFortification();fortificationEditor.tool(part,action);
+    }
+    static void mutateFortification(Runnable action){if(!fortificationSurveyPending){editFortification();action.run();}}
+    public static boolean fortificationKey(int key){
+        if(!fortificationActive() || Minecraft.getInstance().screen!=null)return false;
+        if(key==GLFW.GLFW_KEY_ENTER || key==GLFW.GLFW_KEY_KP_ENTER){surveyFortification();return true;}
+        if(key==GLFW.GLFW_KEY_G && !fortificationEditor.standaloneGate() && !fortificationSurveyPending){Minecraft.getInstance().setScreen(new FortificationEditorScreen());return true;}
+        if(key==GLFW.GLFW_KEY_BACKSPACE){mutateFortification(fortificationEditor::undo);return true;}
+        if(ROTATE_KEY.matches(key,0)){mutateFortification(fortificationEditor.standaloneGate()?fortificationEditor::rotateGate:fortificationEditor::flip);return true;}
+        if(key==GLFW.GLFW_KEY_DELETE){mutateFortification(fortificationEditor::undo);return true;}
+        return false;
+    }
+    public static void surveyFortification(){
+        if(!fortificationActive() || fortificationSurveyPending)return;
+        if(fortificationEditor.nodes.size()<2){fortificationEditor.notice=fortificationEditor.standaloneGate()?"请左键选择城门位置。":"至少选择两个墙点，再右键完成。";return;}
+        if(fortificationEditor.selected>=0){fortificationEditor.notice="请先完成正在移动的构件，或重新选择编辑工具。";return;}
+        com.hkin.exiledsettlement.fortification.FortificationLayout layout;
+        try{layout=fortificationEditor.layout();}
+        catch(IllegalArgumentException invalid){fortificationEditor.notice=invalid.getMessage();return;}
+        var draft=fortificationEditor;
+        SettlementConfirm.ask("确认施工",Component.literal((draft.standaloneGate()?"城门":(draft.stone()?"石城墙":"木寨墙")+" · "+draft.nodes.size()+" 个墙点")+
+                " · 高度偏移 "+draft.heightOffset+"\n勘察通过后将登记工程。"),()->{
+            if(!fortificationActive() || fortificationEditor!=draft || fortificationSurveyPending)return;
+            editFortification();fortificationSurveyPending=true;
+        fortificationEditor.notice="正在分片勘察墙基和占用，通过后自动安排施工；ESC 可取消。";
+        PacketDistributor.sendToServer(new com.hkin.exiledsettlement.network.PlanFortificationPayload(layout));
+            Minecraft.getInstance().setScreen(null);
+        });
+    }
 
     public static void beginWorks(com.hkin.exiledsettlement.network.WorksSelectionPayload p){
         Minecraft.getInstance().setScreen(null);
         beginRoad(p.core(),RoadTier.LEVEL_1,p.radius());worksMode=p.mode();
+        if(worksMode.equals("bridge"))refreshTarget(Minecraft.getInstance());
+        if(com.hkin.exiledsettlement.fortification.FortificationPlan.mode(worksMode)){
+            fortificationEditor.reset(worksMode);fortificationSurveyPending=false;fortificationExactPreview=false;
+            refreshTarget(Minecraft.getInstance());
+        }
     }
     public static void previewWorks(com.hkin.exiledsettlement.network.WorksPreviewPayload p){
+        if(!active() || worksMode.isEmpty())return;
         var game=Minecraft.getInstance();
-        if(worksMode.equals("bridge")){game.setScreen(new BridgePlanningScreen(p));return;}
+        if(com.hkin.exiledsettlement.fortification.FortificationPlan.mode(worksMode)){
+            fortificationSurveyPending=p.valid();fortificationExactPreview=true;
+            fortificationEditor.notice=p.valid()?"勘察完成，正在复核支撑并登记工程；ESC 可取消。":p.description()+"；可调整墙点后重新结束画线。";
+            return;
+        }
+        if(worksMode.equals("bridge")){
+            if(bridgeDraft.matches(p.token()))game.setScreen(new BridgePlanningScreen(p));
+            return;
+        }
         if(!p.valid()){
-            game.setScreen(new net.minecraft.client.gui.screens.ConfirmScreen(yes->{
+            game.setScreen(new SettlementConfirm("无法安排工程",Component.literal(p.description()),"返回",yes->{
                 PacketDistributor.sendToServer(new com.hkin.exiledsettlement.network.ConfirmWorksPayload(p.token(),false));
                 game.setScreen(null);clear();
-            },Component.literal("无法安排工程"),Component.literal(p.description()),Component.literal("返回"),Component.literal("取消")));return;
+            }));return;
         }
-        game.setScreen(new net.minecraft.client.gui.screens.ConfirmScreen(yes->{
+        game.setScreen(new SettlementConfirm("确认公共工程",Component.literal(p.description()),"确认施工",yes->{
             PacketDistributor.sendToServer(new com.hkin.exiledsettlement.network.ConfirmWorksPayload(p.token(),yes));
             game.setScreen(null); if(!yes)clear();
-        },Component.literal("确认公共工程"),Component.literal(p.description())));
+        }));
     }
     @Nullable
     private static ArmorStand rtsCamera;
@@ -218,6 +287,7 @@ public final class ClientPlacementController {
 
     public static void begin(StartPlacementPayload payload) {
         schematicDraft = null;
+        worksMode="";
         schematicOffsetX = 0;
         schematicOffsetZ = 0;
         clearanceConfirmationAnchor = null;
@@ -232,7 +302,7 @@ public final class ClientPlacementController {
         selectTerritory(core);
         boundaryRadiusChunks = Math.max(1, boundaryRadius);
         rebuildTerritory();
-        replaceManagedBuildings(payload.blueprints());
+        if (!payload.blueprints().isEmpty()) replaceManagedBuildings(payload.blueprints());
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft.player != null) {
             facing = minecraft.player.getDirection();
@@ -245,15 +315,15 @@ public final class ClientPlacementController {
 
     public static void beginRoad(BlockPos core, RoadTier tier, int boundaryRadius) {
         schematicDraft = null;
-        worksMode="";
+        fortificationEditor.reset("wall_wood");fortificationSurveyPending=false;fortificationExactPreview=false;
+        bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();
+        worksMode="";bridgeDraft.reset();
         placementMode = PlacementMode.ROAD;
         selectedType = null;
         selectTerritory(core);
         boundaryRadiusChunks = Math.max(1, boundaryRadius);
         rebuildTerritory();
-        managementBuildings = List.of();
-        ClientRegionCache.clear();
-        FUTURE_PREVIEW_CACHE.clear();
+        clearManagedBuildings();
         roadTier = tier;
         roadStart = null;
         areaStart = null;
@@ -266,12 +336,13 @@ public final class ClientPlacementController {
 
     public static void beginManagement(StartBuildingManagementPayload payload) {
         schematicDraft = null;
+        worksMode="";
         placementMode = PlacementMode.MANAGEMENT;
         selectedType = null;
         selectTerritory(payload.corePosition());
         boundaryRadiusChunks = Math.max(1, payload.boundaryRadiusChunks());
         rebuildTerritory();
-        if (active()) replaceManagedBuildings(payload.buildings());
+        if (active() && !payload.buildings().isEmpty()) replaceManagedBuildings(payload.buildings());
         hoveredBuilding = null;
         roadStart = null;
         areaStart = null;
@@ -303,23 +374,29 @@ public final class ClientPlacementController {
 
     public static void replaceManagedBuildings(List<SettlementDetailsPayload.BuildingEntry> buildings) {
         managementBuildings = List.copyOf(buildings);
-        PLACEMENT_TEMPLATE_CACHE.clear();
-        for(var building:managementBuildings)if(!building.serverDefinedGeometry()) {
-            try { PLACEMENT_TEMPLATE_CACHE.put(building.id(),managedBlueprintTemplate(building)); }
-            catch(RuntimeException unavailable) { /* Special markers are reserved at their actual point below. */ }
-        }
-        Set<UUID> activeBlueprints = managementBuildings.stream()
-                .filter(SettlementDetailsPayload.BuildingEntry::blueprint)
-                .map(SettlementDetailsPayload.BuildingEntry::id)
-                .collect(java.util.stream.Collectors.toSet());
-        FUTURE_PREVIEW_CACHE.keySet().removeIf(id -> !activeBlueprints.contains(id));
-        for (SettlementDetailsPayload.BuildingEntry building : managementBuildings) {
+        var present = new java.util.HashSet<UUID>();
+        var blueprints = new java.util.HashSet<UUID>();
+        for (var building : managementBuildings) {
+            var identity = PreviewIdentity.of(building);
+            var cachedPlacement = PLACEMENT_TEMPLATE_CACHE.get(building.id());
+            if (!building.serverDefinedGeometry()) {
+                present.add(building.id());
+                if (cachedPlacement == null || !cachedPlacement.identity().equals(identity)) {
+                    cachedPlacement = null;
+                    try {
+                        cachedPlacement = new CachedPlacement(identity, managedBlueprintTemplate(building));
+                        PLACEMENT_TEMPLATE_CACHE.put(building.id(), cachedPlacement);
+                    } catch (RuntimeException unavailable) {
+                        PLACEMENT_TEMPLATE_CACHE.remove(building.id());
+                    }
+                }
+            } else cachedPlacement = null;
             if (!building.blueprint()) continue;
+            blueprints.add(building.id());
             FuturePreviewCache cached = FUTURE_PREVIEW_CACHE.get(building.id());
-            PreviewIdentity identity = PreviewIdentity.of(building);
             if (cached == null || !cached.identity.equals(identity)) {
                 try {
-                    BuildingBlueprintTemplate template = managedBlueprintTemplate(building);
+                    BuildingBlueprintTemplate template = cachedPlacement != null ? cachedPlacement.template() : managedBlueprintTemplate(building);
                     List<BlueprintPlacement> finalPlacements = template.placements().stream()
                             .filter(placement -> placement.mode() != BlueprintPlacementMode.CLEARANCE)
                             .filter(placement -> !placement.state().isAir())
@@ -335,6 +412,8 @@ public final class ClientPlacementController {
                 cached.dirty = true;
             }
         }
+        PLACEMENT_TEMPLATE_CACHE.keySet().retainAll(present);
+        FUTURE_PREVIEW_CACHE.keySet().retainAll(blueprints);
         if (hoveredBuilding != null) {
             UUID hoveredId = hoveredBuilding.id();
             hoveredBuilding = managementBuildings.stream()
@@ -343,11 +422,24 @@ public final class ClientPlacementController {
         }
     }
 
+    private static void clearManagedBuildings() {
+        managementBuildings = List.of();
+        summarySnapshot = null;
+        summaryBuffer.clear();
+        hoveredBuilding = null;
+        PLACEMENT_TEMPLATE_CACHE.clear();
+        FUTURE_PREVIEW_CACHE.clear();
+        ClientRegionCache.clear();
+    }
+
     public static void clear() {
+        if(worksMode.equals("bridge") && Minecraft.getInstance().screen instanceof BridgePlanningScreen)
+            Minecraft.getInstance().setScreen(null);
         schematicDraft = null;
         schematicOffsetX = 0;
         schematicOffsetZ = 0;
-        bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();bridgeRequest=null;bridgeHeight=null;worksMode="";
+        fortificationEditor.reset("wall_wood");fortificationSurveyPending=false;fortificationExactPreview=false;
+        bridgeRows.clear();bridgeCuts.clear();bridgeSupports.clear();bridgeConflicts.clear();bridgeDraft.reset();worksMode="";
         targetEarthwork=null;cachedEarthwork=null;earthworkPreviewTemplate=null;targetFillPositions=Set.of();earthworkPreviewAt=0;nextEarthworkSurveyTick=0;
         selectedType = null;
         placementMode = null;
@@ -364,13 +456,13 @@ public final class ClientPlacementController {
         clearanceConfirmationCount = 0;
         roadStart = null;
         areaStart = null;
-        managementBuildings = List.of();
-        ClientRegionCache.clear();
-        FUTURE_PREVIEW_CACHE.clear();
+        clearManagedBuildings();
         overviewTick = 0;
         previewRefreshCursor = 0;
         hoveredBuilding = null;
-        leaveRtsView(Minecraft.getInstance());
+        var client=Minecraft.getInstance();
+        if(client.screen instanceof FortificationEditorScreen)client.setScreen(null);
+        leaveRtsView(client);
     }
 
     public static boolean active() {
@@ -385,7 +477,10 @@ public final class ClientPlacementController {
             replaceManagedBuildings(java.util.stream.Stream.concat(
                     managementBuildings.stream(), java.util.stream.Stream.of(blueprint)).toList());
         }
-        if (road && placementMode == PlacementMode.ROAD) roadStart = null;
+        if (road && placementMode == PlacementMode.ROAD) {
+            roadStart = null;
+            if(fortificationActive()){fortificationEditor.reset(worksMode);editFortification();}
+        }
         if (!road && placementMode == PlacementMode.AREA) areaStart = null;
         refreshTarget(Minecraft.getInstance());
     }
@@ -397,7 +492,7 @@ public final class ClientPlacementController {
             pendingMouseGrab = false;
         }
         if (displayedTerritoryLevel != client.level) {
-            if (active()) clear();
+            if (active()) clear(); else clearManagedBuildings();
             displayedTerritoryLevel = null; displayedTerritoryCore = null;
             claimedChunks = Set.of(); ownedChunks = Set.of(); territoryEdges = List.of();
         }
@@ -424,6 +519,7 @@ public final class ClientPlacementController {
             refreshOneFuturePreview(minecraft);
         }
         if (minecraft.screen == null) {
+            if(fortificationActive())while(ROTATE_KEY.consumeClick()) { }
             while ((placementMode == PlacementMode.BUILDING || productionAreaSelection()) && ROTATE_KEY.consumeClick()) {
                 facing = facing.getClockWise();
                 minecraft.player.displayClientMessage(
@@ -511,6 +607,14 @@ public final class ClientPlacementController {
             }
             return;
         }
+        if(fortificationActive()){
+            if(fortificationSurveyPending){fortificationEditor.notice="正在勘察，请等待结果；ESC 可退出。";return;}
+            if(targetAnchor==null || !targetValid && fortificationEditor.action!=FortificationEditorState.Action.DELETE){
+                fortificationEditor.notice=targetPlacementFailure==null?"请在领地内可施工的地表选点。":targetPlacementFailure.getString();return;
+            }
+            editFortification();fortificationEditor.click(targetAnchor);
+            if(fortificationEditor.standaloneGate())surveyFortification();return;
+        }
         if (targetAnchor == null || !targetValid) {
             if (minecraft.player != null) {
                 minecraft.player.displayClientMessage(targetPlacementFailure != null ? targetPlacementFailure :
@@ -543,9 +647,8 @@ public final class ClientPlacementController {
                 }
             } else {
                 if(worksMode.equals("bridge")){
-                    boolean x=Math.abs(targetAnchor.getX()-roadStart.getX())>=Math.abs(targetAnchor.getZ()-roadStart.getZ());
-                    bridgeRequest=new com.hkin.exiledsettlement.network.PlanBridgePayload(roadStart,targetAnchor,x,bridgeHeight==null?Integer.MIN_VALUE:bridgeHeight);
-                    PacketDistributor.sendToServer(bridgeRequest);
+                    if(!bridgeDraft.active())PacketDistributor.sendToServer(
+                            bridgeDraft.send(BridgeSelection.rectangle(roadStart,targetAnchor).request()));
                 }else PacketDistributor.sendToServer(new PlaceRoadPayload(roadStart, targetAnchor));
             }
         } else if (placementMode == PlacementMode.AREA) {
@@ -617,6 +720,16 @@ public final class ClientPlacementController {
         MultiBufferSource.BufferSource buffers = minecraft.renderBuffers().bufferSource();
         VertexConsumer lines = buffers.getBuffer(RenderType.lines());
         renderTerritory(poseStack);
+        if(fortificationActive()){
+            if(fortificationExactPreview || fortificationSurveyPending && !bridgeRows.isEmpty()){
+                for(var p:bridgeRows)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p),.3F,.8F,1F,.7F);
+                for(var p:bridgeSupports)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p),1F,.8F,.2F,.8F);
+                for(var p:bridgeCuts)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p).inflate(.02),1F,.5F,.1F,.8F);
+                for(var p:bridgeConflicts)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p).inflate(.04),1F,.1F,.1F,1F);
+            }else FortificationEditorPreview.render(poseStack,lines,fortificationEditor,targetAnchor,targetValid);
+            buffers.endBatch(RenderType.lines());renderFutureBlueprints(minecraft,poseStack,buffers,true);
+            poseStack.popPose();return;
+        }
         if (placementMode == PlacementMode.MANAGEMENT) {
             for (SettlementDetailsPayload.BuildingEntry building : managementBuildings) {
                 boolean hovered = hoveredBuilding != null && hoveredBuilding.id().equals(building.id());
@@ -634,17 +747,6 @@ public final class ClientPlacementController {
                         body.inflate(building.transitionMargin(), 0.05D, building.transitionMargin()),
                         0.20F, 0.85F, 1.0F, hovered ? 0.75F : 0.30F);
             }
-            if(worksMode.equals("bridge")){
-                for(var p:bridgeRows){
-                    var box=new AABB(p.getX(),p.getY()-1,p.getZ(),p.getX()+(bridgeAxis?1:bridgeWidth),p.getY()+1,p.getZ()+(bridgeAxis?bridgeWidth:1));
-                    boolean bank=bridgeRequest!=null && (bridgeAxis?p.getX()<Math.min(bridgeRequest.first().getX(),bridgeRequest.second().getX()) || p.getX()>Math.max(bridgeRequest.first().getX(),bridgeRequest.second().getX()):p.getZ()<Math.min(bridgeRequest.first().getZ(),bridgeRequest.second().getZ()) || p.getZ()>Math.max(bridgeRequest.first().getZ(),bridgeRequest.second().getZ()));
-                    LevelRenderer.renderLineBox(poseStack,lines,box,bank?1F:.3F,bank?.8F:.8F,bank?.2F:1F,.9F);
-                    for(int side:new int[]{0,bridgeWidth-1}){var rail=p.offset(bridgeAxis?0:side,1,bridgeAxis?side:0);LevelRenderer.renderLineBox(poseStack,lines,new AABB(rail),.3F,.8F,1F,.8F);}
-                }
-                for(var p:bridgeSupports)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p),1F,.8F,.2F,.8F);
-                for(var p:bridgeConflicts)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p).inflate(.04),1F,.1F,.1F,1F);
-                for(var p:bridgeCuts)LevelRenderer.renderLineBox(poseStack,lines,new AABB(p),1F,.5F,.1F,.8F);
-            }
             buffers.endBatch(RenderType.lines());
             renderFutureBlueprints(minecraft, poseStack, buffers, true);
             for (SettlementDetailsPayload.BuildingEntry building : managementBuildings) {
@@ -655,7 +757,22 @@ public final class ClientPlacementController {
             return;
         }
         if (placementMode == PlacementMode.ROAD) {
-            if (targetAnchor != null) {
+            if(worksMode.equals("bridge") && bridgeDraft.ready()){
+                boolean along=bridgeDraft.alongX();
+                int width=bridgeDraft.width();
+                for(var p:bridgeDraft.rows()){
+                    var box=new AABB(p.getX(),p.getY()-1,p.getZ(),
+                            p.getX()+(along?1:width),p.getY()+1,p.getZ()+(along?width:1));
+                    LevelRenderer.renderLineBox(poseStack,lines,box,.3F,.8F,1F,.9F);
+                    for(int side:new int[]{0,width-1}){
+                        var rail=p.offset(along?0:side,1,along?side:0);
+                        LevelRenderer.renderLineBox(poseStack,lines,new AABB(rail),.3F,.8F,1F,.8F);
+                    }
+                }
+                for(var p:bridgeDraft.supports())LevelRenderer.renderLineBox(poseStack,lines,new AABB(p),1F,.8F,.2F,.8F);
+                for(var p:bridgeDraft.conflicts())LevelRenderer.renderLineBox(poseStack,lines,new AABB(p).inflate(.04),1F,.1F,.1F,1F);
+                for(var p:bridgeDraft.cuts())LevelRenderer.renderLineBox(poseStack,lines,new AABB(p).inflate(.02),1F,.5F,.1F,.8F);
+            } else if (targetAnchor != null) {
                 BlockPos first = roadStart == null ? targetAnchor : roadStart;
                 LevelRenderer.renderLineBox(poseStack, lines,
                         new AABB(Math.min(first.getX(), targetAnchor.getX()), worksMode.equals("fill_pits")?com.hkin.exiledsettlement.terrain.PitFillSurface.top(first):first.getY(),
@@ -705,9 +822,11 @@ public final class ClientPlacementController {
         int centerY = graphics.guiHeight() / 2;
         graphics.fill(centerX - 5, centerY, centerX + 6, centerY + 1, 0xFFFFFFFF);
         graphics.fill(centerX, centerY - 5, centerX + 1, centerY + 6, 0xFFFFFFFF);
+        if(fortificationActive()){
+            FortificationEditorPreview.hud(graphics,minecraft.font,fortificationEditor,fortificationSurveyPending,fortificationExactPreview);
+            return;
+        }
         boolean showEntrance = placementMode == PlacementMode.BUILDING || placementMode == PlacementMode.AREA;
-        int bottom = graphics.guiHeight() - (targetEarthwork!=null ? 110 : showEntrance ? 84 : 72);
-        graphics.fill(centerX - 210, bottom - 5, centerX + 210, bottom + (targetEarthwork!=null ? 98 : showEntrance ? 72 : 59), 0xB0101710);
         Component title;
         if (placementMode == PlacementMode.MANAGEMENT) {
             title = hoveredBuilding == null
@@ -720,8 +839,17 @@ public final class ClientPlacementController {
         } else if (placementMode == PlacementMode.ROAD) {
             title = Component.translatable(roadStart == null
                     ? "gui.exiledsettlement.road.select_start" : "gui.exiledsettlement.road.select_end", roadTier.level());
-            if(!worksMode.isEmpty())title=Component.literal((worksMode.equals("bridge")?"框选桥面（含护栏至少3格宽，首点定高，下方支撑柱自动规划）":worksMode.equals("fill_pits")?"框选填坑（首点选岸边地面定高，再选另一角）":"区域清理（选择地面两角）")
+            if(!worksMode.isEmpty())title=Component.literal((com.hkin.exiledsettlement.fortification.FortificationPlan.mode(worksMode)?"城防画线：依次选择墙段两端地面；画线右侧为城内，城门位于中间":worksMode.equals("bridge")?"框选桥面（含护栏至少3格宽，首点定高，下方支撑柱自动规划）":worksMode.equals("fill_pits")?"框选填坑（首点选岸边地面定高，再选另一角）":"区域清理（选择地面两角）")
                     +(roadStart==null?"：选择起点":"：选择终点，随后确认服务端清单"));
+            if(worksMode.equals("bridge")){
+                if(bridgeDraft.active())title=Component.literal("桥梁 · 正在核对工地和仓库");
+                else if(roadStart==null)title=Component.literal("桥梁 · 选择桥面第一角，地面或水面定高");
+                else if(targetAnchor==null)title=Component.literal("桥梁 · 选择桥面对角");
+                else {
+                    var size=BridgeSelection.rectangle(roadStart,targetAnchor);
+                    title=Component.literal("桥面 "+size.length()+" × "+size.width()+" 格  ·  净宽 "+size.clearWidth()+"  ·  站立高度 "+size.standingY());
+                }
+            }
         } else if (placementMode == PlacementMode.AREA) {
             if (areaStart != null && targetAnchor != null) {
                 long width = Math.abs((long)areaStart.getX() - targetAnchor.getX()) + 1;
@@ -738,72 +866,80 @@ public final class ClientPlacementController {
             title = Component.translatable("gui.exiledsettlement.placement.active",
                     selectedDisplayName(), facingName(facing));
         }
-        graphics.drawCenteredString(
-                minecraft.font, title,
-                centerX,
-                bottom,
-                targetValid ? targetClearancePositions.isEmpty() ? 0xFF66FF66 : 0xFFFFC23D : 0xFFFF6666
-        );
-        int controlsY = bottom + 14;
+        // Warehouse receipts appear in chat on the left. Keep placement controls clear of chat and the hotbar.
+        record Hint(Component text, int color) {}
+        var lines = new ArrayList<Hint>(8);
+        if (placementMode == PlacementMode.BUILDING) {
+            String offset = heightOffset > 0 ? "+" + heightOffset : Integer.toString(heightOffset);
+            title = title.copy().append("  ·  ").append(Component.translatable("gui.exiledsettlement.placement.height", offset));
+        }
+        int tint = targetValid ? targetClearancePositions.isEmpty() ? 0xFF66FF66 : 0xFFFFC23D : 0xFFFF6666;
+        lines.add(new Hint(title, tint));
         if (showEntrance) {
             Direction entrance = entranceFacing(targetTemplate);
-            graphics.drawCenteredString(minecraft.font,
-                    Component.translatable("gui.exiledsettlement.placement.entrance_direction",
-                            facingName(productionAreaSelection() || entrance == null ? facing : entrance)),
-                    centerX, controlsY, 0xFFFFC23D);
-            controlsY += 12;
+            lines.add(new Hint(Component.translatable("gui.exiledsettlement.placement.entrance_direction",
+                    facingName(productionAreaSelection() || entrance == null ? facing : entrance)), 0xFFFFC23D));
         }
-        graphics.drawCenteredString(
-                minecraft.font,
-                Component.translatable(placementMode == PlacementMode.MANAGEMENT
-                        ? "gui.exiledsettlement.management.controls"
-                        : placementMode == PlacementMode.ROAD
-                        ? "gui.exiledsettlement.road.controls"
-                        : placementMode == PlacementMode.AREA
-                        ? "gui.exiledsettlement.area.controls" : "gui.exiledsettlement.placement.controls"),
-                centerX,
-                controlsY,
-                0xFFFFFFFF
-        );
-        if (placementMode == PlacementMode.BUILDING) {
-            graphics.drawString(minecraft.font,
-                    Component.translatable("gui.exiledsettlement.placement.height", heightOffset),
-                    centerX + 98, controlsY + 12, 0xFFFFD27A, false);
-        }
-        graphics.drawCenteredString(minecraft.font,
-                Component.translatable("gui.exiledsettlement.future_preview.mode",
-                        Component.translatable(futurePreviewMode.translationKey())),
-                centerX, controlsY + 12, futurePreviewMode == FuturePreviewMode.HIDDEN
-                        ? 0xFFAAAAAA : 0xFF74E8FF);
-        graphics.drawCenteredString(
-                minecraft.font,
-                productionAreaSelection() ? Component.translatable(targetValid
-                        ? "gui.exiledsettlement.area.selection_ready" : "gui.exiledsettlement.area.selection_invalid",
-                        selectedType.minimumAreaSize(), BlueprintService.MAX_DYNAMIC_AREA_BLOCKS)
-                        : Component.translatable(targetValid && foundingCampPlacement() ? "gui.exiledsettlement.placement.camp_ready"
-                        : targetValid ? targetClearancePositions.isEmpty()
-                        ? "gui.exiledsettlement.placement.valid" : "gui.exiledsettlement.placement.clearance_required"
-                        : "gui.exiledsettlement.placement.invalid",targetClearancePositions.size()),
-                centerX,
-                controlsY + 24,
-                targetValid ? targetClearancePositions.isEmpty() ? 0xFF88FF88 : 0xFFFFC23D : 0xFFFF8888
-        );
+        String controls=switch(placementMode){
+            case MANAGEMENT -> "左键查看建筑  ·  中键切换预览  ·  Esc 退出";
+            case ROAD -> "左键选点  ·  中键切换预览  ·  Esc 退出";
+            default -> ROTATE_KEY.getTranslatedKeyMessage().getString()+" 旋转  ·  滚轮调高  ·  "+
+                    (placementMode==PlacementMode.AREA?"左键框选":"左键确认")+"  ·  Esc 退出";
+        };
+        lines.add(new Hint(Component.literal(controls), 0xFFFFFFFF));
+        lines.add(new Hint(Component.translatable("gui.exiledsettlement.future_preview.mode",
+                Component.translatable(futurePreviewMode.translationKey())),
+                futurePreviewMode == FuturePreviewMode.HIDDEN ? 0xFFAAAAAA : 0xFF74E8FF));
+        Component validity = productionAreaSelection() ? Component.translatable(targetValid
+                ? "gui.exiledsettlement.area.selection_ready" : "gui.exiledsettlement.area.selection_invalid",
+                selectedType.minimumAreaSize(), BlueprintService.MAX_DYNAMIC_AREA_BLOCKS)
+                : Component.translatable(targetValid && foundingCampPlacement() ? "gui.exiledsettlement.placement.camp_ready"
+                : targetValid ? targetClearancePositions.isEmpty()
+                ? "gui.exiledsettlement.placement.valid" : "gui.exiledsettlement.placement.clearance_required"
+                : "gui.exiledsettlement.placement.invalid", targetClearancePositions.size());
+        if(worksMode.equals("bridge"))validity=Component.literal(bridgeDraft.active()?"等候服务端清单"
+                :roadStart==null?"首点决定高度，下一点决定长宽":targetValid?"点击确认对角，再核对材料和接路":"桥面至少 3 格宽");
+        lines.add(new Hint(validity, targetValid ? targetClearancePositions.isEmpty() ? 0xFF88FF88 : 0xFFFFC23D : 0xFFFF8888));
         if (targetPlacementFailure != null || targetConflictLabel != null) {
-            graphics.drawCenteredString(minecraft.font,
-                    targetPlacementFailure != null ? targetPlacementFailure : Component.translatable("gui.exiledsettlement.future_preview.conflict", targetConflictLabel),
-                    centerX, controlsY + 36, 0xFFFF6666);
+            lines.add(new Hint(targetPlacementFailure != null ? targetPlacementFailure
+                    : Component.translatable("gui.exiledsettlement.future_preview.conflict", targetConflictLabel), 0xFFFF6666));
         }
-        if(targetEarthwork!=null) {
+        if (targetEarthwork != null) {
             Component text=targetEarthwork.valid()
                     ? Component.translatable("gui.exiledsettlement.farm_earthwork.summary",targetEarthwork.plan().soilY(),
                         targetEarthwork.plan().digCount(),targetEarthwork.plan().fillCount())
                     : Component.translatable("message.exiledsettlement.farm_earthwork.blocked",targetEarthwork.position().toShortString(),
                         Component.translatable("work_failure.exiledsettlement."+targetEarthwork.reason().toLowerCase(java.util.Locale.ROOT)));
-            graphics.drawCenteredString(minecraft.font,text,centerX,controlsY+48,targetEarthwork.valid()?0xFF74CFFF:0xFFFF8888);
-            graphics.drawCenteredString(minecraft.font,Component.translatable("gui.exiledsettlement.farm_earthwork.tools",
+            lines.add(new Hint(text, targetEarthwork.valid() ? 0xFF74CFFF : 0xFFFF8888));
+            lines.add(new Hint(Component.translatable("gui.exiledsettlement.farm_earthwork.tools",
                     com.hkin.exiledsettlement.blueprint.FarmEarthworkConfig.DIG_HEIGHT.get(),
-                    com.hkin.exiledsettlement.blueprint.FarmEarthworkConfig.FILL_DEPTH.get()),centerX,controlsY+60,0xFFDDDDDD);
+                    com.hkin.exiledsettlement.blueprint.FarmEarthworkConfig.FILL_DEPTH.get()), 0xFFDDDDDD));
         }
+        if (!showEntrance) {
+            int top = graphics.guiHeight() - 72;
+            graphics.fill(centerX - 210, top - 5, centerX + 210, top + 59, 0xB0101710);
+            for (int i = 0; i < lines.size(); i++) {
+                Hint row = lines.get(i);
+                graphics.drawCenteredString(minecraft.font, row.text(), centerX, top + i * 12 + (i == 0 ? 0 : 2), row.color());
+            }
+            return;
+        }
+        int width = 200;
+        for (var row : lines) width = Math.max(width, minecraft.font.width(row.text()) + 16);
+        int height = 12 * lines.size() + 8;
+        float scale = Math.min(1f, Math.min(graphics.guiWidth() * .47f / width,
+                Math.max(48, centerY - 34) / (float)height));
+        graphics.flush();
+        graphics.pose().pushPose();
+        graphics.pose().translate(graphics.guiWidth() - 5 - width * scale, 26, 400);
+        graphics.pose().scale(scale, scale, 1);
+        graphics.fill(0, 0, width, height, 0xD0101710);
+        int y = 6;
+        for (var row : lines) {
+            graphics.drawCenteredString(minecraft.font, row.text(), width / 2, y, row.color());
+            y += 12;
+        }
+        graphics.pose().popPose();
     }
 
     private static void refreshTarget(Minecraft minecraft) {
@@ -830,6 +966,17 @@ public final class ClientPlacementController {
             targetValid = hoveredBuilding != null;
             return;
         }
+        if(placementMode==PlacementMode.ROAD && worksMode.equals("bridge")){
+            targetAnchor=cursorRay==null?null:BridgeSelection.pick(minecraft.level,cursorRay.start(),cursorRay.end(),camera,roadStart);
+            targetTemplate=null;targetMarker=null;
+            targetValid=targetAnchor!=null && minecraft.level.hasChunkAt(targetAnchor) && ownsChunk(new ChunkPos(targetAnchor));
+            if(!targetValid)targetPlacementFailure=Component.literal("请在已加载的聚落范围内选择桥面。");
+            else if(roadStart!=null && BridgeSelection.rectangle(roadStart,targetAnchor).width()<3){
+                targetPlacementFailure=Component.literal("选择对角，横向至少错开 2 格，留出两侧护栏。");
+                targetValid=false;
+            }
+            return;
+        }
         if(worksMode.equals("fill_pits") && roadStart!=null) {
             targetAnchor=cursorRay==null?null:com.hkin.exiledsettlement.terrain.PitFillSurface.corner(cursorRay.start(),cursorRay.end(),roadStart);
             targetTemplate=null;targetMarker=null;
@@ -844,7 +991,7 @@ public final class ClientPlacementController {
             refreshAreaTemplate(minecraft);
             return;
         }
-        HitResult hit = cursorRay == null || minecraft.level == null ? null : (selectedType!=null || worksMode.isEmpty() || worksMode.equals("fill_pits"))
+        HitResult hit = cursorRay == null || minecraft.level == null ? null : (selectedType!=null || worksMode.isEmpty() || worksMode.equals("fill_pits") || fortificationActive())
                 ? com.hkin.exiledsettlement.terrain.PitFillSurface.pick(minecraft.level,cursorRay.start(),cursorRay.end(),camera) : minecraft.level.clip(new ClipContext(
                 cursorRay.start(), cursorRay.end(), ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, camera));
         if (!(hit instanceof BlockHitResult blockHit) || hit.getType() == HitResult.Type.MISS) {
@@ -861,6 +1008,23 @@ public final class ClientPlacementController {
             targetMarker = null;
             targetValid = validateRoadTarget(minecraft, targetAnchor)
                     && (!worksMode.equals("fill_pits") || com.hkin.exiledsettlement.terrain.PitFillSurface.ground(minecraft.level,targetAnchor));
+            if(fortificationActive()){
+                boolean ground=com.hkin.exiledsettlement.terrain.PitFillSurface.ground(minecraft.level,targetAnchor)
+                        && minecraft.level.getFluidState(targetAnchor).isEmpty() && minecraft.level.getFluidState(targetAnchor.above()).isEmpty();
+                boolean wallEnd=!fortificationEditor.standaloneGate() && managementBuildings.stream().anyMatch(b->!b.demolitionQueued()
+                        && b.serverDefinedGeometry() && com.hkin.exiledsettlement.fortification.FortificationService.type(b.type())
+                        && targetAnchor.getX()>=b.minCorner().getX() && targetAnchor.getX()<=b.maxCorner().getX()
+                        && targetAnchor.getZ()>=b.minCorner().getZ() && targetAnchor.getZ()<=b.maxCorner().getZ());
+                // Server-defined walls may surround a large empty interior. Their bounding box
+                // is not an occupancy mask; the server checks their exact columns during survey.
+                boolean facility=managementBuildings.stream().anyMatch(b->!b.demolitionQueued() && !b.serverDefinedGeometry()
+                        && targetAnchor.getX()>=b.minCorner().getX() && targetAnchor.getX()<=b.maxCorner().getX()
+                        && targetAnchor.getZ()>=b.minCorner().getZ() && targetAnchor.getZ()<=b.maxCorner().getZ());
+                targetValid=targetValid && (ground||wallEnd) && !facility;
+                if(facility)targetPlacementFailure=Component.literal("此处为正式设施或旧墙；旧墙开门需单独改造工程。请调整选点。");
+                else if(!ground&&!wallEnd)targetPlacementFailure=Component.literal("请选择真实陆地表面或已有城防端点；树叶和水面不能作为普通地面。");
+                else if(!targetValid)targetPlacementFailure=Component.literal("请选择本聚落领地内、已加载的地表。");
+            }
         } else if (placementMode == PlacementMode.AREA && selectedType != null) {
             targetAnchor = blockHit.getBlockPos().above().offset(0, heightOffset, 0);
             if (productionAreaSelection()) targetAnchor = targetAnchor.offset(schematicOffsetX, 0, schematicOffsetZ);
@@ -990,7 +1154,8 @@ public final class ClientPlacementController {
             if(other.status()==BuildingStatus.CANCELLATION_QUEUED)continue;
             if(other.blueprint() && other.constructionProgress()==0
                     && com.hkin.exiledsettlement.decoration.DecorationCatalog.ENTRIES.values().stream().anyMatch(e -> e.type()==other.type()))continue;
-            BuildingBlueprintTemplate existing=PLACEMENT_TEMPLATE_CACHE.get(other.id());
+            var cachedPlacement = PLACEMENT_TEMPLATE_CACHE.get(other.id());
+            BuildingBlueprintTemplate existing = cachedPlacement == null ? null : cachedPlacement.template();
             BlockPos conflict=existing==null ? (other.serverDefinedGeometry()?null:
                     layout.reserves(other.position())?other.position():null) : layout.conflict(existing.placementLayout());
             if(other.position().equals(template.anchor()))conflict=template.anchor();
@@ -1106,6 +1271,8 @@ public final class ClientPlacementController {
 
     private static ItemStack buildingIcon(BuildingType type) {
         return switch (type) {
+            case CITY_WALL -> new ItemStack(Blocks.STONE_BRICKS);
+            case CITY_GATE -> new ItemStack(com.hkin.exiledsettlement.registry.ModItems.CITY_GATE_PANEL.get());
             case HOUSE, HOUSE_2, HOUSE_3, SPRUCE_HOME, GALLERY_HOME, COURTYARD_HOME, STARTER_CAMP -> new ItemStack(Blocks.RED_BED);
             case ADVANCED_HOUSE_1, ADVANCED_HOUSE_2, ADVANCED_HOUSE_3 -> new ItemStack(Blocks.BRICKS);
             case WAREHOUSE, MARKET -> new ItemStack(Blocks.BARREL);
@@ -1147,7 +1314,10 @@ public final class ClientPlacementController {
         TerritoryBorderRenderer.render(poses, territoryEdges, Minecraft.getInstance().gameRenderer.getMainCamera().getPosition());
     }
     private static void selectTerritory(BlockPos core) {
-        if (!core.equals(displayedTerritoryCore) || displayedTerritoryLevel != Minecraft.getInstance().level) claimedChunks = Set.of();
+        if (!core.equals(displayedTerritoryCore) || displayedTerritoryLevel != Minecraft.getInstance().level) {
+            claimedChunks = Set.of();
+            clearManagedBuildings();
+        }
         corePosition = core.immutable();
         displayedTerritoryCore = corePosition;
         displayedTerritoryLevel = Minecraft.getInstance().level;
@@ -1167,12 +1337,16 @@ public final class ClientPlacementController {
                 || !payload.corePosition().equals(displayedTerritoryCore)) return;
         Set<Long> next = Set.copyOf(payload.claimedChunks());
         if (!next.equals(claimedChunks)) { claimedChunks = next; rebuildTerritory(); }
-        replaceManagedBuildings(payload.buildings());
+        // The server commits the full list through receiveBuildingPage, including a genuinely empty settlement.
+        if (!payload.buildings().isEmpty()) replaceManagedBuildings(payload.buildings());
     }
 
     public static void observeTerritory(BlockPos core, int radius) {
         if (active()) return;
-        if (!core.equals(displayedTerritoryCore) || displayedTerritoryLevel != Minecraft.getInstance().level) claimedChunks = Set.of();
+        if (!core.equals(displayedTerritoryCore) || displayedTerritoryLevel != Minecraft.getInstance().level) {
+            claimedChunks = Set.of();
+            clearManagedBuildings();
+        }
         displayedTerritoryCore = core.immutable(); displayedTerritoryLevel = Minecraft.getInstance().level;
         boundaryRadiusChunks = Math.max(1, radius); rebuildTerritory();
         PacketDistributor.sendToServer(new RequestOverviewSnapshotPayload(core));
@@ -1700,13 +1874,17 @@ public final class ClientPlacementController {
         }
     }
 
+    private record CachedPlacement(PreviewIdentity identity, BuildingBlueprintTemplate template) { }
+
     private record PreviewIdentity(
             BuildingType type, BlockPos position, Direction facing, int templateVersion,
-            BlockPos minCorner, BlockPos maxCorner, boolean serverDefinedGeometry, boolean terrainRegion
+            BlockPos minCorner, BlockPos maxCorner, int margin, boolean serverDefinedGeometry, boolean terrainRegion,
+            com.hkin.exiledsettlement.region.ProductionRegion regionGeometry
     ) {
         private static PreviewIdentity of(SettlementDetailsPayload.BuildingEntry entry) {
             return new PreviewIdentity(entry.type(), entry.position(), entry.facing(), entry.templateVersion(),
-                    entry.minCorner(), entry.maxCorner(), entry.serverDefinedGeometry(), entry.terrainRegion());
+                    entry.minCorner(), entry.maxCorner(), entry.transitionMargin(), entry.serverDefinedGeometry(), entry.terrainRegion(),
+                    entry.terrainRegion() ? ClientRegionCache.get(entry.id()) : null);
         }
     }
 

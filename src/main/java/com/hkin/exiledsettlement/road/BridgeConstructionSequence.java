@@ -10,11 +10,13 @@ public final class BridgeConstructionSequence {
     public record Batch(int phase, int row, List<Integer> actions, List<BlockPos> workArea) {}
     private final List<Batch> batches = new ArrayList<>();
     private final int[] batchOf;
+    private final int firstDeck;
     private final Map<BlockPos,BlockState> virtual=new HashMap<>();
     private int verifiedBatches;
 
     public BridgeConstructionSequence(PlayerBridgePlan plan) {
         batchOf = new int[plan.steps.size()];
+        firstDeck=plan.buildingModel ? plan.phases.indexOf(1) : -1;
         var area=plan.stagingArea();
         for (int from=0; from<plan.steps.size();) {
             int to=from+1;
@@ -29,6 +31,22 @@ public final class BridgeConstructionSequence {
             batches.add(new Batch(phase,row,List.copyOf(actions),List.copyOf(area)));
             from=to;
         }
+    }
+    /**
+     * Action numbers are persisted, paid and claimed by index. Keep them
+     * stable, including on an in-progress save. For building-model spans the
+     * two ordered streams are joined by row. Complete each row's cuts,
+     * supports and beams before its deck, then advance to the next row.
+     * A cut on the opposite bank cannot block a supported way off the water.
+     * Rails stay last. The old ramp model keeps its verified order.
+     */
+    public int next(PlayerBridgePlan plan,BitSet finished,int cursor){
+        int first=finished.nextClearBit(cursor);
+        if(firstDeck<0 || first>=firstDeck)return first;
+        int deck=finished.nextClearBit(firstDeck);
+        var next=forAction(deck);
+        if(next==null || next.phase()!=1)return first;
+        return plan.direction()*(next.row()-forAction(first).row())<0 ? deck : first;
     }
     public List<Batch> batches(){return List.copyOf(batches);}
     public Batch forAction(int index){return index>=0 && index<batchOf.length?batches.get(batchOf[index]):null;}

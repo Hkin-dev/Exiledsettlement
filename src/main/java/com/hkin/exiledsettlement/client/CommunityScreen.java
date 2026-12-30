@@ -12,12 +12,12 @@ import net.minecraft.util.FormattedCharSequence;
 import net.neoforged.neoforge.network.PacketDistributor;
 import java.util.*;
 
-public final class CommunityScreen extends Screen {
+public final class CommunityScreen extends SettlementPanel {
     private record Tab(String id, String label) { }
     private record Action(String id, String group, String label, String help) { }
     private record Control(String label, String help, Runnable click, boolean enabled) { }
-    private static final List<Tab> TABS = List.of(new Tab("works", "公共工程"), new Tab("life", "生活"), new Tab("decor", "装饰性模块"), new Tab("safety", "安全"), new Tab("visitors", "来访"),
-            new Tab("scenery", "景色"), new Tab("report", "报告"));
+    private static final List<Tab> TABS = List.of(new Tab("works", "公共工程"), new Tab("life", "生活"), new Tab("decor", "地物"), new Tab("safety", "安全"), new Tab("visitors", "来访"),
+            new Tab("scenery", "显示"), new Tab("report", "报告"));
     private static final List<Action> ACTIONS = List.of(
             new Action("bridge_pause","works","暂停附近桥梁","暂停32格内最近的未完工玩家桥梁；保留已建结构、材料和进度。"),
             new Action("bridge_cancel","works","撤销附近桥梁","撤销32格内最近的未完工桥梁；保留已有实物和材料。"),
@@ -41,14 +41,31 @@ public final class CommunityScreen extends Screen {
     private final Screen parent;
     private List<FormattedCharSequence> wrapped = List.of();
     private String tab = "works", selected;
+    private String workGroup;
+    private void showWorkGroup(String group) {
+        workGroup=group;
+        controlsPage=0;
+        rebuild();
+    }
+    private static String workGroupOf(Action action) {
+        if(action.id().startsWith("bridge_"))return "桥梁管理";
+        if(action.id().startsWith("works_clear_"))return "区域清理";
+        return "整地与道路";
+    }
     private int scroll, controlsPage, pageCount = 1;
     private boolean helpVisible;
-    private String feedback = "点击设置查看全部选项；选择具体值后生效";
+    private String feedback = "";
 
     private CommunityScreen(CommunitySnapshotPayload snapshot, Screen parent) {
         super(Component.translatable("gui.exiledsettlement.ledger.management_title", snapshot.name())); this.snapshot = snapshot; this.parent = parent;
     }
     public static void receive(CommunitySnapshotPayload payload) {
+        if(payload.settings().containsKey("roster")){
+            var screen=Minecraft.getInstance().screen;
+            if(screen instanceof SettlementCoreScreen core)core.openRoster(payload);
+            else if(screen instanceof SettlementRosterScreen roster)roster.update(payload);
+            return;
+        }
         if (!payload.lines().isEmpty() && CommunityLedgerData.MARKER.equals(payload.lines().getFirst())) {
             if (!SettlementCoreScreen.receiveLedger(payload)
                     && Minecraft.getInstance().screen instanceof CommunityLedgerScreen) CommunityLedgerScreen.receive(payload);
@@ -59,11 +76,12 @@ public final class CommunityScreen extends Screen {
             existing.snapshot = payload;
             existing.feedback = "已读取服务器当前状态";
             existing.rebuild();
-        } else game.setScreen(new CommunityScreen(payload, game.screen));
+        } else if(game.screen instanceof SettlementCoreScreen) game.pushGuiLayer(new CommunityScreen(payload,game.screen));
+        else game.setScreen(new CommunityScreen(payload, game.screen));
     }
-    private int controlLeft() { return width - 158; }
+    private int controlLeft() { return viewWidth() - 158; }
     private int contentWidth() { return Math.max(40, controlLeft() - 32); }
-    private int visibleRows() { return Math.max(1, (height - 110) / 12); }
+    private int visibleRows() { return Math.max(1, (viewHeight() - 110) / 12); }
     private String value(String id) {
         return switch (id) {
             case "local_season_hud" -> SeasonClientConfig.HUD.get() ? "on" : "off";
@@ -75,7 +93,7 @@ public final class CommunityScreen extends Screen {
         return setting.group().equals(tab) || tab.equals("works") && setting.id().equals("policy");
     }
     @Override protected void init() { rebuild(); }
-    private void setTab(String id) { tab = id; selected = null; helpVisible = false; scroll = controlsPage = 0; rebuild(); }
+    private void setTab(String id) { tab = id; workGroup = null; selected = null; helpVisible = false; scroll = controlsPage = 0; rebuild(); }
     private void inspect(String id) { selected = id; scroll = controlsPage = 0; rebuild(); }
 
     private List<String> reportLines() {
@@ -120,14 +138,22 @@ public final class CommunityScreen extends Screen {
         return result.append(Component.literal(line.substring(last)));
     }
 
+    private void perform(Action action) {
+        switch (action.id()) {
+            case "bridge_cancel", "terrain_check", "terrain_cancel", "road_cancel_here", "clear_danger", "reject" ->
+                SettlementConfirm.ask(action.label(), Component.literal(action.help().replace("点击即","")), () -> send(action.id()));
+            default -> send(action.id());
+        }
+    }
+
     private void rebuild() {
         if (font == null) return;
         clearWidgets();
-        int tabWidth = (width - 36) / TABS.size();
+        int tabWidth = (viewWidth() - 36) / TABS.size();
         for (int i = 0; i < TABS.size(); i++) {
             var entry = TABS.get(i);
-            var button = addRenderableWidget(Button.builder(Component.literal(entry.label()), b -> setTab(entry.id()))
-                    .bounds(18 + i * tabWidth, 39, tabWidth - 3, 20).build());
+            var button = addRenderableWidget(SettlementStyle.tab(Button.builder(Component.literal(entry.label()), b -> setTab(entry.id()))
+                    .bounds(18 + i * tabWidth, 39, tabWidth - 3, 20).build()));
             button.active = !entry.id().equals(tab) || selected != null;
         }
         var controls = new ArrayList<Control>();
@@ -142,18 +168,31 @@ public final class CommunityScreen extends Screen {
                     "将“" + setting.label() + "”设为“" + choice.label() + "”。", () -> choose(setting.id(), choice.value()), !choice.value().equals(current)));
         } else {
             lines.addAll(reportLines());
-            for (var setting : CommunitySettings.ALL) if (inGroup(setting)) controls.add(new Control(
+            if(workGroup==null) for (var setting : CommunitySettings.ALL) if (inGroup(setting)) controls.add(new Control(
                     setting.label() + "：" + setting.display(value(setting.id())), setting.help(), () -> inspect(setting.id()), true));
-            for (var action : ACTIONS) if (action.group().equals(tab)) {
+            if(tab.equals("works") && workGroup==null) {
+                for(String group:List.of("桥梁管理","区域清理","整地与道路"))
+                    controls.add(new Control(group+"  ›", "查看可用操作", ()->showWorkGroup(group), true));
+            } else for (var action : ACTIONS) if (action.group().equals(tab) &&
+                    (workGroup==null || workGroupOf(action).equals(workGroup))) {
                 String label = action.label();
                 if (snapshot.settings().containsKey(action.id())) label += "：" + value(action.id());
-                controls.add(new Control(label, action.help(), () -> send(action.id()), true));
+                controls.add(new Control(label, action.help(), () -> perform(action), true));
             }
+        }
+        if(tab.equals("scenery") && selected==null){
+            int mode=SeasonClientConfig.NAME_MODE.get();
+            controls.add(new Control("居民姓名："+List.of("全部","附近八格","仅指向").get(mode),
+                    "仅改变本机显示",()->{
+                SeasonClientConfig.NAME_MODE.set((mode+1)%3);
+                SeasonClientConfig.SPEC.save();
+                rebuild();
+            },true));
         }
         var text = new ArrayList<FormattedCharSequence>();
         for (String line : lines) { text.addAll(font.split(reportComponent(line), contentWidth())); text.add(FormattedCharSequence.EMPTY); }
         wrapped = List.copyOf(text); scroll = Math.min(scroll, Math.max(0, wrapped.size() - visibleRows()));
-        int perPage = Math.max(1, (height - 134) / 23);
+        int perPage = Math.max(1, (viewHeight() - 134) / 23);
         pageCount = Math.max(1, (controls.size() + perPage - 1) / perPage);
         controlsPage = Math.min(controlsPage, pageCount - 1);
         for (int i = controlsPage * perPage; i < Math.min(controls.size(), (controlsPage + 1) * perPage); i++) {
@@ -164,19 +203,21 @@ public final class CommunityScreen extends Screen {
                     .bounds(controlLeft(), 78 + i % perPage * 23, 140, 20).build());
             button.active = control.enabled();
         }
-        if (selected == null) addRenderableWidget(Button.builder(Component.literal(helpVisible ? "返回状态" : "查看说明"), b -> {
+        if (selected == null) addRenderableWidget(SettlementStyle.link(Button.builder(Component.literal(helpVisible ? "返回状态" : "查看说明"), b -> {
             helpVisible = !helpVisible; scroll = 0; rebuild();
-        }).bounds(20, 60, 84, 16).build());
+        }).bounds(20, 60, 84, 16).build()));
         var previous = addRenderableWidget(Button.builder(Component.literal("上一页"), b -> { controlsPage--; rebuild(); })
-                .bounds(controlLeft(), height - 57, 67, 19).build());
+                .bounds(controlLeft(), viewHeight() - 57, 67, 19).build());
+        previous.visible = pageCount > 1;
         previous.active = controlsPage > 0;
         var next = addRenderableWidget(Button.builder(Component.literal("下一页"), b -> { controlsPage++; rebuild(); })
-                .bounds(controlLeft() + 73, height - 57, 67, 19).build());
+                .bounds(controlLeft() + 73, viewHeight() - 57, 67, 19).build());
+        next.visible = pageCount > 1;
         next.active = controlsPage + 1 < pageCount;
         addRenderableWidget(Button.builder(Component.literal("刷新"), b -> send("refresh"))
-                .bounds(controlLeft(), height - 33, 67, 20).build());
-        addRenderableWidget(Button.builder(Component.literal(selected == null ? "返回" : "返回设置"), b -> onClose())
-                .bounds(controlLeft() + 73, height - 33, 67, 20).build());
+                .bounds(controlLeft(), viewHeight() - 33, 67, 20).build());
+        addRenderableWidget(Button.builder(Component.literal(selected == null && workGroup==null ? "返回" : "返回设置"), b -> onClose())
+                .bounds(controlLeft() + 73, viewHeight() - 33, 67, 20).build());
     }
     private void choose(String id, String choice) {
         if (id.startsWith("local_")) {
@@ -188,30 +229,32 @@ public final class CommunityScreen extends Screen {
         PacketDistributor.sendToServer(new CommunityActionPayload(snapshot.core(), action));
     }
     @Override public void renderBackground(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        super.renderBackground(graphics, mouseX, mouseY, partialTick);
-        graphics.fill(8, 8, width - 8, height - 8, 0xFFE7D8B8);
+
+        SettlementStyle.frame(graphics,8,8,viewWidth()-16,viewHeight()-16,28);
     }
-    @Override public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+    @Override protected void renderPanel(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
         // Draw all report text after the parent's background blur.
-        super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawString(font, font.plainSubstrByWidth(title.getString(), width - 40), 20, 19, 0xFF3E2B1B, false);
+        drawWidgets(graphics, mouseX, mouseY, partialTick);
+        SettlementStyle.heading(graphics,font,title.getString(),viewWidth()/2,14,viewWidth()-40);
         if (selected != null) graphics.drawString(font, "设置说明", 20, 65, 0xFF665647, false);
-        graphics.drawString(font, (selected == null ? "当前设置" : "选择具体值") + " " + (controlsPage + 1) + "/" + pageCount,
+        graphics.drawString(font, (workGroup!=null ? workGroup : selected == null ? "当前设置" : "选择具体值") + (pageCount>1?" " + (controlsPage + 1) + "/" + pageCount:""),
                 controlLeft(), 65, 0xFF665647, false);
-        graphics.enableScissor(18, 77, controlLeft() - 10, height - 26);
+        graphics.fill(16,76,controlLeft()-9,viewHeight()-27,SettlementStyle.ALT);
         for (int i = 0; i < visibleRows() && scroll + i < wrapped.size(); i++)
             graphics.drawString(font, wrapped.get(scroll + i), 20, 79 + i * 12, 0xFF3E2B1B, false);
-        graphics.disableScissor();
-        graphics.drawString(font, font.plainSubstrByWidth(feedback, contentWidth()), 20, height - 21, 0xFF665647, false);
+
+        graphics.drawString(font, font.plainSubstrByWidth(feedback, contentWidth()), 20, viewHeight() - 21, 0xFF665647, false);
     }
     @Override public boolean mouseScrolled(double mouseX, double mouseY, double horizontal, double vertical) {
-        if (mouseX >= controlLeft()) {
+        if (mouseX/fit() >= controlLeft()) {
             controlsPage = Math.max(0, Math.min(pageCount - 1, controlsPage - (int) Math.signum(vertical))); rebuild();
         } else scroll = Math.max(0, Math.min(Math.max(0, wrapped.size() - visibleRows()), scroll - (int) (vertical * 3)));
         return true;
     }
     @Override public void onClose() {
         if (selected != null) { selected = null; scroll = controlsPage = 0; rebuild(); }
+        else if(workGroup!=null) showWorkGroup(null);
+        else if(parent instanceof SettlementCoreScreen)minecraft.popGuiLayer();
         else minecraft.setScreen(parent);
     }
     @Override public boolean isPauseScreen() { return false; }

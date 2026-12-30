@@ -5,25 +5,9 @@
   "wood_reserve": 32,
   "entries": [
     {
-      "id": "composter",
-      "type": "woodshed",
-      "version": 3,
-      "family": 4,
-      "cost": 1,
-      "usage_clearance": 1
-    },
-    {
-      "id": "hay",
-      "type": "woodshed",
-      "version": 4,
-      "family": 4,
-      "cost": 1,
-      "usage_clearance": 0
-    },
-    {
       "id": "lamp_small",
       "type": "lamp_small",
-      "version": 1,
+      "version": 2,
       "family": 1,
       "cost": 4,
       "usage_clearance": 0
@@ -31,15 +15,23 @@
     {
       "id": "lamp_arm",
       "type": "lamp_arm",
-      "version": 1,
+      "version": 2,
       "family": 1,
       "cost": 7,
       "usage_clearance": 0
     },
     {
+      "id": "lamp_double",
+      "type": "lamp_double",
+      "version": 2,
+      "family": 1,
+      "cost": 12,
+      "usage_clearance": 0
+    },
+    {
       "id": "bench",
       "type": "bench",
-      "version": 1,
+      "version": 3,
       "family": 8,
       "cost": 8,
       "usage_clearance": 1
@@ -47,7 +39,7 @@
     {
       "id": "signpost",
       "type": "signpost",
-      "version": 1,
+      "version": 4,
       "family": 8,
       "cost": 7,
       "usage_clearance": 0
@@ -55,15 +47,31 @@
     {
       "id": "flowerbed",
       "type": "flowerbed",
-      "version": 1,
+      "version": 3,
       "family": 2,
       "cost": 36,
       "usage_clearance": 0
     },
     {
+      "id": "well",
+      "type": "well",
+      "version": 2,
+      "family": 8,
+      "cost": 28,
+      "usage_clearance": 1
+    },
+    {
+      "id": "woodshed",
+      "type": "woodshed",
+      "version": 5,
+      "family": 4,
+      "cost": 24,
+      "usage_clearance": 1
+    },
+    {
       "id": "woodpile",
       "type": "woodshed",
-      "version": 2,
+      "version": 6,
       "family": 4,
       "cost": 14,
       "usage_clearance": 1
@@ -71,7 +79,7 @@
     {
       "id": "workbench",
       "type": "bench",
-      "version": 2,
+      "version": 4,
       "family": 4,
       "cost": 12,
       "usage_clearance": 1
@@ -79,7 +87,7 @@
     {
       "id": "toolrack",
       "type": "signpost",
-      "version": 2,
+      "version": 5,
       "family": 4,
       "cost": 11,
       "usage_clearance": 1
@@ -87,7 +95,7 @@
     {
       "id": "laundry",
       "type": "signpost",
-      "version": 3,
+      "version": 6,
       "family": 2,
       "cost": 14,
       "usage_clearance": 1
@@ -95,10 +103,50 @@
     {
       "id": "natural_patch",
       "type": "flowerbed",
-      "version": 2,
+      "version": 4,
       "family": 8,
       "cost": 8,
       "usage_clearance": 0
+    },
+    {
+      "id": "composter",
+      "type": "woodshed",
+      "version": 7,
+      "family": 4,
+      "cost": 1,
+      "usage_clearance": 1
+    },
+    {
+      "id": "hay",
+      "type": "woodshed",
+      "version": 8,
+      "family": 4,
+      "cost": 1,
+      "usage_clearance": 0
+    },
+    {
+      "id": "flower_cart",
+      "type": "flowerbed",
+      "version": 5,
+      "family": 8,
+      "cost": 22,
+      "usage_clearance": 1
+    },
+    {
+      "id": "net_rack",
+      "type": "signpost",
+      "version": 7,
+      "family": 4,
+      "cost": 16,
+      "usage_clearance": 1
+    },
+    {
+      "id": "fish_stall",
+      "type": "bench",
+      "version": 5,
+      "family": 4,
+      "cost": 32,
+      "usage_clearance": 1
     }
   ]
 }

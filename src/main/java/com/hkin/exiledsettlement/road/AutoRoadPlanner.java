@@ -13,12 +13,68 @@ import java.util.*;
 /** Resumable network search. A time slice pauses computation; it never rejects a long road. */
 public final class AutoRoadPlanner {
     private static final Map<SettlementRecord, Plan> PLANS = new WeakHashMap<>();
+    private static final Map<ServerLevel,Integer> ROTATION = new WeakHashMap<>();
     private static final Direction[] SIDES = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
     private static final int NODES_PER_TICK = 128;
     private static final long SLICE_NANOS = 2_000_000L;
     private AutoRoadPlanner() { }
 
     public static boolean busy(SettlementRecord s) { return PLANS.containsKey(s); }
+    static boolean planningAccess(SettlementRecord s){
+        var plan=PLANS.get(s);
+        return plan!=null && (AutoRoadService.necessaryPlan(s,plan.building)
+                || BridgeRoadConnections.bridge(s,plan.building)!=null);
+    }
+    /** Server-thread continuation. A deadline never means that a route failed. */
+    public static final class InstantBatch {
+        private final Map<String,AutoRoadState.Route> oldRoutes;
+        private final List<Map.Entry<UUID,List<BlockPos>>> requests;
+        private final Set<UUID> failed=new LinkedHashSet<>();
+        private Plan plan;
+        private int cursor;
+        private boolean rootRetry;
+        public InstantBatch(ServerLevel level,SettlementRecord s,Map<String,AutoRoadState.Route> old){
+            oldRoutes=old;var pending=new LinkedHashMap<UUID,List<BlockPos>>();
+            for(var b:s.buildings())if(b.active()&&!b.demolitionQueued())pending.put(b.id(),AutoRoadService.entrances(level,s,b));
+            for(var b:s.formalBlueprints())if(!b.cancellationQueued())pending.put(b.id(),AutoRoadService.entrances(level,s,b));
+            requests=List.copyOf(pending.entrySet());
+        }
+        public boolean done(){return cursor>=requests.size();}
+        public int cursor(){return cursor;}
+        public int size(){return requests.size();}
+        public Set<UUID> failed(){return Set.copyOf(failed);}
+        /** Returns true only after installing one route, so callers can apply its terrain before continuing. */
+        public boolean advance(ServerLevel level,SettlementRecord s,long deadline){
+            try(var scope=RoadEarthworkService.planningScope(s,true)){
+                while(!done() && System.nanoTime()<deadline){
+                    var entry=requests.get(cursor);
+                    if(entry.getValue().isEmpty()){cursor++;continue;}
+                    if(plan==null){
+                        var root=AutoRoadService.coreSurface(level,s);
+                        if(root==null){failed.add(entry.getKey());cursor++;continue;}
+                        var end=entry.getValue().stream().min(Comparator.comparingDouble(root::distSqr)).orElseThrow();
+                        var key=oldRoutes.entrySet().stream().filter(e->e.getValue().building.equals(entry.getKey())&&!e.getValue().manualBridge)
+                                .map(Map.Entry::getKey).findFirst().orElse(entry.getKey()+":"+end.asLong());
+                        plan=new Plan(level,s,entry.getKey(),root,end,key);plan.instantRootOnly=rootRetry;
+                    }
+                    plan.advance(level,s,deadline);
+                    if(!plan.finished)return false;
+                    if(plan.expanded==null && !rootRetry){plan=null;rootRetry=true;continue;}
+                    if(plan.expanded==null){
+                        failed.add(entry.getKey());var old=oldRoutes.get(plan.key);if(old!=null)s.autoRoads().routes.put(plan.key,old);
+                        plan=null;rootRetry=false;cursor++;continue;
+                    }
+                    var route=new AutoRoadState.Route(entry.getKey(),plan.end,List.copyOf(plan.expanded));
+                    route.centerline=List.copyOf(plan.line);route.width=3;route.areaOptimized=true;route.sourceBridges.addAll(plan.sourceBridges(s));
+                    var old=oldRoutes.get(plan.key);if(old!=null){route.id=old.id;route.retired.addAll(old.retired);
+                        for(var p:old.cells)if(route.cellInColumn(p)==null)route.retired.add(p);}
+                    AdaptiveRoadService.accept(level,s,plan.key,route);
+                    plan=null;rootRetry=false;cursor++;return true;
+                }
+                return false;
+            }
+        }
+    }
     /** Fresh whole-settlement search for the explicit instant test command. No tick/deadline budget. */
     public static Set<UUID> finishInstant(ServerLevel level,SettlementRecord s,Map<String,AutoRoadState.Route> oldRoutes,Runnable apply){
         invalidate(s);var requests=new LinkedHashMap<UUID,List<BlockPos>>();
@@ -109,14 +165,22 @@ public final class AutoRoadPlanner {
     public static void tickLevel(ServerLevel level) {
         long deadline = System.nanoTime() + SLICE_NANOS;
         var data = SettlementSavedData.get(level);
-        for (var s : data.settlements()) {
+        // The time slice belongs to the dimension. Rotate among
+        // actual searches, including those awaiting restoration.
+        var queue=new ArrayList<SettlementRecord>();
+        for(var s:data.simulation(level))if(busy(s) || !s.autoRoads().planning.isEmpty())queue.add(s);
+        if(queue.isEmpty())return;
+        int start=ROTATION.getOrDefault(level,0)%queue.size();
+        ROTATION.put(level,start+1);
+        for(int i=0;i<queue.size();i++){
+            var s=queue.get((start+i)%queue.size());
             var plan = PLANS.get(s);
             if(plan==null && !s.autoRoads().planning.isEmpty()) {
                 var tag=s.autoRoads().planning;s.autoRoads().planning=new CompoundTag();
                 try {plan=Plan.restore(level,s,tag);PLANS.put(s,plan);}catch(RuntimeException e){s.autoRoads().status="施工通路勘察记录失效，按当前地形重勘察";}
             }
             if (plan == null || !AutoRoadService.allowed(s)) continue;
-            if(s.blueprint(plan.building)==null && s.blueprints().stream().anyMatch(b->AutoRoadService.needsAccess(s,b)
+            if(s.blueprint(plan.building)==null && s.formalBlueprints().stream().anyMatch(b->AutoRoadService.needsAccess(s,b)
                     && s.autoRoads().routes.values().stream().noneMatch(r->r.building.equals(b.id())) && level.getGameTime()>=s.autoRoads().accessRetry.getOrDefault(b.id(),0L))) {
                 invalidate(s);s.autoRoads().status="必要施工通路优先，暂缓可选旧路复查";continue;
             }
@@ -133,6 +197,14 @@ public final class AutoRoadPlanner {
             // resident publication still waits for the new shared transaction.
             try(var scope=RoadEarthworkService.planningScope(s,true)){
             int slices=Math.floorMod(level.getDayTime(),24000L)>=13000?com.hkin.exiledsettlement.terrain.TerrainConfig.NIGHT_PLANNING_SLICES.get():1;
+            // A resumed repair is an intent. Re-evaluate the paid alignment
+            // before searching from a possibly different root. This includes
+            // pending committed repairs restored from older saves.
+            if(plan.checked==0 && AdaptiveRoadService.keepAlignment(level,s,plan.key)){
+                PLANS.remove(s);
+                data.touch();
+                continue;
+            }
             for(int slice=0;slice<slices && !plan.finished && System.nanoTime()<deadline;slice++)plan.advance(level,s,deadline);
             if (plan.finished) {
                 PLANS.remove(s);
@@ -161,12 +233,15 @@ public final class AutoRoadPlanner {
         }
     }
 
-    private record Key(BlockPos pos, Direction heading) { }
+    // Position alone is not a landing. The way we arrived determines
+    // which turns and how many stairs we can still build from here.
+    private record Key(BlockPos pos, Direction heading, RoadGradePlanner.Run run) { }
     private record Node(Key key, double cost, double estimate) { }
 
     static final class Plan {
         final UUID building;
-        final BlockPos root, end;
+        BlockPos root;
+        final BlockPos end;
         final String key;
         final Set<BlockPos> queued = new HashSet<>(), network = new HashSet<>();
         final Set<BlockPos> suppressed = new HashSet<>();
@@ -184,18 +259,26 @@ public final class AutoRoadPlanner {
         final Map<BlockPos, BlockPos> surfaces = new HashMap<>();
         final Map<Key, Double> costs = new HashMap<>();
         final Map<Key, Key> parents = new HashMap<>();
+        // Expand each settled arrival once. A parent chain is then immutable
+        // and can be used for width checks. This weighted search seeks a
+        // usable route, not a proof that another route cannot exist.
+        final Set<Key> expandedNodes=new HashSet<>();
         final PriorityQueue<Node> open = new PriorityQueue<>(Comparator.comparingDouble(Node::estimate)
                 .thenComparingDouble(Node::cost).thenComparingLong(n -> n.key.pos.asLong())
-                .thenComparingInt(n -> n.key.heading == null ? -1 : n.key.heading.ordinal()));
+                .thenComparingInt(n -> n.key.heading == null ? -1 : n.key.heading.ordinal())
+                .thenComparingInt(n -> n.key.run.steps()).thenComparingInt(n -> n.key.run.flat()));
         List<BlockPos> line;
         List<BlockPos> unsmoothed;
         boolean curveFallback;
         RoadCurvePlanner curves;
+        RoadColumnPlan columns;
         RoadGradePlanner grade;
         LinkedHashSet<BlockPos> expanded;
         final Map<Long,Integer> expandedHeights=new HashMap<>();
         int phase, expandedIndex, checked, minX, maxX, minY, maxY, minZ, maxZ;
         boolean instantRootOnly;
+        boolean checkedBridgeOrigin;
+        int nextOriginReview=1024;
         boolean finished;
         boolean committedRepair;
         String failure="没有可连通的已加载三格走廊";
@@ -210,7 +293,7 @@ public final class AutoRoadPlanner {
         static Plan restore(ServerLevel level,SettlementRecord s,CompoundTag t){
             if(t.getInt("Version")!=3)throw new IllegalArgumentException("Route planning algorithm changed");
             var building=t.getUUID("Building");var root=BlockPos.of(t.getLong("Root"));var end=BlockPos.of(t.getLong("End"));
-            if(BridgeRoadConnections.bridge(s,building)!=null){var current=BridgeRoadConnections.root(level,s,building,end);if(current!=null)root=current;}
+            if(BridgeRoadConnections.bridge(s,building)!=null){var current=BridgeRoadConnections.root(level,s,building,end);if(current==null)throw new IllegalArgumentException("No accessible bank");root=current;}
             var p=new Plan(level,s,building,root,end,t.getString("Key"));p.committedRepair=t.getBoolean("CommittedRepair");return p;
         }
         record RouteInput(AutoRoadState.Route route,List<BlockPos> cells,List<BlockPos> line,
@@ -228,16 +311,29 @@ public final class AutoRoadPlanner {
                     || inputs.size()!=s.autoRoads().routes.size() || inputs.entrySet().stream().anyMatch(e->!e.getValue().matches(s.autoRoads().routes.get(e.getKey())));
         }
         private void restart(ServerLevel level,SettlementRecord s){
-            queued.clear();network.clear();suppressed.clear();replacing.clear();flood.clear();networkParents.clear();safe.clear();surfaces.clear();costs.clear();parents.clear();open.clear();
+            queued.clear();network.clear();suppressed.clear();replacing.clear();flood.clear();networkParents.clear();safe.clear();surfaces.clear();costs.clear();parents.clear();open.clear();expandedNodes.clear();
             line=null;unsmoothed=null;curves=null;grade=null;expanded=null;expandedHeights.clear();expandedIndex=0;phase=0;checked=0;curveFallback=false;finished=false;sourceCursor=null;sourceVisited.clear();
             failure="没有可连通的已加载三格走廊";
+            // The two player ports are fixed. The dry side of the route
+            // belongs to this snapshot, just like the road graph itself.
+            if (BridgeRoadConnections.bridge(s,building)!=null) {
+                var current=BridgeRoadConnections.root(level,s,building,end);
+                if (current==null) {
+                    finished=true;
+                    failure="桥端外侧暂时没有可接通的陆地";
+                    return;
+                }
+                root=current;
+            }
             captureInputs(level,s);
             s.autoRoads().status="道路规划条件已改变，按当前地形重新计算，保留实物与施工工单";
         }
         private void captureInputs(ServerLevel level,SettlementRecord s){
             inputs.clear();groundRevision=com.hkin.exiledsettlement.terrain.PublicGroundService.roadPlanningRevision(s);
             for(var e:s.autoRoads().routes.entrySet())inputs.put(e.getKey(),new RouteInput(e.getValue()));
-            var old=s.autoRoads().routes.get(key);if(old!=null && !old.suppressed)replacing.addAll(old.cells);
+            var old=s.autoRoads().routes.get(key);
+            columns=RoadColumnPlan.otherRoutes(s,old);
+            if(old!=null && !old.suppressed)replacing.addAll(old.cells);
             for(var entry:s.autoRoads().routes.entrySet()){
                 var road=entry.getValue();
                 if(road.suppressed && road.mergedInto==null)suppressed.addAll(road.cells);
@@ -253,7 +349,7 @@ public final class AutoRoadPlanner {
         }
 
         boolean safe(ServerLevel level, SettlementRecord s, BlockPos p) {
-            if(!BridgeRoadConnections.side(s,building,end,p))return false;
+            if(!columns.accepts(p) || !BridgeRoadConnections.side(s,building,end,p))return false;
             if (suppressed.contains(p) && !RoadSpaceData.get(level).contains(p)) return false;
             return safe.computeIfAbsent(p.immutable(), at -> RoadEarthworkService.plannable(level, s, at));
         }
@@ -269,9 +365,9 @@ public final class AutoRoadPlanner {
             surfaces.put(p.immutable(), result); return result;
         }
 
-        boolean nearNetwork(BlockPos p) {
+        boolean nearNetwork(BlockPos p, boolean landing) {
             for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++)
-                if (Math.abs(dx) + Math.abs(dz) <= 2)
+                if (landing || Math.abs(dx) + Math.abs(dz) <= 2)
                     for (int dy = -1; dy <= 1; dy++) if (network.contains(p.offset(dx, dy, dz))) return true;
             return false;
         }
@@ -279,7 +375,10 @@ public final class AutoRoadPlanner {
         boolean wide(ServerLevel level, SettlementRecord s, BlockPos p,Direction heading,boolean corner) {
             if(BridgeService.span(level,s,p))return true;
             if (AdaptiveRoadService.paidPassage(level,s,p)) return true;
-            if (p.distManhattan(end) <= 2 || nearNetwork(p)) return true;
+            var span=BridgeRoadConnections.bridge(s,building);
+            boolean landing=span!=null && span.playerBridge.buildingModel;
+            if (p.distManhattan(end)<=2 || landing && BridgeRoadConnections.touching(p,end)
+                    || nearNetwork(p,landing))return true;
             // Straight rows need a same-height cross-section, not a flat 3x3 square.
             // The latter incorrectly disallows the adjacent higher/lower row of a slope.
             for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
@@ -300,6 +399,31 @@ public final class AutoRoadPlanner {
             return cells;
         }
 
+        /** Occupied extent of an ordinary three-wide row on one axis.
+         * Each corner owns a full square. Adjacent rows may share a
+         * landing, but two ramps cannot ask one column for two heights.
+         * The final expansion also checks retained and wider bridge cells. */
+        private static int extent(Direction incoming,Direction outgoing,Direction.Axis axis){
+            return (incoming!=null && incoming.getAxis()!=axis || outgoing!=null && outgoing.getAxis()!=axis)?1:0;
+        }
+        private boolean clearRun(Key at,Key next,boolean corner) {
+            int rx=extent(next.heading,null,Direction.Axis.X);
+            int rz=extent(next.heading,null,Direction.Axis.Z);
+            Key child=at;
+            for(Key row=parents.get(at);row!=null;child=row,row=parents.get(row)){
+                int dx=Math.abs(row.pos.getX()-next.pos.getX());
+                int dz=Math.abs(row.pos.getZ()-next.pos.getZ());
+                if(dx+dz==0)return false;
+                if(dx>3 || dz>3)continue;
+                int x=extent(row.heading,child.heading,Direction.Axis.X);
+                int z=extent(row.heading,child.heading,Direction.Axis.Z);
+                if(row.pos.getY()!=next.pos.getY() && dx<=x+rx && dz<=z+rz)return false;
+                if(corner && row.pos.getY()!=at.pos.getY()
+                        && Math.abs(row.pos.getX()-at.pos.getX())<=x+1
+                        && Math.abs(row.pos.getZ()-at.pos.getZ())<=z+1)return false;
+            }
+            return true;
+        }
         double heuristic(BlockPos p) {
             // Guide the first feasible corridor toward the network at the usual three-wide
             // construction cost. This is an estimate, not a proof of global optimality.
@@ -311,8 +435,35 @@ public final class AutoRoadPlanner {
                     + 12D * Math.max(0,Math.max(minY-p.getY(),p.getY()-maxY)));
         }
 
+        /** The same physical edge must be admissible when discovered and
+         * when retained as an existing connection. An unbuilt segment can
+         * affect the quote, but cannot supply an already passable way in. */
+        private boolean sourceEdge(ServerLevel level, SettlementRecord s, BlockPos from, BlockPos to, Direction side) {
+            if (side==null || !level.hasChunkAt(from) || !level.hasChunkAt(to)) return false;
+            var roads=RoadSpaceData.get(level);
+            if (!(roads.contains(to) && (!replacing.contains(to) || roads.manual(to)) || queued.contains(to))
+                    || !safe(level,s,to) || !AutoRoadService.safeCell(level,s,from)
+                    || !AutoRoadService.safeCell(level,s,to) || !RoadSurfaceProfile.usable(level,from)
+                    || !RoadSurfaceProfile.joins(level,from,level.getBlockState(from),to,level.getBlockState(to),side)) return false;
+            return !queued.contains(to) || s.autoRoads().routes.values().stream().anyMatch(r ->
+                    !r.suppressed && r.containsCell(to) && RoadEarthworkService.surfaceReady(level,s,r,to));
+        }
         void advance(ServerLevel level, SettlementRecord s, long deadline) {
             if(inputsChanged(s))restart(level,s);
+            // A partly loaded camp may expose only the ledge directly
+            // above the exit. Such a search might never reach publication.
+            // Recheck the physical root at increasing work intervals,
+            // without disturbing accepted routes or the bridge itself.
+            if(!finished && phase==1 && checked>=nextOriginReview && !instantRootOnly
+                    && BridgeRoadConnections.bridge(s,building)!=null
+                    && BridgeRoadConnections.side(s,building,end,s.corePosition())){
+                nextOriginReview=checked+Math.min(nextOriginReview,32768);
+                var current=BridgeRoadConnections.root(level,s,building,end);
+                if(current!=null && !current.equals(root)){
+                    restart(level,s);
+                    return;
+                }
+            }
             safe.clear();surfaces.clear(); // Never preserve tree/world classifications across slices or restart.
             var roads = RoadSpaceData.get(level);
             int workLimit=com.hkin.exiledsettlement.terrain.InstantTerrainService.active(s)?Integer.MAX_VALUE:NODES_PER_TICK;
@@ -324,24 +475,14 @@ public final class AutoRoadPlanner {
                     if (flood.isEmpty()) {
                         if(!com.hkin.exiledsettlement.terrain.InstantTerrainService.active(s) && !com.hkin.exiledsettlement.citizen.TreeSurvey.prepareArea(level,end,p->RoadEarthworkService.reservedStructure(s,p))){s.autoRoads().status="勘察挡路树，分片继续";return;}
                         if (!safe(level, s, end)) { finished = true; break; }
-                        var first = new Key(end, null); costs.put(first, 0D);
+                        var first = new Key(end, null, RoadGradePlanner.Run.LEVEL); costs.put(first, 0D);
                         open.add(new Node(first, 0D, heuristic(end))); phase = 1; continue;
                     }
                     if(!com.hkin.exiledsettlement.terrain.InstantTerrainService.active(s) && !com.hkin.exiledsettlement.citizen.TreeSurvey.prepareArea(level,flood.getFirst(),p->RoadEarthworkService.reservedStructure(s,p))){s.autoRoads().status="勘察挡路树，分片继续";return;}
                     var at = flood.removeFirst();
                     for (var side : SIDES) for (int dy : new int[]{0, 1, -1}) {
                         var next = at.relative(side).offset(0, dy, 0);
-                        if (network.contains(next) || !(roads.contains(next) && (!replacing.contains(next) || roads.manual(next)) || queued.contains(next))
-                                || !safe(level, s, next)) continue;
-                        // Queued corridors reduce the new construction cost,
-                        // but only actual supported surfaces extend the source
-                        // network. A new consumer then includes unfinished
-                        // shared crossings and acquires their real dependencies.
-                        if(!AutoRoadService.safeCell(level,s,next))continue;
-                        if(!RoadSurfaceProfile.usable(level,at) || !RoadSurfaceProfile.joins(level,at,level.getBlockState(at),
-                                next,level.getBlockState(next),side))continue;
-                        if(queued.contains(next) && s.autoRoads().routes.values().stream()
-                                .noneMatch(r->!r.suppressed && r.containsCell(next) && RoadEarthworkService.surfaceReady(level,s,r,next)))continue;
+                        if (network.contains(next) || !sourceEdge(level,s,at,next,side)) continue;
                         network.add(next);networkParents.put(next,at); flood.addLast(next);
                         minX = Math.min(minX, next.getX()); maxX = Math.max(maxX, next.getX());
                         minZ = Math.min(minZ, next.getZ()); maxZ = Math.max(maxZ, next.getZ());
@@ -351,7 +492,8 @@ public final class AutoRoadPlanner {
                     if (open.isEmpty()) { finished = true; break; }
                     if(!com.hkin.exiledsettlement.terrain.InstantTerrainService.active(s) && !com.hkin.exiledsettlement.citizen.TreeSurvey.prepareArea(level,open.peek().key.pos,p->RoadEarthworkService.reservedStructure(s,p))){s.autoRoads().status="勘察挡路树，分片继续";return;}
                     var current = open.remove(); var at = current.key.pos;
-                    if (current.cost > costs.getOrDefault(current.key, Double.MAX_VALUE)) continue;
+                    if (current.cost > costs.getOrDefault(current.key, Double.MAX_VALUE)
+                            || !expandedNodes.add(current.key)) continue;
                     if (network.contains(at)) {
                         line = new ArrayList<>();
                         for (Key k = current.key; k != null; k = parents.get(k)) line.add(k.pos);
@@ -366,33 +508,43 @@ public final class AutoRoadPlanner {
                         if(fromBridge!=null && fromBridge.playerBridge!=null && side.getAxis()!=(fromBridge.playerBridge.alongX?Direction.Axis.X:Direction.Axis.Z)
                                 || toBridge!=null && toBridge.playerBridge!=null && side.getAxis()!=(toBridge.playerBridge.alongX?Direction.Axis.X:Direction.Axis.Z))continue;
                         boolean corner = current.key.heading != null && current.key.heading.getAxis() != side.getAxis();
+                        if(corner && (dy!=0 || current.key.run.onStair()))continue;
+                        var run=current.key.run.step(dy);
+                        if(run==null)continue;
+                        var k=new Key(next,side,run);
+                        if (expandedNodes.contains(k)) continue;
                         if (!safe(level,s,next) || !wide(level, s, next,side,false)
                                 || corner && !wide(level,s,at,side,true)) continue;
                         boolean bridge=BridgeService.span(level,s,at) || BridgeService.span(level,s,next);
                         if(bridge && BridgeService.span(level,s,at) && BridgeService.span(level,s,next) && dy!=0)continue;
                         if(bridge && current.key.heading!=null && current.key.heading.getAxis()!=side.getAxis())continue;
-                        if(corner && (dy!=0 || parents.containsKey(current.key) && parents.get(current.key).pos.getY()!=at.getY()))continue;
+                        if(dy!=0 && !RoadEarthworkService.fitsStair(level,s,dy>0?at:next,dy>0?next:at))continue;
+                        if(!clearRun(current.key,k,corner))continue;
                         var extra = cross(level, s, at, side, corner);
                         extra.addAll(cross(level, s, next, side, false));
                         extra.removeAll(cross(level, s, at, current.key.heading, false));
-                        long newArea = extra.stream().filter(p -> (!roads.contains(p) || replacing.contains(p) && !roads.manual(p) && !AdaptiveRoadService.sharedAt(s,p)) && !queued.contains(p)).count();
-                        double bridgeMaterials=extra.stream().filter(p->!roads.contains(p) && !queued.contains(p) && BridgeService.span(level,s,p)).count()*3D;
-                        double cost = current.cost + newArea + bridgeMaterials + .08D + Math.abs(at.getY() - next.getY()) * 12D+RoadEarthworkService.effort(level,s,next)*.5D;
-                        var k = new Key(next, side);
+                        // A confirmed deck has its own bill. Count only new shore road.
+                        long newArea = extra.stream().filter(p -> (!roads.contains(p) || replacing.contains(p) && !roads.manual(p) && !AdaptiveRoadService.sharedAt(s,p))
+                                && !queued.contains(p) && !BridgeService.span(level,s,p)).count();
+                        double cost = current.cost + newArea + .08D + Math.abs(at.getY() - next.getY()) * 12D+RoadEarthworkService.constructionEffort(level,s,next)*.5D;
                         if (cost >= costs.getOrDefault(k, Double.MAX_VALUE)) continue;
+                        // At an identical heading a completed landing can
+                        // make every step a partial flight can make.
+                        if(run!=RoadGradePlanner.Run.LEVEL && cost>=costs.getOrDefault(
+                                new Key(next,side,RoadGradePlanner.Run.LEVEL),Double.MAX_VALUE))continue;
                         costs.put(k, cost); parents.put(k, current.key);
                         open.add(new Node(k, cost, cost + heuristic(next)));
                     }
                 } else if(phase==2) {
-                    if(line.stream().anyMatch(p->BridgeService.span(level,s,p))){grade=new RoadGradePlanner(line);phase=3;continue;}
+                    if(line.stream().anyMatch(p->BridgeService.span(level,s,p))){grade=new RoadGradePlanner(line,columns);phase=3;continue;}
                     curves.advance(level,s);
-                    if(curves.done()){line=curves.result();grade=new RoadGradePlanner(line);phase=3;}
+                    if(curves.done()){line=curves.result();grade=new RoadGradePlanner(line,columns);phase=3;}
                 } else if(phase==3) {
                     grade.advance(level,s,deadline);
                     if(grade.done()){
                         if(!grade.feasible()){
                             if(!curveFallback && !line.equals(unsmoothed)){
-                                line=unsmoothed;grade=new RoadGradePlanner(line);curveFallback=true;continue;
+                                line=unsmoothed;grade=new RoadGradePlanner(line,columns);curveFallback=true;continue;
                             }
                             failure="连续坡段或转角放不下完整平台，保留原路等待安全改线";
                             expanded=null;finished=true;break;
@@ -401,12 +553,12 @@ public final class AutoRoadPlanner {
                     }
                 } else if(phase==4) {
                     if (expandedIndex == line.size()) {phase=5;sourceCursor=line.getFirst();sourceVisited.clear();continue;}
-                    var cells = AutoRoadService.corridorCell(level, s, line, expandedIndex++);
+                    var cells = grade.rowCells(level, s, line, expandedIndex++);
                     boolean conflictingHeight=cells!=null && cells.stream().anyMatch(p->{var y=expandedHeights.get(BlockPos.asLong(p.getX(),0,p.getZ()));return y!=null && y!=p.getY();});
                     if (cells == null || conflictingHeight || cells.stream().anyMatch(p -> suppressed.contains(p)
                             && !RoadSpaceData.get(level).contains(p))) {
                         if(!curveFallback && curves.rounded()>0) {
-                            line=unsmoothed;grade=new RoadGradePlanner(line);expanded.clear();expandedHeights.clear();expandedIndex=0;curveFallback=true;phase=3;continue;
+                            line=unsmoothed;grade=new RoadGradePlanner(line,columns);expanded.clear();expandedHeights.clear();expandedIndex=0;curveFallback=true;phase=3;continue;
                         }
                         failure=(conflictingHeight?"转折走廊发生重叠高程冲突":"三格走廊被地形或保护边界阻挡")+" @ "+line.get(expandedIndex-1).toShortString();
                         expanded = null; finished = true; break;
@@ -416,12 +568,24 @@ public final class AutoRoadPlanner {
                 } else {
                     // The source graph may have changed while A*/grading ran. Validate
                     // one real source edge per work item under the same time/node budget.
-                    if(sourceCursor.equals(root)){finished=true;break;}
+                    if(sourceCursor.equals(root)){
+                        // Camp chunks can resume on different ticks during
+                        // remote rotation. Recheck once before publishing any
+                        // excavation. Never redirect an accepted, paid road.
+                        if(!checkedBridgeOrigin && !instantRootOnly && BridgeRoadConnections.bridge(s,building)!=null
+                                && BridgeRoadConnections.side(s,building,end,s.corePosition())){
+                            checkedBridgeOrigin=true;
+                            var live=BridgeRoadConnections.root(level,s,building,end);
+                            if(live==null || !live.equals(root)){
+                                restart(level,s);
+                                continue;
+                            }
+                        }
+                        finished=true;break;
+                    }
                     var from=networkParents.get(sourceCursor);var at=sourceCursor;
                     var side=from==null?null:Direction.fromDelta(at.getX()-from.getX(),0,at.getZ()-from.getZ());
-                    if(from==null || side==null || !sourceVisited.add(at) || !level.hasChunkAt(from) || !level.hasChunkAt(at)
-                            || !AutoRoadService.safeCell(level,s,from) || !AutoRoadService.safeCell(level,s,at)
-                            || !(roads.contains(at)||queued.contains(at)) || !RoadSurfaceProfile.joins(level,from,level.getBlockState(from),at,level.getBlockState(at),side)){
+                    if(from==null || !sourceVisited.add(at) || !sourceEdge(level,s,from,at,side)) {
                         restart(level,s);continue;
                     }
                     sourceCursor=from;

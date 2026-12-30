@@ -16,7 +16,7 @@ public final class ResidentEgressService {
     private ResidentEgressService() { }
     public static boolean active(SettlementRecord s,CitizenRecord c) {
         var b=s.blueprint(c.targetBlueprintId());
-        return b!=null && b.terrainProject()!=null && c.id().equals(b.terrainProject().escapingCitizen)
+        return b!=null && b.terrainProject()!=null && (c.id().equals(b.terrainProject().escapingCitizen) || BedEgressRoutes.helpingEntrance(c,b.terrainProject()))
                 && !b.cancellationQueued() && !b.terrainProject().completed;
     }
     /** Once a dry physical landing exists, leave it before resuming the personal bed route. */
@@ -25,6 +25,12 @@ public final class ResidentEgressService {
         var site=s.blueprint(c.targetBlueprintId());var p=site==null?null:site.terrainProject();
         if(p==null || !c.id().equals(p.escapingCitizen) || p.cancelled || p.completed)return false;
         var feet=e.navigationFeetPosition();
+        if(BedEgressRoutes.owns(p)) {
+            if(!p.done() && !BedEgressRoutes.validOrder(level,s,p,false)) {
+                p.cancelled=true;site.queueCancellation();c.clearWork();e.stopSettlementNavigation();SettlementSavedData.get(level).touch();
+            }
+            return false;
+        }
         if(e.onGround() && !e.isInWater() && e.canStandAtPosition(feet) && p.escapeFor!=null
                 && feet.distSqr(p.escapeFor)>1) {
             p.cancelled=true;site.queueCancellation();c.clearWork();e.stopSettlementNavigation();
@@ -44,7 +50,7 @@ public final class ResidentEgressService {
         return false;
     }
     public static boolean resume(SettlementRecord s,CitizenRecord c) {
-        for(var project:s.terrain().projects.values())if(c.id().equals(project.escapingCitizen) && !project.cancelled && !project.completed && !project.done()) {
+        for(var project:s.terrain().escapeProjects(c.id()))if(c.id().equals(project.escapingCitizen) && !project.cancelled && !project.completed && !project.done()) {
             var site=s.blueprint(project.id);if(site==null || site.cancellationQueued())continue;
             c.clearWork();return c.startTask(CitizenWorkState.TO_BLUEPRINT,project.next().position(),null,project.id);
         }
@@ -52,12 +58,15 @@ public final class ResidentEgressService {
     }
     public static boolean plan(ServerLevel level,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e) {
         boolean bedtime=c.workFailure().equals("BED_UNREACHABLE");
+        // An assigned bed requires a verified external route. A landing within the same hollow is insufficient.
+        boolean personalBed = bedtime && c.bedPosition()!=null && s.building(c.homeBuildingId())!=null;
         var preferred=s.blueprint(c.preferredWorksiteId());
         boolean fieldTrap=c.workFailure().equals("CONSTRUCTION_SITE_NO_ROUTE") && preferred!=null
                 && preferred.region()!=null && preferred.region().agricultural() && preferred.region().flatY!=null
                 && preferred.region().cell(e.navigationFeetPosition())!=null
                 && e.getY()<preferred.region().flatY+1;
         if(!(bedtime || fieldTrap) || !e.onGround() || level.getGameTime()<RETRIES.getOrDefault(c,0L))return false;
+        if(personalBed && !BedEgressRoutes.mayTryShortRoute(level,e))return false;
         RETRIES.put(c,level.getGameTime()+200);
         var feet=e.navigationFeetPosition();List<TerrainProject.Step> best=null;List<BlockPos> surfaces=null;
         for(var side:Direction.Plane.HORIZONTAL) {
@@ -76,7 +85,7 @@ public final class ResidentEgressService {
                             || com.hkin.exiledsettlement.road.RoadSpaceData.get(level).manual(at)){safe=false;break;}
                     for(var building:s.buildings())if(building.active()) {
                         // Starter wagons have no construction template; retain their bounds protection.
-                        if(!BlueprintTemplates.supports(building.type())) {
+                        if(!BlueprintTemplates.hasTemplate(building)) {
                             if(building.contains(at)){safe=false;break;}
                             continue;
                         }
@@ -88,7 +97,10 @@ public final class ResidentEgressService {
                 }
                 if(!safe)break;path.add(p);
                 if(distance>=2 && e.canStandAtPosition(p.above())) {
-                    if(!steps.isEmpty() && (best==null || steps.size()<best.size())){best=steps;surfaces=path;}
+                    if(!steps.isEmpty() && (best==null || steps.size()<best.size())
+                            && (!personalBed || BedEgressRoutes.shortPassage(level,s,c,e,feet,path,steps,null,true))) {
+                        best=steps;surfaces=path;
+                    }
                     break;
                 }
             }
@@ -102,10 +114,11 @@ public final class ResidentEgressService {
             var region=preferred.region();for(int i=0;i<region.ordered().size();i++)if(region.ordered().get(i).ground().getX()==at.getX()
                     && region.ordered().get(i).ground().getZ()==at.getZ())region.preparationRetries.add(i);
         }
-        var project=ProductionRegionService.publish(level,s,c.homeBuildingId(),"居民安全离场通道",feet,best);
+        var project=ProductionRegionService.publish(level,s,c.homeBuildingId(),personalBed ? BedEgressRoutes.SHORT_ORDER : "居民安全离场通道",feet,best);
         if(project==null)return false;
         if(c.preferredWorksiteId()!=null)project.dependencies.add(c.preferredWorksiteId());
         project.escapeFor=feet;project.escapingCitizen=c.id();project.accessSurfaces.addAll(surfaces);
+        s.terrain().indexQueryPurpose(project);
         c.clearWork();c.startTask(CitizenWorkState.TO_BLUEPRINT,best.getFirst().position(),null,project.id);
         SettlementSavedData.get(level).touch();return true;
     }

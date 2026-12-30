@@ -111,8 +111,8 @@ public final class BuildingProductionService {
 
     public static int animalCapacity(BuildingRecord building) {
         if(building.productionSite()!=null)return Math.max(Math.max(2,building.productionSite().usableArea()/8),building.productionSite().animalFloorTotal());
-        int width = Math.max(1, building.maxCorner().getX() - building.minCorner().getX() + 1);
-        int depth = Math.max(1, building.maxCorner().getZ() - building.minCorner().getZ() + 1);
+        int width = Math.max(1, building.workingLand().max().getX() - building.workingLand().min().getX() + 1);
+        int depth = Math.max(1, building.workingLand().max().getZ() - building.workingLand().min().getZ() + 1);
         return building.region()!=null?Math.max(Math.max(2,building.region().readyPasture.size()/8),building.region().animalFloors.values().stream().mapToInt(Integer::intValue).sum()):Math.max(2,Math.max(1,width-2)*Math.max(1,depth-2)/8);
     }
 

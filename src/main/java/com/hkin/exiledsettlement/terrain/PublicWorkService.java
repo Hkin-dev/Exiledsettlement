@@ -73,12 +73,17 @@ public final class PublicWorkService {
     }
     public static List<String> report(ServerLevel level,SettlementRecord s) {
         var lines=new ArrayList<String>();lines.add("—— 公共工程分工 ——");
-        lines.add("施工仅由工人参与；建筑自动人数按整座工地计算，含清场、地基和取料，满员后分配其他任务；人工指派保留。");
+        lines.add("主体下单时扣仓，地基和整地分批扣仓，维修按需扣仓。清场、地基和主体共用工人。");
         int shown=0;for(var b:s.blueprints())if(!b.cancellationQueued()) {
             if(shown++>=12){lines.add("其余工程可在工地管理中查看；工程数量没有上限。");break;}
             var c=counts(level,s,b);String name=b.terrainProject()!=null?b.terrainProject().name:b.region()!=null?"地形生产区域":"建筑工地";
             if(b.region()!=null && !b.region().preparationRetries.isEmpty())lines.add("局部准备待重试"+b.region().preparationRetries.size()+"处："+b.region().status);
             lines.add("P"+com.hkin.exiledsettlement.citizen.WorkTaskService.priority(s,b)+" · "+name+" @ "+b.anchor().toShortString()+"：待放"+c.placements()+"，地基/支撑"+c.foundation()+"，准备"+c.preparation()+"；默认"+c.suggested()+"人 / 已派"+c.assigned()+"人");
+            if (!b.materials().empty() || !b.accessStock().empty()) {
+                int remaining=b.materials().balance(level).values().stream().mapToInt(Integer::intValue).sum();
+                int frames=b.accessStock().count(level,net.minecraft.world.item.Items.SCAFFOLDING);
+                if (remaining>0 || frames>0) lines.add("工地余料 "+remaining+" 件"+(frames>0?" · 可用脚手架 "+frames+" 个":""));
+            }
             var phases=new LinkedHashMap<String,Integer>();
             for(var worker:s.citizens()){var t=com.hkin.exiledsettlement.citizen.WorkTaskService.task(s,worker);if(t!=null && b.id().equals(t.mother()))phases.merge(t.phase(),1,Integer::sum);}
             if(!phases.isEmpty())lines.add("子任务："+phases);

@@ -11,7 +11,7 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import java.util.*;
 
-/** Plans small blueprints only. Actual fetching, placement, protection hooks and repair remain resident work. */
+/** Small blueprints share order funding with other sites. Residents still place and repair them. */
 public final class DecorationService {
     private static final Map<ServerLevel, Map<BlockPos, Long>> REMOVALS = new WeakHashMap<>();
     private DecorationService() { }
@@ -26,21 +26,21 @@ public final class DecorationService {
                 && !s.community().evacuation && s.community().policy.equals("normal") && !s.community().danger(f.anchor);
     }
     public static void tickLevel(ServerLevel level) {
-        for (var s : SettlementSavedData.get(level).settlements()) if (s.active() && level.hasChunkAt(s.corePosition())) tick(level, s);
+        for (var s : SettlementSavedData.get(level).simulation(level)) if (s.active() && level.hasChunkAt(s.corePosition())) tick(level, s);
     }
     public static void tick(ServerLevel level, SettlementRecord s) {
         var state = s.decorations(); var data = SettlementSavedData.get(level);
         state.newDay(level.getDayTime() / 24000L);
         boolean ordinaryConstruction = s.blueprints().stream().anyMatch(b -> !owned(s, b.id()) && !b.cancellationQueued());
-        boolean resources = !state.enabled || SettlementInventoryService.hasCreativeSupply(level, s)
+        boolean resources = !ordinaryConstruction && (!state.enabled || SettlementInventoryService.hasCreativeSupply(level, s)
                 || CommunityStock.food(level, s) > s.community().foodReserve
-                && CommunityStock.count(level, s, Items.COAL) + CommunityStock.count(level, s, Items.CHARCOAL) > s.community().fuelReserve;
-        state.workReady = !ordinaryConstruction && resources;
+                && CommunityStock.count(level, s, Items.COAL) + CommunityStock.count(level, s, Items.CHARCOAL) > s.community().fuelReserve);
+        state.workReady = resources;
         reconcile(level, s);
         if (!state.enabled) return;
         if (!s.community().policy.equals("normal") || s.community().evacuation) { state.status = "季节用工或避险优先，暂停美化"; return; }
-        if (state.features.size() >= state.limit()) { state.status = "已达到当前疏密的装饰性模块数量上限"; return; }
-        long pending = state.features.values().stream().filter(f -> s.blueprint(f.blueprint) != null).count();
+        if (state.scheduledCount() >= state.limit()) { state.status = "已达到当前疏密的装饰性模块数量上限"; return; }
+        long pending = state.features.values().stream().filter(f -> !f.suppressed && s.blueprint(f.blueprint) != null).count();
         if (pending >= DecorationCatalog.PENDING_LIMIT) { state.status = "等待工人完成现有装饰性模块施工"; return; }
         if (ordinaryConstruction) {
             state.status = "必要建设优先，等待普通工地完工"; return;
@@ -57,7 +57,8 @@ public final class DecorationService {
                     if (RoadSpaceData.get(level).contains(road.relative(side))) continue;
                     if (Math.floorMod(side.getAxis() == Direction.Axis.X ? road.getZ() : road.getX(), state.spacing()) != 0) continue;
                     String key = "road:" + road.relative(side).asLong();
-                    String kind = state.style == 0 ? "lamp_small" : "lamp_arm";
+                    int roadSection = Math.floorDiv(side.getAxis() == Direction.Axis.X ? road.getZ() : road.getX(), state.spacing());
+                    String kind = state.style == 0 ? "lamp_small" : Math.floorMod(roadSection, 3) == 0 ? "lamp_double" : "lamp_arm";
                     if (plan(level, s, key, kind, road.relative(side, 2).above(), side.getOpposite(), null, 1)) {
                         // Finish both eligible sides before moving to the next road coordinate.
                         state.roadCursor--; return;
@@ -71,42 +72,62 @@ public final class DecorationService {
             for (int n = 0; n < 4; n++) {
                 Direction side = Direction.from2DDataValue(n);
                 var seed = s.corePosition().relative(side, radius);
-                if (plan(level, s, "public:" + n + ":" + radius, n % 2 == 0 ? "bench" : "natural_patch", seed, side, null, 8)) return;
+                String kind = n == 3 && radius == 20 ? "well" : n % 2 == 0 ? "bench" : "natural_patch";
+                if (plan(level, s, "public:" + n + ":" + radius, kind, seed, side, null, 8)) return;
             }
         }
         var buildings = s.buildings().stream().filter(BuildingRecord::active).filter(b -> !b.demolitionQueued())
-                .filter(b -> forBuilding(s, b.id()) == null).toList();
+                .filter(b -> forBuilding(s, b.id()) == null && !DecorationCatalog.ENTRIES.containsKey(b.type().serializedName())).toList();
         if (buildings.isEmpty()) { state.status = "等待可装饰建筑或合适道路边缘"; return; }
         for (int i = 0; i < Math.min(DecorationCatalog.ATTEMPTS, buildings.size()); i++) {
             var b = buildings.get(Math.floorMod(state.buildingCursor++, buildings.size()));
             if (!level.hasChunkAt(b.position())
                     || b.type().isDynamicArea() && b.type() != BuildingType.PASTURE_AREA) continue;
-            int family = b.type().isHouse() ? 2 : b.type().category() == BuildingCategory.PRODUCTION || b.type().isStorage() ? 4 : 8;
+            int family = b.type() == BuildingType.MARKET ? 8 : b.type().isHouse() ? 2
+                    : b.type().category() == BuildingCategory.PRODUCTION || b.type().isStorage() ? 4 : 8;
             if (!state.family(family)) continue;
-            List<String> kinds = b.type() == BuildingType.PASTURE_AREA ? List.of("composter", "hay")
-                    : family == 2 ? List.of("laundry", "woodpile", "flowerbed")
-                    : family == 4 ? List.of("woodpile", "workbench", "toolrack") : List.of("bench", "signpost", "natural_patch");
+            List<String> kinds = kindsFor(b.type(), family);
             for (int slot = 0; slot < kinds.size(); slot++) {
                 String key = "building:" + b.id() + ":" + slot;
                 // Three distinct edge positions, with four fallback sides to accommodate existing structures.
                 for (int side = 0; side < 4; side++) {
                     Direction facing = Direction.from2DDataValue(side);
-                    int x = (b.minCorner().getX() + b.maxCorner().getX()) / 2;
-                    int z = (b.minCorner().getZ() + b.maxCorner().getZ()) / 2;
-                    BlockPos seed = switch (facing) {
-                        case NORTH -> new BlockPos(x + slot * 4 - 4, b.position().getY(), b.minCorner().getZ() - 4);
-                        case SOUTH -> new BlockPos(x + slot * 4 - 4, b.position().getY(), b.maxCorner().getZ() + 4);
-                        case WEST -> new BlockPos(b.minCorner().getX() - 4, b.position().getY(), z + slot * 4 - 4);
-                        default -> new BlockPos(b.maxCorner().getX() + 4, b.position().getY(), z + slot * 4 - 4);
-                    };
+                    BlockPos seed = edgeSite(b, slot, kinds.get(slot), facing);
                     if (plan(level, s, key, kinds.get(slot), seed, facing, b.id(), family)) return;
                 }
             }
         }
         state.status = "现有位置已布置，或空地、原料、预算不足"; data.touch();
     }
+    static BlockPos edgeSite(BuildingRecord building, int slot, String kind, Direction facing) {
+        var entry = DecorationCatalog.ENTRIES.get(kind);
+        var relative = BlueprintTemplates.create(entry.type(), BlockPos.ZERO, facing, entry.version());
+        int gap = Math.max(4, building.transitionMargin()+2);
+        int x = (building.minCorner().getX()+building.maxCorner().getX())/2 + slot*4-4;
+        int z = (building.minCorner().getZ()+building.maxCorner().getZ())/2 + slot*4-4;
+        int y = building.position().getY();
+        return switch (facing) {
+            case NORTH -> new BlockPos(x, y, building.minCorner().getZ()-gap-relative.maxCorner().getZ());
+            case SOUTH -> new BlockPos(x, y, building.maxCorner().getZ()+gap-relative.minCorner().getZ());
+            case WEST -> new BlockPos(building.minCorner().getX()-gap-relative.maxCorner().getX(), y, z);
+            case EAST -> new BlockPos(building.maxCorner().getX()+gap-relative.minCorner().getX(), y, z);
+            default -> throw new IllegalArgumentException("Horizontal decoration facing required");
+        };
+    }
+    static List<String> kindsFor(BuildingType type, int family) {
+        return switch (type) {
+            case PASTURE_AREA -> List.of("composter", "hay");
+            case FISHING_HUT -> List.of("net_rack", "fish_stall", "workbench");
+            case MARKET -> List.of("flower_cart", "fish_stall", "signpost");
+            case LEISURE_GARDEN -> List.of("flower_cart", "bench", "natural_patch");
+            case SAWMILL, FORESTER_LODGE -> List.of("woodshed", "workbench", "toolrack");
+            default -> family == 2 ? List.of("laundry", "woodpile", "flowerbed")
+                    : family == 4 ? List.of("woodpile", "workbench", "toolrack") : List.of("bench", "signpost", "natural_patch");
+        };
+    }
     public static boolean spacingAllows(DecorationState state,String kind,int family,BlockPos anchor){
         return state.features.values().stream().noneMatch(f->{
+            if (f.suppressed) return f.anchor.equals(anchor);
             double minimum=f.kind.equals(kind) || family==1 && f.family==1?Math.max(10,state.spacing()):5;
             long dx=(long)f.anchor.getX()-anchor.getX(),dz=(long)f.anchor.getZ()-anchor.getZ();
             return dx*dx+dz*dz<minimum*minimum;
@@ -114,8 +135,9 @@ public final class DecorationService {
     }
     public static boolean plan(ServerLevel level, SettlementRecord s, String key, String kind, BlockPos seed, Direction facing, UUID parent, int family) {
         var state = s.decorations(); var entry = DecorationCatalog.ENTRIES.get(kind);
-        if (!state.enabled || !state.family(family) || entry == null || state.features.containsKey(key) || state.features.size() >= state.limit()) return false;
+        if (!state.enabled || !state.family(family) || entry == null || state.features.containsKey(key) || state.scheduledCount() >= state.limit()) return false;
         BlockPos anchor = surface(level, seed); if (anchor == null || state.forbidden(anchor) || s.community().danger(anchor)) return false;
+        if (state.retired(key,anchor)) return false;
         if (!spacingAllows(state,kind,family,anchor)) return false;
         var template = BlueprintTemplates.create(entry.type(), anchor, facing, entry.version());
         if (!safeSite(level, s, template)) return false;
@@ -123,7 +145,7 @@ public final class DecorationService {
         if (!DecorationSitePolicy.allowed(level, s, template,key,kind,seed,facing,parent,family)) return false;
         if (state.spent + entry.cost() > state.dailyBudget) { state.status = "已达到今日美化预算"; return false; }
         var result = BlueprintService.placeBlueprint(level, s.ownerId(), entry.type(), anchor, facing, entry.version(), false, null);
-        if (!result.success()) { state.status = "选址受限：" + result.reason(); return false; }
+        if (!result.success()) { state.status = "MATERIALS_MISSING".equals(result.reason()) ? "装饰建材不足，暂缓布置" : "选址受限：" + result.reason(); return false; }
         state.reserve(entry.cost());
         state.features.put(key, new DecorationState.Feature(kind, entry.type(), entry.version(), anchor, facing, result.value().id(), parent, family));
         state.status = "已安排装饰性模块施工：" + entry.displayName(); SettlementSavedData.get(level).touch(); return true;
@@ -180,9 +202,10 @@ public final class DecorationService {
     }
     private static void reconcile(ServerLevel level, SettlementRecord s) {
         var state = s.decorations(); if (state.features.isEmpty()) return;
-        var features = new ArrayList<>(state.features.values());
+        var features = new ArrayList<>(state.features.entrySet());
         for (int i = 0; i < Math.min(4, features.size()); i++) {
-            var f = features.get(Math.floorMod(state.reconcileCursor++, features.size()));
+            var row = features.get(Math.floorMod(state.reconcileCursor++, features.size()));
+            var f = row.getValue();
             var blueprint = s.blueprint(f.blueprint);
             if(blueprint != null && !blueprint.cancellationQueued()) {
                 if(blueprint.progressIndex()>0 || !blueprint.temporaryFootings().isEmpty())f.siteReady=true;
@@ -208,6 +231,10 @@ public final class DecorationService {
             if (f.parent != null) { var parent = s.building(f.parent); if (parent == null || !parent.active() || parent.demolitionQueued()) f.suppressed = true; }
             if (f.suppressed || state.forbidden(f.anchor)) {
                 if (blueprint != null && !blueprint.cancellationQueued()) blueprint.queueCancellation();
+                if (f.suppressed && blueprint == null && (b == null || !b.active())) {
+                    state.retire(row.getKey(), f.anchor);
+                    state.features.remove(row.getKey());
+                }
                 continue;
             }
             if (b != null && allowed(s, f) && level.hasChunkAt(f.anchor)) {
@@ -222,8 +249,10 @@ public final class DecorationService {
     }
     public static SettlementRecord protectedSettlementAt(ServerLevel level, BlockPos at) {
         for (var s : SettlementSavedData.get(level).settlements()) if (s.active() && s.contains(at))
-            for (var f : s.decorations().features.values())
-                if (BlueprintTemplates.create(f.type, f.anchor, f.facing, f.version).placementAt(at) != null) return s;
+            for (var f : s.decorations().features.values()) {
+                var part = componentAt(f, at);
+                if (part != null && BlueprintService.matchesPlacedState(level.getBlockState(at),part.state())) return s;
+            }
         return null;
     }
     /** Confirm the world change next tick, so later protection listeners can still cancel the break. */
@@ -245,9 +274,12 @@ public final class DecorationService {
     public static void playerRemoved(ServerLevel level, BlockPos at) {
         for (var s : SettlementSavedData.get(level).settlements()) {
             for (var f : s.decorations().features.values()) {
-                var template = BlueprintTemplates.create(f.type, f.anchor, f.facing, f.version);
-                if (template.placementAt(at) != null) { f.suppressed = true; SettlementSavedData.get(level).touch(); }
+                if (componentAt(f,at) != null) { f.suppressed = true; SettlementSavedData.get(level).touch(); }
             }
         }
+    }
+    private static BlueprintPlacement componentAt(DecorationState.Feature f, BlockPos at) {
+        var part = BlueprintTemplates.create(f.type, f.anchor, f.facing, f.version).placementAt(at);
+        return part != null && part.mode().isFinalStructure() && !part.state().isAir() ? part : null;
     }
 }

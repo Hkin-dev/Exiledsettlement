@@ -26,6 +26,7 @@ import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.block.DoorBlock;
@@ -37,7 +38,10 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.DoubleBlockHalf;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
@@ -55,6 +59,67 @@ import java.util.Set;
 import java.util.UUID;
 
 public final class SettlementCitizenEntity extends PathfinderMob {
+    private static final List<AABB> FULL_BLOCK_BOXES = List.copyOf(Shapes.block().toAabbs());
+
+    private static List<AABB> collisionBoxes(VoxelShape shape) {
+        if (shape == Shapes.block()) return FULL_BLOCK_BOXES;
+        return shape.isEmpty() ? List.of() : shape.toAabbs();
+    }
+
+    /**
+     * Apply the same dry-foot rule to the physical step as to the walk graph.
+     * A job can release a path on the last tread while inertia and body contact
+     * still move the feet. The collision engine is the last common point of
+     * ordinary movement, including motion with no remaining navigation node.
+     */
+    @Override
+    protected Vec3 maybeBackOffFromEdge(Vec3 step, MoverType type) {
+        if (type != MoverType.SELF || level().isClientSide || step.y > 0
+                || step.horizontalDistanceSqr() < 1e-10
+                || hurtTime > 0 || isPassenger() || onClimbable() || isInWater() || isInLava()
+                || hasActiveConstructionMovement() || isNoGravity()) return step;
+        // During the final fraction of a descent vanilla has not published a
+        // supporting block yet. Only defend a tread that is really below us.
+        boolean descending = !onGround();
+        BlockPos support = descending ? blockPosition() : mainSupportingBlockPos.orElse(blockPosition());
+        double dx = step.x, dz = step.z;
+        int columnX = net.minecraft.util.Mth.floor(getX() + dx);
+        int columnZ = net.minecraft.util.Mth.floor(getZ() + dz);
+        if (columnX == support.getX() && columnZ == support.getZ()) return step;
+        if (descending && (fallDistance > getAttributeValue(Attributes.SAFE_FALL_DISTANCE)
+                || !dryLanding(getX(), getZ()))) return step;
+        if (dryLanding(getX() + dx, getZ() + dz)) return step;
+
+        // Slide along the rim. When a trailing foot is the only contact, the
+        // component returning towards its support must remain possible.
+        boolean inwardX = columnX != support.getX() && (columnX - support.getX()) * dx < 0;
+        boolean inwardZ = columnZ != support.getZ() && (columnZ - support.getZ()) * dz < 0;
+        boolean permitX = dx != 0 && (inwardX || dz != 0 && dryLanding(getX() + dx, getZ()));
+        boolean permitZ = dz != 0 && (inwardZ || dx != 0 && dryLanding(getX(), getZ() + dz));
+        if (permitX && permitZ && !inwardX && !inwardZ) {
+            // Two safe cardinal steps need not imply a safe diagonal.
+            permitX = Math.abs(dx) >= Math.abs(dz);
+            permitZ = !permitX;
+        }
+        return new Vec3(permitX ? dx : 0, step.y, permitZ ? dz : 0);
+    }
+
+    private boolean dryLanding(double x, double z) {
+        if (!level().hasChunkAt(BlockPos.containing(x, getY(), z))) return false;
+        Vec3 feet = new Vec3(x, getY() + .001, z);
+        double drop = getAttributeValue(Attributes.SAFE_FALL_DISTANCE);
+        var hit = level().clip(new ClipContext(feet, feet.add(0, -drop - .002, 0),
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, this));
+        if (hit.getType() != HitResult.Type.BLOCK) return false;
+        var at = hit.getBlockPos();
+        var liquid = level().getFluidState(at);
+        if (liquid.isEmpty()) return true;
+        // Waterlogged full-height treads are legal when the collision surface
+        // is actually above the water along this exact line of travel.
+        var face = level().getBlockState(at).getCollisionShape(level(), at).clip(feet,
+                feet.add(0, -drop - .002, 0), at);
+        return face != null && face.getLocation().y >= at.getY() + liquid.getHeight(level(), at);
+    }
     private static final EntityDataAccessor<Integer> VISIBLE_GARMENT =
             SynchedEntityData.defineId(SettlementCitizenEntity.class,EntityDataSerializers.INT);
     public void setVisibleGarment(int kind) {entityData.set(VISIBLE_GARMENT,kind);}
@@ -77,13 +142,14 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     private static final long CONSTRUCTION_STEP_STUCK_AFTER_TICKS = 30L;
     private static final long CONSTRUCTION_STEP_MAX_DURATION_TICKS = 40L;
     private static final long CONSTRUCTION_TARGET_NO_OUTPUT_TIMEOUT_TICKS = 400L;
-    private long bypassRoadUntil;
     private final java.util.ArrayDeque<BlockPos> recentRoadSegments = new java.util.ArrayDeque<>();
     private static final double DIRECT_NAVIGATION_DISTANCE = 24.0D;
     private static final double DIRECT_NAVIGATION_DISTANCE_SQUARED =
             DIRECT_NAVIGATION_DISTANCE * DIRECT_NAVIGATION_DISTANCE;
     private static final int[] SEGMENT_ADVANCES = {22, 18, 14, 10, 6, 3};
     private static final int[] SEGMENT_LATERAL_OFFSETS = {0, 4, -4, 8, -8};
+    // First appearance in the three overlapping bands centered on feet Y, feet Y+2, feet Y-2.
+    private static final int[] SEGMENT_STANDING_OFFSETS = {-2, -1, 0, 1, 2, 3, 4, -4, -3};
     private static final int PASSAGE_LOOKAHEAD_NODES = 8;
     private static final int PASSAGE_MAX_LENGTH = 64;
     private static final long TRAFFIC_YIELD_TICKS = 40L;
@@ -177,6 +243,9 @@ public final class SettlementCitizenEntity extends PathfinderMob {
 
     public boolean isArmorReady() { return armorReady; }
 
+    private final DryEgress dryEgress = new DryEgress();
+    void raisedByTerrain() { dryEgress.raised(); }
+
     private CitizenRecord residentRecord() {
         if (!(level() instanceof ServerLevel level)) return null;
         UUID settlementId = CitizenProjectionService.settlementId(this);
@@ -233,6 +302,12 @@ public final class SettlementCitizenEntity extends PathfinderMob {
 
     public SettlementCitizenEntity(EntityType<? extends PathfinderMob> entityType, Level level) {
         super(entityType, level);
+        // A route to work or a meal may detour. Never trade a damaging surface
+        // for a shorter walk, even when the default pathfinder assigns a finite cost.
+        setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.LAVA,-1);
+        setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.DAMAGE_FIRE,-1);
+        setPathfindingMalus(net.minecraft.world.level.pathfinder.PathType.DANGER_FIRE,32);
+        moveControl = new WaterEgress(this);
         setPersistenceRequired();
         setCanPickUpLoot(false);
         for (EquipmentSlot slot : EquipmentSlot.values()) {
@@ -326,7 +401,33 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     }
 
     @Override
+    public void move(MoverType type, Vec3 requested) {
+        Vec3 allowed = CitizenSimulationArea.displacement(this, requested);
+        super.move(type, allowed);
+        if (allowed == requested) return;
+        Vec3 remaining = getDeltaMovement();
+        // Only dissipate momentum that still pushes into the inactive chunk.
+        // A tangential slide, fall or bounce back into the active area survives.
+        setDeltaMovement(allowed.x != requested.x && remaining.x * requested.x > 0 ? 0 : remaining.x,
+                remaining.y, allowed.z != requested.z && remaining.z * requested.z > 0 ? 0 : remaining.z);
+    }
+
+    @Override
     public void tick() {
+        if (level() instanceof ServerLevel server && isAlive()) {
+            UUID townId=CitizenProjectionService.settlementId(this), residentId=CitizenProjectionService.citizenId(this);
+            var settlement = townId==null?null:SettlementSavedData.get(server).findById(townId).orElse(null);
+            CitizenRecord resident=settlement==null || residentId==null?null:settlement.citizen(residentId);
+            if (resident!=null && resident.alive() && getUUID().equals(resident.entityId())) {
+                resident.labour().observe(!isSleeping() && !isDefending()
+                        && resident.canWork() && !settlement.community().evacuation);
+                resident.setRationLimit(settlement.autonomous()?2:Integer.MAX_VALUE);
+                if (settlement.autonomous()) {
+                    resident.tickNeeds();
+                    settlement.ledger().observe(server.getGameTime());
+                }
+            }
+        }
         int recoveryInterval = com.hkin.exiledsettlement.settlement.CommunityContent.recoveryIntervalTicks;
         if (level() instanceof ServerLevel server && recoveryInterval > 0
                 && tickCount > 0 && tickCount % recoveryInterval == 0) {
@@ -376,6 +477,8 @@ public final class SettlementCitizenEntity extends PathfinderMob {
             getMoveControl().setWantedPosition(getX(), getY(), getZ(), 0.0D);
         }
         super.tick();
+        if (level() instanceof ServerLevel server && (dryEgress.reviewDue() || (tickCount + getId()) % 20 == 0))
+            dryEgress.observe(server,this);
         if(!level().isClientSide)observeJourneyProgress();
         if (restingOnScaffold && constructionStepTarget == null && getNavigation().isDone()
                 && Math.abs(getY() - preSuperY) <= 0.5D
@@ -436,9 +539,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     public boolean isDefending() { return defending; }
 
     public CitizenActivity activity() {
-        int index = getEntityData().get(VISIBLE_ACTIVITY);
-        return index >= 0 && index < CitizenActivity.values().length
-                ? CitizenActivity.values()[index] : CitizenActivity.IDLE;
+        return CitizenActivity.fromIndex(getEntityData().get(VISIBLE_ACTIVITY));
     }
 
     public void setActivity(CitizenActivity activity) {
@@ -524,10 +625,12 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     private List<BlockPos> segmentSearchCandidates=List.of();
     private int segmentSearchCursor,segmentSearchAllowance;
     private boolean navigationSearchPending;
+    private long navigationBudgetWaitAt=-1;
     private long navigationSearchAfter,navigationSearches,navigationFailures;
     private BlockPos longDistanceOrigin;
     private NavigationSegment pendingNavigationSegment;
     private BlockPos failedProbeOrigin;
+    private int failedProbeAllowance;
     private final Map<BlockPos,Long> failedNavigationProbes=new java.util.LinkedHashMap<>();
 
     private void observeJourneyProgress(){
@@ -546,7 +649,9 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     private String navigationFailed(String reason,long now){
         NavigationSearchBudget.watch(this);
         navigationJourney.fail(now,longDistanceWaypoint);navigationFailures++;
-        boolean cutting=level() instanceof ServerLevel serverLevel && WorkerAccessService.request(serverLevel,this,physicalNavigationIntent,navigationJourney.failures());
+        var gateSettlement=level() instanceof ServerLevel gateLevel?SettlementSavedData.get(gateLevel).findById(CitizenProjectionService.settlementId(this)).orElse(null):null;
+        boolean sealed=gateSettlement!=null && com.hkin.exiledsettlement.fortification.FortificationService.sealedBetween((ServerLevel)level(),gateSettlement,navigationFeetPosition(),physicalNavigationIntent);
+        boolean cutting=!sealed && level() instanceof ServerLevel serverLevel && WorkerAccessService.request(serverLevel,this,physicalNavigationIntent,navigationJourney.failures());
         CitizenNavigationReservationService.releaseAll(level(),getUUID());
         var settlementId=CitizenProjectionService.settlementId(this);
         if(settlementId!=null && physicalNavigationIntent!=null)CitizenHabitualRouteService.invalidate(level(),settlementId,navigationFeetPosition(),physicalNavigationIntent);
@@ -554,13 +659,20 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         pendingNavigationSegment=null;navigationSearchPending=false;
         segmentSearchTarget=null;segmentSearchCandidates=List.of();segmentSearchCursor=0;
         routeLastApproachGameTime=now;physicalIntentProgressAt=now;resetProgress(now);
+        if (!sealed && !cutting && navigationJourney.failures() >= 2 && gateSettlement!=null
+                && SurfaceCommute.request((ServerLevel)level(),gateSettlement,
+                    gateSettlement.citizen(CitizenProjectionService.citizenId(this)),this,physicalNavigationIntent)) return "";
         // Early retries retain the job. Exhausted attempts still reach existing
         // work diagnostics/reassignment; retry history is not cleared there.
-        return cutting || navigationJourney.failures()<3?"":reason;
+        return sealed?"CITY_GATE_CLOSED":cutting || navigationJourney.failures()<3?"":reason;
     }
 
     private boolean acquireNavigationSearch(){
-        if(!NavigationSearchBudget.acquire(level())){navigationSearchPending=true;navigationSearchAfter=level().getGameTime()+1;return false;}
+        if(!NavigationSearchBudget.acquire(this)){
+            navigationSearchPending=true;navigationSearchAfter=level().getGameTime()+1;
+            if(getNavigation().isDone() && constructionStepTarget==null && navigationBudgetWaitAt<0)navigationBudgetWaitAt=level().getGameTime();
+            return false;
+        }
         navigationSearches++;return true;
     }
     public boolean navigationGeometryChanged(long now){
@@ -574,26 +686,67 @@ public final class SettlementCitizenEntity extends PathfinderMob {
 
     @Nullable private Path probeNavigationPath(BlockPos destination){
         var origin=navigationFeetPosition();long now=level().getGameTime();
-        if(!origin.equals(failedProbeOrigin)){failedProbeOrigin=origin.immutable();failedNavigationProbes.clear();}
+        int allowance = navigationJourney.allowance();
+        if (!origin.equals(failedProbeOrigin) || allowance != failedProbeAllowance) {
+            failedProbeOrigin = origin.immutable();
+            failedProbeAllowance = allowance;
+            failedNavigationProbes.clear();
+        }
         if(failedNavigationProbes.getOrDefault(destination,0L)>now)return null;
         if(!acquireNavigationSearch())return null;
-        Path path=probePathTo(destination);
+        Path path=NavigationSearchBudget.search(level(),()->probePathTo(destination));
         if(path==null){NavigationSearchBudget.watch(this);failedNavigationProbes.put(destination.immutable(),now+1200);
             if(failedNavigationProbes.size()>256)failedNavigationProbes.remove(failedNavigationProbes.keySet().iterator().next());}
         return path;
     }
 
     public String navigateTo(BlockPos target, double speed) {
+        return navigateTo(target,speed,false);
+    }
+
+    // Only a worker still crossing a placement volume needs the last fraction of a step.
+    String clearWorkSpace(BlockPos target,double speed) {
+        return navigateTo(target,speed,true);
+    }
+
+    private String navigateTo(BlockPos target, double speed, boolean clearing) {
+        // A work poll can change the destination while the feet are over an
+        // empty cell. The bounded movement controller owns this edge until
+        // landing or an explicit abort, including on a change of profession.
+        if (crossingGap()) return "";
         long intentTime=level().getGameTime();
         double intentDistance=distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5);
-        if(!target.equals(physicalNavigationIntent)){navigationSearchAfter=0;navigationSearchPending=false;segmentSearchTarget=null;pendingNavigationSegment=null;}
+        if(navigationBudgetWaitAt>=0){
+            if(target.equals(physicalNavigationIntent) && getNavigation().isDone() && constructionStepTarget==null){
+                long wait=Math.max(0,intentTime-navigationBudgetWaitAt);
+                excludeConstructionPlanningWait(wait);
+            }
+            navigationBudgetWaitAt=-1;
+        }
+        boolean changedIntent = !target.equals(physicalNavigationIntent);
+        if (changedIntent) {
+            // A path belongs to the instruction that requested it. The new search may
+            // have to wait for a budget slice or a retry. During that wait an old
+            // native path must not become the new instruction's "active" path.
+            getNavigation().stop();
+            commandedTarget = null;
+            physicalNavigationIntent = target.immutable();
+            physicalIntentBestDistance = Math.sqrt(intentDistance);
+            physicalIntentProgressAt = intentTime;
+            longDistanceWaypoint = null;
+            recentRoadSegments.clear();
+            navigationSearchAfter = 0;
+            navigationSearchPending = false;
+            segmentSearchTarget = null;
+            pendingNavigationSegment = null;
+            CitizenNavigationReservationService.releasePassages(level(), getUUID());
+        }
         navigationJourney.begin(target,navigationFeetPosition(),Math.sqrt(intentDistance),intentTime);
-        if(target.equals(physicalNavigationIntent) && intentDistance>2.25
+        if(!changedIntent && intentDistance>2.25
                 && intentTime-navigationJourney.progressAt()>=600){
             FarmAccessService.failedWaypoint(this);return navigationFailed("STUCK",intentTime);
         }
         configurePathProbe();
-        if(segmentSearchAllowance!=navigationJourney.allowance())failedNavigationProbes.clear();
         if(getNavigation() instanceof CitizenGroundNavigation live)live.detourAllowance(navigationJourney.allowance());
         if(pathProbeNavigation instanceof CitizenGroundNavigation probe)probe.detourAllowance(navigationJourney.allowance());
         if(intentDistance<=.81)navigationJourney.arrived(intentTime);
@@ -602,16 +755,15 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         }
         navigationSearchPending=false;
         if(navigationJourney.looping())return navigationFailed("STUCK",intentTime);
-        if(!target.equals(physicalNavigationIntent)) {
-            physicalNavigationIntent=target.immutable();physicalIntentBestDistance=Math.sqrt(intentDistance);physicalIntentProgressAt=intentTime;
-        }else if(Math.sqrt(intentDistance)<physicalIntentBestDistance-.5) {
+        if(Math.sqrt(intentDistance)<physicalIntentBestDistance-.5) {
             physicalIntentBestDistance=Math.sqrt(intentDistance);physicalIntentProgressAt=intentTime;
         }else if(intentDistance>2.25 && intentTime-physicalIntentProgressAt>=600) {
             physicalIntentProgressAt=intentTime;physicalIntentBestDistance=Math.sqrt(intentDistance);
             FarmAccessService.failedWaypoint(this);getNavigation().stop();commandedTarget=null;
-            bypassRoadUntil=intentTime+600;recentRoadSegments.clear();return navigationFailed("STUCK",intentTime);
+            navigationJourney.avoidRoadsUntil(intentTime+600);recentRoadSegments.clear();return navigationFailed("STUCK",intentTime);
         }
-        target=FarmAccessService.waypoint(this,target);
+        target=FarmAccessService.waypoint(this,target,true);
+        if(target==null)return "";
         target=com.hkin.exiledsettlement.building.MineExpansionService.navigationWaypoint(this,target);
         if (getNavigation() instanceof GroundPathNavigation ground) configureDestination(ground, target);
         // A navigation intent cannot retain a sleeping pose or bed reservation.
@@ -622,7 +774,11 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                 level(), getUUID(), blockPosition(), gameTime);
         boolean newTarget = !target.equals(commandedTarget);
         if (newTarget) {
-            CitizenNavigationReservationService.releasePassages(level(), getUUID());
+            // Farm and mine entrances can change while the work destination is stable.
+            if (!changedIntent) {
+                getNavigation().stop();
+                CitizenNavigationReservationService.releasePassages(level(), getUUID());
+            }
             if (commandedTarget != null && !commandedTarget.equals(target)) recentRoadSegments.clear();
             commandedTarget = target.immutable();
             longDistanceWaypoint = null;
@@ -660,7 +816,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                 // route instead of preserving it for the rest of the day.
                 getNavigation().stop();
                 CitizenNavigationReservationService.releaseAll(level(), getUUID());
-                bypassRoadUntil = gameTime + 400L;
+                navigationJourney.avoidRoadsUntil(gameTime + 400L);
                 recentRoadSegments.clear();
                 commandedTarget = null;
                 stuckRecoveryAttempts = 0;
@@ -711,24 +867,28 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         if (!newTarget && !getNavigation().isDone()) return "";
 
         boolean moving;
-        if (target.equals(preparedPathTarget) && preparedPath != null) {
-            moving = acquireNavigationSearch() && commitProbedDestination(target, speed);
+        final BlockPos selectedTarget=target;
+        if (target.equals(preparedPathTarget) && preparedPath != null
+                || com.hkin.exiledsettlement.building.CampStorageAccess.usesDetour(this, target)) {
+            moving = acquireNavigationSearch() && NavigationSearchBudget.search(level(),()->commitProbedDestination(selectedTarget, speed));
         } else if (requiresSegmentedNavigation(target) || navigationJourney.allowance()>0) {
             moving = moveAlongLongDistanceRoute(target, speed);
         } else {
             longDistanceWaypoint = null;
-            moving = acquireNavigationSearch() && getNavigation().moveTo(
-                    target.getX() + 0.5D,
-                    target.getY(),
-                    target.getZ() + 0.5D,
+            moving = acquireNavigationSearch() && NavigationSearchBudget.search(level(),()->getNavigation().moveTo(
+                    selectedTarget.getX() + 0.5D,
+                    selectedTarget.getY(),
+                    selectedTarget.getZ() + 0.5D,
                     speed
-            );
+            ));
         }
         preparedPathTarget = null;
         preparedPath = null;
-        if(moving && getNavigation().isDone() && distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)>0.36
+        if((moving || clearing && !navigationSearchPending && intentDistance<=.36 && selectedTarget.equals(physicalNavigationIntent))
+                && getNavigation().isDone() && distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)>(clearing?.0001:.36)
                 && distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)<6.25 && canStandAtPosition(target)) {
             getMoveControl().setWantedPosition(target.getX()+.5,target.getY(),target.getZ()+.5,speed);
+            moving=true;
             if(isInWater() || horizontalCollision && target.getY()>getY()+.1)getJumpControl().jump();
         }
         if(!moving && navigationSearchPending)return "";
@@ -785,7 +945,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         pendingNavigationSegment=segment;
         if(!acquireNavigationSearch())return false;
         longDistanceOrigin=navigationFeetPosition().immutable();
-        boolean moving=commitProbedDestination(segment.position(),speed);
+        boolean moving=NavigationSearchBudget.search(level(),()->commitProbedDestination(segment.position(),speed));
         pendingNavigationSegment=null;return moving;
     }
 
@@ -802,7 +962,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                 if(navigationSearchPending)return null;
             }
             UUID settlementId=CitizenProjectionService.settlementId(this);
-            if(settlementId!=null && now>=bypassRoadUntil){
+            if(settlementId!=null && navigationJourney.canUseRoads(now)){
                 var hint=CitizenHabitualRouteService.nextWaypoint(level(),settlementId,current,finalTarget,now);
                 if(hint!=null && navigationJourney.accepts(hint,current,finalTarget,now) && permitsTransitWaypoint(hint,finalTarget) && canStandAt(hint)){
                     Path path=probeNavigationPath(hint);if(path!=null)return new NavigationSegment(hint,path);
@@ -810,7 +970,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                     CitizenHabitualRouteService.invalidate(level(),settlementId,current,finalTarget);
                 }
             }
-            NavigationSegment road=now>=bypassRoadUntil?findRoadNavigationSegment(finalTarget):null;
+            NavigationSegment road=navigationJourney.canUseRoads(now)?findRoadNavigationSegment(finalTarget):null;
             if(road!=null)return road;if(navigationSearchPending)return null;
             double dx=finalTarget.getX()+.5-getX(),dz=finalTarget.getZ()+.5-getZ(),length=Math.hypot(dx,dz);
             if(length<1)return null;
@@ -822,8 +982,14 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                 int x=(int)Math.floor(getX()+fx*advance-fz*lateral),z=(int)Math.floor(getZ()+fz*advance+fx*lateral);
                 addSegmentStandingCandidates(candidates,x,z);
             }
-            candidates.removeIf(candidate->candidate.distSqr(current)<4 || !navigationJourney.accepts(candidate,current,finalTarget,now)
-                    || !permitsTransitWaypoint(candidate,finalTarget));
+            candidates.removeIf(candidate->candidate.distSqr(current)<4 || !navigationJourney.accepts(candidate,current,finalTarget,now));
+            if (!candidates.isEmpty()) {
+                // Earlier probes can change the active destination. During this pure set filter it stays fixed.
+                configurePathProbe();
+                configureDestination(pathProbeNavigation, finalTarget);
+                if (pathProbeNavigation instanceof CitizenGroundNavigation nav)
+                    candidates.removeIf(candidate -> !nav.permitsWaypoint(candidate));
+            }
             var ordered=new ArrayList<>(candidates);
             ordered.sort(Comparator.comparingDouble((BlockPos at)->at.distSqr(finalTarget)).thenComparingDouble(at->at.distSqr(current)));
             segmentSearchTarget=finalTarget.immutable();segmentSearchOrigin=current.immutable();segmentSearchCandidates=List.copyOf(ordered);segmentSearchAllowance=navigationJourney.allowance();
@@ -841,9 +1007,9 @@ public final class SettlementCitizenEntity extends PathfinderMob {
             navigationSearchPending=true;navigationSearchAfter=now+5;return null;
         }
         if(!acquireNavigationSearch())return null;
-        Path prefix=ConstructionPlanningBudget.probeMany(this,List.of(finalTarget),()->{
+        Path prefix=NavigationSearchBudget.search(level(),()->ConstructionPlanningBudget.probeMany(this,List.of(finalTarget),()->{
             configurePathProbe();configureDestination(pathProbeNavigation,finalTarget);return pathProbeNavigation.createPath(finalTarget,0);
-        });
+        }));
         segmentSearchTarget=null;
         if(prefix!=null && prefix.getNodeCount()>1 && prefix.getEndNode()!=null){
             var at=prefix.getEndNode().asBlockPos();
@@ -885,7 +1051,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
             for (Direction direction : Direction.Plane.HORIZONTAL) {
                 for (int dy = -1; dy <= 1; dy++) {
                     BlockPos next = node.position().relative(direction).offset(0, dy, 0);
-                    if (visited.containsKey(next) || !roads.contains(next.below()) || !canStandAt(next)) continue;
+                    if (visited.containsKey(next) || !roads.contains(next.below()) || !level().hasChunkAt(next) || !canStandAt(next)) continue;
                     visited.put(next.immutable(), node.steps() + 1);
                     queue.addLast(new RoadSearchNode(next.immutable(), node.steps() + 1));
                     break;
@@ -897,8 +1063,14 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                 || !navigationJourney.accepts(candidate,current,finalTarget,level().getGameTime())
                 || !permitsTransitWaypoint(candidate, finalTarget)
                 || recentRoadSegments.stream().anyMatch(previous -> previous.distSqr(candidate) < 9));
+        if (candidates.isEmpty()) return null;
+        // A bend around an obstacle can look worse than a dead end by straight-line distance.
+        // Use connectivity only to rank the local choices. Each still needs a live physical path.
+        BlockPos exit = nearestRoadStandingPosition(roads, finalTarget, 3);
+        var remaining = roads.distancesTo(roadEntry.below(), exit == null ? null : exit.below());
         candidates.sort(Comparator
-                .comparingDouble((BlockPos candidate) -> roadCandidateScore(candidate, finalTarget))
+                .comparingInt((BlockPos candidate) -> remaining.applyAsInt(candidate.below()))
+                .thenComparingDouble(candidate -> roadCandidateScore(candidate, finalTarget))
                 .thenComparingInt(candidate -> -roads.levelAt(candidate.below()))
                 .thenComparing((left, right) -> Double.compare(right.distSqr(current), left.distSqr(current))));
         for (BlockPos candidate : candidates.stream().limit(3).toList()) {
@@ -924,7 +1096,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                 for (int dy = -2; dy <= 2; dy++) {
                     BlockPos candidate = origin.offset(dx, dy, dz);
                     double distance = candidate.distSqr(origin);
-                    if (distance >= bestDistance || !roads.contains(candidate.below()) || !canStandAt(candidate)) {
+                    if (distance >= bestDistance || !roads.contains(candidate.below()) || !level().hasChunkAt(candidate) || !canStandAt(candidate)) {
                         continue;
                     }
                     best = candidate.immutable();
@@ -983,22 +1155,36 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         if (!level().hasChunkAt(column)) return;
         int surfaceY = level().getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
         int currentY = blockPosition().getY();
-        int[] bases = {surfaceY, currentY, currentY + 2, currentY - 2};
-        for (int base : bases) {
-            for (int dy = -2; dy <= 2; dy++) {
-                BlockPos candidate = new BlockPos(x, base + dy, z);
-                if (canStandAt(candidate)) candidates.add(candidate.immutable());
-            }
+        for (int y = surfaceY - 2; y <= surfaceY + 2; y++) {
+            var candidate = new BlockPos(x,y,z);
+            if (canStandAt(candidate)) candidates.add(candidate);
+        }
+        for (int dy : SEGMENT_STANDING_OFFSETS) {
+            int y = currentY + dy;
+            if (y >= surfaceY - 2 && y <= surfaceY + 2) continue;
+            var candidate = new BlockPos(x,y,z);
+            if (canStandAt(candidate)) candidates.add(candidate);
         }
     }
 
+    private boolean crossingGap() {
+        return constructionLeap && constructionStepTarget != null && !defending && !isPassenger()
+                && !CitizenInteractionService.held(this);
+    }
+
     public void stopSettlementNavigation() {
+        navigationBudgetWaitAt=-1;
         if(getNavigation() instanceof CitizenGroundNavigation live)live.detourAllowance(0);
         if(pathProbeNavigation instanceof CitizenGroundNavigation probe)probe.detourAllowance(0);
         if(physicalNavigationIntent!=null && distanceToSqr(physicalNavigationIntent.getX()+.5,physicalNavigationIntent.getY(),physicalNavigationIntent.getZ()+.5)<=.81)navigationJourney.arrived(level().getGameTime());
         navigationSearchPending=false;segmentSearchTarget=null;pendingNavigationSegment=null;
         getNavigation().stop();
         CitizenNavigationReservationService.releaseAll(level(), getUUID());
+        // Cancel the route, but finish its airborne edge on solid ground.
+        if (crossingGap()) {
+            pendingLocalConstructionRoute.clear();
+            return;
+        }
         commandedTarget = null;
         yieldPosition = null;
         yieldUntil = 0L;
@@ -1026,7 +1212,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
             BlockState state = level().getBlockState(support);
             if (state.getBlock() instanceof TrapDoorBlock
                     && state.getValue(BlockStateProperties.OPEN)) continue;
-            for (AABB shape : state.getCollisionShape(level(), support).toAabbs()) {
+            for (AABB shape : collisionBoxes(state.getCollisionShape(level(), support))) {
                 double floorY = support.getY() + shape.maxY;
                 if (floorY < position.getY() - 0.55D || floorY > position.getY() + 0.6D
                         || shape.minX > 0.5D - halfWidth || shape.maxX < 0.5D + halfWidth
@@ -1065,6 +1251,14 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     }
 
     public boolean hasReachablePathTo(BlockPos position) {
+        return hasReachablePathTo(position,false);
+    }
+
+    boolean waitingForNavigationSearch() {
+        return navigationSearchPending;
+    }
+
+    boolean hasReachablePathTo(BlockPos position,boolean moving) {
         preparedPathTarget = null;
         preparedPath = null;
         if (blockPosition().equals(position) && nearBlock(position)) {
@@ -1076,7 +1270,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         if (requiresSegmentedNavigation(position)) {
             return true;
         }
-        Path path = probePathTo(position);
+        Path path = moving ? probeNavigationPath(position) : probePathTo(position);
         if (path == null) return false;
         preparedPathTarget = position.immutable();
         preparedPath = path;
@@ -1086,6 +1280,11 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     /** Query one route to any legal bed-side station instead of probing each side. */
     @Nullable
     public BlockPos findReachableBedStation(List<BlockPos> stations) {
+        return findReachableStation(stations);
+    }
+
+    @Nullable
+    public BlockPos findReachableStation(List<BlockPos> stations) {
         preparedPathTarget = null;
         preparedPath = null;
         if (stations.isEmpty()) return null;
@@ -1287,6 +1486,9 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     /** Waiting for CPU, with no movement in flight, is not a failed physical route. */
     public void excludeConstructionPlanningWait(long ticks) {
         if (ticks <= 0L || !getNavigation().isDone() || constructionStepTarget != null) return;
+        long now=level().getGameTime();
+        navigationJourney.excludeBudgetWait(ticks,now);
+        physicalIntentProgressAt=Math.min(now,physicalIntentProgressAt+ticks);
         if (constructionRouteTaskId != null) constructionRouteTaskStartedGameTime += ticks;
         if (trackedConstructionRoute != null) trackedConstructionRouteLastApproachGameTime += ticks;
         lastProgressGameTime += ticks;
@@ -1299,9 +1501,31 @@ public final class SettlementCitizenEntity extends PathfinderMob {
      * update targetPos/reachRange for later obstacle-triggered recomputation.
      * Unchanged active paths still bypass this method in navigateTo.
      */
+    @Nullable
+    public BlockPos findCampDetour(List<BlockPos> stations) {
+        if (stations.isEmpty() || !NavigationSearchBudget.acquire(this)) return null;
+        Path path = NavigationSearchBudget.search(level(), () -> campDetourPath(stations));
+        return path != null && path.canReach() && stations.contains(path.getTarget()) ? path.getTarget() : null;
+    }
+
+    private Path campDetourPath(List<BlockPos> stations) {
+        var planner = new CitizenGroundNavigation(this, level());
+        planner.restrictToLoadedRegion();
+        var current = getNavigation().getNodeEvaluator();
+        var rules = planner.getNodeEvaluator();
+        rules.setCanOpenDoors(current.canOpenDoors());
+        rules.setCanPassDoors(current.canPassDoors());
+        rules.setCanFloat(current.canFloat());
+        rules.setCanWalkOverFences(current.canWalkOverFences());
+        configureDestination(planner, stations.getFirst());
+        planner.detourAllowance(32);
+        return planner.createPath(new LinkedHashSet<>(stations), 0);
+    }
+
     private boolean commitProbedDestination(BlockPos position, double speed) {
-        ConstructionPlanningBudget.beforeNavigationCommit(this);
-        Path path = getNavigation().createPath(position, 0);
+        Path path = ConstructionPlanningBudget.commitNavigationPath(this,
+                () -> com.hkin.exiledsettlement.building.CampStorageAccess.usesDetour(this, position)
+                        ? campDetourPath(List.of(position)) : getNavigation().createPath(position, 0));
         return path != null && path.canReach() && position.equals(path.getTarget())
                 && getNavigation().moveTo(path, speed);
     }
@@ -1767,6 +1991,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
 
     /** Same edge contract used by the site graph and by recorded-route execution. */
     public boolean canTraverseRecordedConstructionEdge(BlockPos previous, BlockPos next) {
+        if(!CitizenGroundNavigation.canEnter(this,next))return false;
         int horizontal = Math.abs(next.getX() - previous.getX()) + Math.abs(next.getZ() - previous.getZ());
         int rise = next.getY() - previous.getY();
         boolean column = isRecordedScaffoldingColumnLeg(previous, next);
@@ -1882,7 +2107,14 @@ public final class SettlementCitizenEntity extends PathfinderMob {
      * normal path navigator and passage reservations.
      */
     public boolean beginConstructionLeapMovement(BlockPos landingPosition, double speed) {
-        BlockPos current = blockPosition();
+        return beginLeapFrom(blockPosition(),landingPosition,speed);
+    }
+
+    // After a ground lift the centre may project over a gap while the edge of
+    // the body is still on a solid takeoff block. Require actual contact.
+    boolean beginLeapFrom(BlockPos current, BlockPos landingPosition, double speed) {
+        if (!current.equals(blockPosition()) && (!onGround() || Math.abs(getY()-current.getY())>1.0e-6
+                || !getBoundingBox().intersects(new AABB(current)) || !canStandAt(current))) return false;
         int dx = landingPosition.getX() - current.getX();
         int dz = landingPosition.getZ() - current.getZ();
         int dy = landingPosition.getY() - current.getY();
@@ -1928,25 +2160,41 @@ public final class SettlementCitizenEntity extends PathfinderMob {
      */
     public boolean beginConstructionDropMovement(BlockPos landingPosition, double speed) {
         BlockPos current = blockPosition();
-        if (!canBeginConstructionDropFrom(current, landingPosition)) return false;
+        return canBeginConstructionDropFrom(current,landingPosition)
+                && clearDescentSweep(landingPosition) && startDescent(landingPosition,speed);
+    }
 
-        // First prove that the resident can cross the current roof edge at its
-        // present height. Then prove the complete destination column down to
-        // the landing feet/head cells. The movement controller repeats live
-        // collision checks while moving, so a concurrent block change still
-        // aborts the attempt safely.
-        AABB crossedEdge = getBoundingBox().move(
-                landingPosition.getX() + 0.5D - getX(), 0.0D,
-                landingPosition.getZ() + 0.5D - getZ());
-        if (!level().noCollision(this, crossedEdge)) return false;
-        for (int y = landingPosition.getY(); y <= current.getY() + 1; y++) {
-            BlockPos columnCell = new BlockPos(landingPosition.getX(), y,
-                    landingPosition.getZ());
-            BlockState state = level().getBlockState(columnCell);
-            if (!state.getCollisionShape(level(), columnCell).isEmpty()
-                    || !state.getFluidState().isEmpty()) return false;
-        }
+    /**
+     * A planned waypoint must have an open centre. A live resident can already
+     * be standing off centre beside a railing, with no legal centre in its
+     * current cell. Only that resident may depart from its measured pose.
+     * Prove the horizontal sweep first, then the full vertical one. No snap
+     * to a nominal launch, and no permission to enter this cell from outside.
+     */
+    boolean clearDescentFromHere(BlockPos landing) {
+        var feet=navigationFeetPosition();
+        if (!onGround() || Math.abs(getY()-feet.getY())>.01D
+                || !level().hasChunkAt(feet) || !level().hasChunkAt(landing)
+                || getY()-landing.getY()>getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.SAFE_FALL_DISTANCE)
+                || !level().getFluidState(feet.below()).isEmpty() || !level().getFluidState(feet).isEmpty()
+                || !level().getFluidState(feet.above()).isEmpty() || !clearDropColumn(feet,landing)) return false;
+        return clearDescentSweep(landing);
+    }
 
+    private boolean clearDescentSweep(BlockPos landing) {
+        double dx=landing.getX()+.5D-getX(), dz=landing.getZ()+.5D-getZ();
+        var body=getBoundingBox();
+        return level().noCollision(this,body.expandTowards(dx,0,dz))
+                && level().noCollision(this,body.move(dx,0,dz).expandTowards(0,landing.getY()-getY(),0));
+    }
+
+    boolean beginReturnDescent(SettlementRecord town,BlockPos landing,double speed) {
+        return level() instanceof ServerLevel server && !hasActiveConstructionMovement()
+                && DryEgress.descent(server,town,this,navigationFeetPosition(),landing)
+                && clearDescentFromHere(landing) && startDescent(landing,speed);
+    }
+
+    private boolean startDescent(BlockPos landingPosition,double speed) {
         setShiftKeyDown(false);
         constructionStepTarget = landingPosition.immutable();
         pendingCenteredRiseTarget = null;
@@ -1979,17 +2227,20 @@ public final class SettlementCitizenEntity extends PathfinderMob {
 
     /** Geometry preflight used while selecting a reachable roof-edge launch. */
     public boolean canBeginConstructionDropFrom(BlockPos launch, BlockPos landingPosition) {
-        int dx = landingPosition.getX() - launch.getX();
-        int dz = landingPosition.getZ() - launch.getZ();
-        int drop = launch.getY() - landingPosition.getY();
-        if (Math.abs(dx) + Math.abs(dz) != 1 || drop < 2 || drop > 6
-                || !canStandAt(landingPosition)) return false;
-
         for (BlockPos cell : List.of(launch, launch.above())) {
             BlockState state = level().getBlockState(cell);
             if (!state.getCollisionShape(level(), cell).isEmpty()
                     || !state.getFluidState().isEmpty()) return false;
         }
+        return clearDropColumn(launch,landingPosition);
+    }
+
+    private boolean clearDropColumn(BlockPos launch,BlockPos landingPosition) {
+        int dx = landingPosition.getX() - launch.getX();
+        int dz = landingPosition.getZ() - launch.getZ();
+        int drop = launch.getY() - landingPosition.getY();
+        if (Math.abs(dx) + Math.abs(dz) != 1 || drop < 2 || drop > 6
+                || !canStandAt(landingPosition)) return false;
         for (int y = landingPosition.getY(); y <= launch.getY() + 1; y++) {
             BlockPos columnCell = new BlockPos(landingPosition.getX(), y,
                     landingPosition.getZ());
@@ -2800,8 +3051,22 @@ public final class SettlementCitizenEntity extends PathfinderMob {
                     ? constructionScaffoldingBoundsClear(sweptEnd)
                     : level().noCollision(this, sweptEnd);
         }
-        return constructionStepRouteClearFrom(current)
-                && level().noCollision(this, getBoundingBox().move(0.0D, 1.0D, 0.0D));
+        if (!constructionStepRouteClearFrom(current)) return false;
+        // A resident can save or stop partway across a cell boundary. The
+        // controller first walks back onto the footing, THEN rises. A low
+        // ceiling over the previous cell only matters during that first leg.
+        AABB takeoff = getBoundingBox();
+        if (!isCenteredOnConstructionBlock(current)) {
+            if (!canStandAt(current) || !constructionCenteringClear(current)) return false;
+            takeoff = takeoff.move(current.getX() + 0.5D - getX(), 0.0D, current.getZ() + 0.5D - getZ());
+        }
+        return level().noCollision(this, takeoff.expandTowards(0.0D, 1.0D, 0.0D));
+    }
+
+    /** Both the preview and the move must clear the entire horizontal approach. */
+    private boolean constructionCenteringClear(BlockPos footing) {
+        return level().noCollision(this, getBoundingBox().expandTowards(
+                footing.getX() + 0.5D - getX(), 0.0D, footing.getZ() + 0.5D - getZ()));
     }
 
     private boolean constructionStepRouteClearFrom(BlockPos current) {
@@ -2832,10 +3097,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         boolean climbing = verticalGap > 0.01D;
 
         if (constructionCentering) {
-            double centerDx = targetX - getX();
-            double centerDz = targetZ - getZ();
-            AABB centeredBounds = getBoundingBox().move(centerDx, 0.0D, centerDz);
-            if (!level().noCollision(this, centeredBounds)) {
+            if (!constructionCenteringClear(constructionStepTarget)) {
                 constructionLastAbort = "LOCAL_CENTER_COLLISION:target=" + constructionStepTarget;
                 abortConstructionMovement(true);
                 return;
@@ -2975,15 +3237,21 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         // also avoid negative-coordinate floor jitter at an exact landing Y.
         double dx = getX() - (constructionStepTarget.getX() + 0.5D);
         double dz = getZ() - (constructionStepTarget.getZ() + 0.5D);
-        return dx * dx + dz * dz <= 0.01D
+        return alignedWithLanding(dx, dz)
                 && Math.abs(getY() - constructionStepTarget.getY()) <= 0.05D;
+    }
+
+    // Ordinary steps, gap crossings and roof drops all settle at the same
+    // centre. A movement increment is a speed limit, never an arrival radius.
+    private static boolean alignedWithLanding(double dx, double dz) {
+        return dx * dx + dz * dz <= 0.01D;
     }
 
     private void driveConstructionLeap(double targetX, double targetY, double targetZ) {
         double dx = targetX - getX();
         double dz = targetZ - getZ();
-        double horizontal = Math.sqrt(dx * dx + dz * dz);
-        if (horizontal > 0.18D) {
+        if (!alignedWithLanding(dx, dz)) {
+            double horizontal = Math.sqrt(dx * dx + dz * dz);
             if (getY() < constructionLeapApexY - 0.03D) {
                 move(MoverType.SELF, new Vec3(0.0D,
                         Math.min(0.16D, constructionLeapApexY - getY()), 0.0D));
@@ -3203,11 +3471,16 @@ public final class SettlementCitizenEntity extends PathfinderMob {
 
     /** Collision check for controlled movement inside owned vanilla scaffolding. */
     private boolean constructionScaffoldingBoundsClear(AABB bounds) {
-        return constructionScaffoldingBlockers(bounds).isEmpty();
+        return !findScaffoldingBlockers(bounds, null);
     }
 
     private List<String> constructionScaffoldingBlockers(AABB bounds) {
         List<String> blockers = new ArrayList<>();
+        findScaffoldingBlockers(bounds, blockers);
+        return blockers;
+    }
+
+    private boolean findScaffoldingBlockers(AABB bounds, @Nullable List<String> blockers) {
         int minX = (int) Math.floor(bounds.minX + 1.0E-7D);
         int minY = (int) Math.floor(bounds.minY + 1.0E-7D);
         int minZ = (int) Math.floor(bounds.minZ + 1.0E-7D);
@@ -3217,13 +3490,17 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         for (BlockPos position : BlockPos.betweenClosed(
                 new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ))) {
             BlockState state = level().getBlockState(position);
-            if (isClimbableCell(position)) continue;
-            for (AABB local : state.getCollisionShape(level(), position).toAabbs()) {
-                if (local.move(position.getX(), position.getY(), position.getZ())
-                        .intersects(bounds)) blockers.add(position + ":" + state);
+            if (isClimbableState(state)) continue;
+            for (AABB local : collisionBoxes(state.getCollisionShape(level(), position))) {
+                int x = position.getX(), y = position.getY(), z = position.getZ();
+                if (bounds.intersects(x + local.minX, y + local.minY, z + local.minZ,
+                        x + local.maxX, y + local.maxY, z + local.maxZ)) {
+                    if (blockers == null) return true;
+                    blockers.add(position + ":" + state);
+                }
             }
         }
-        return blockers;
+        return blockers != null && !blockers.isEmpty();
     }
 
     private void clearSpecialConstructionMovement() {
@@ -3315,7 +3592,10 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     }
 
     private boolean isClimbableCell(BlockPos position) {
-        BlockState state = level().getBlockState(position);
+        return isClimbableState(level().getBlockState(position));
+    }
+
+    private static boolean isClimbableState(BlockState state) {
         return state.is(Blocks.LADDER) || state.is(Blocks.SCAFFOLDING)
                 || state.is(BlockTags.CLIMBABLE) || state.getBlock() instanceof ScaffoldingBlock;
     }
@@ -3513,29 +3793,33 @@ public final class SettlementCitizenEntity extends PathfinderMob {
     }
 
     private boolean canStandAt(BlockPos position) {
+        if(!CitizenGroundNavigation.canEnter(this,position))return false;
         BlockState feet = level().getBlockState(position);
         // Accumulated ordinary snow is a walkable raised floor. Check the full
         // resident body above its real collision surface instead of requiring
         // the entire feet cell to be empty. Powder snow remains excluded.
         if (feet.is(Blocks.SNOW)) return canUseBedStation(position);
-        BlockState head = level().getBlockState(position.above());
+        if (!feet.getFluidState().isEmpty() || !feet.getCollisionShape(level(),position).isEmpty()) return false;
+        BlockPos headPosition = position.above();
+        BlockState head = level().getBlockState(headPosition);
+        if (!head.getFluidState().isEmpty() || !head.getCollisionShape(level(),headPosition).isEmpty()) return false;
         BlockPos supportPosition = position.below();
         BlockState support = level().getBlockState(supportPosition);
+        if (TerrainWorkSafety.danger(support) || TerrainWorkSafety.danger(feet) || TerrainWorkSafety.danger(head))return false;
         if (support.getBlock() instanceof TrapDoorBlock
                 && support.hasProperty(BlockStateProperties.OPEN)
                 && support.getValue(BlockStateProperties.OPEN)) {
             return false;
         }
         boolean stair=support.getBlock() instanceof net.minecraft.world.level.block.StairBlock;
-        boolean stableTop = support.getCollisionShape(level(), supportPosition).toAabbs().stream()
-                .anyMatch(box -> box.maxY >= 0.9D
-                        && box.minX <= (stair?.5D:.25D) && box.maxX >= (stair?.5D:.75D)
-                        && box.minZ <= (stair?.5D:.25D) && box.maxZ >= (stair?.5D:.75D));
-        return feet.getCollisionShape(level(), position).isEmpty()
-                && head.getCollisionShape(level(), position.above()).isEmpty()
-                && feet.getFluidState().isEmpty()
-                && head.getFluidState().isEmpty()
-                && stableTop;
+        var shape = support.getCollisionShape(level(), supportPosition);
+        if (shape == Shapes.block()) return true;
+        if (!shape.isEmpty() && shape.max(Direction.Axis.Y)>1.001D) return false;
+        double low = stair ? 0.5D : 0.25D, high = stair ? 0.5D : 0.75D;
+        for (var box : collisionBoxes(shape)) {
+            if (box.maxY >= 0.9D && box.minX <= low && box.maxX >= high && box.minZ <= low && box.maxZ >= high) return true;
+        }
+        return false;
     }
 
     /**
@@ -3654,7 +3938,7 @@ public final class SettlementCitizenEntity extends PathfinderMob {
         CitizenActivity current = activity();
         boolean working = switch (current) {
             case FARMING, BUILDING, REPAIRING, DEMOLISHING, HERDING, HUNTING,
-                    TOOLMAKING, FORESTRY, FISHING, SAWING, MINING, BREWING -> true;
+                    TOOLMAKING, FORESTRY, FISHING, SAWING, MINING, BREWING, SORTING_STOCK, COMPOSTING -> true;
             case TO_OUTPUT_CONTAINER, TO_WAREHOUSE, COLLECTING_PUBLIC_ITEM ->
                     commandedTarget != null && nearBlock(commandedTarget);
             default -> false;

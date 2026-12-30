@@ -17,8 +17,21 @@ public final class ResidentAnimalInteraction {
     public static boolean allowed(ServerLevel level, SettlementRecord settlement,
                                   CitizenRecord citizen, SettlementCitizenEntity worker,
                                   Animal animal, ItemStack tool) {
+        if (!settlement.contains(animal.blockPosition())) return false;
+        return interact(level, citizen, worker, animal, tool);
+    }
+
+    static boolean captureAllowed(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen,
+                                  SettlementCitizenEntity worker, Animal animal, ItemStack lead) {
+        return citizen.profession() == CitizenProfession.HERDSMAN && citizen.workState() == CitizenWorkState.TO_CAPTURE
+                && animal.getUUID().equals(citizen.targetItemEntityId()) && lead.is(net.minecraft.world.item.Items.LEAD)
+                && PastureSearch.availableAt(level, settlement, animal.blockPosition())
+                && interact(level, citizen, worker, animal, lead);
+    }
+
+    private static boolean interact(ServerLevel level, CitizenRecord citizen,
+                                    SettlementCitizenEntity worker, Animal animal, ItemStack tool) {
         if (!animal.isAlive() || !level.hasChunkAt(animal.blockPosition())
-                || !settlement.contains(animal.blockPosition())
                 || worker.distanceToSqr(animal) > 6.25D || !worker.hasLineOfSight(animal)) return false;
         var actor = FakePlayerFactory.get(level, new GameProfile(citizen.id(), "[PastureWorker]"));
         actor.setPos(worker.position());

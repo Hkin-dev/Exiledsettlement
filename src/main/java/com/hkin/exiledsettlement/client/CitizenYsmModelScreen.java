@@ -11,7 +11,6 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -20,8 +19,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-public final class CitizenYsmModelScreen extends Screen {
-    private static final int WIDTH = 560;
+public final class CitizenYsmModelScreen extends SettlementPanel {
+    private static final int WIDTH = 420;
     private static final int HEIGHT = 310;
     private static final int ROWS = 9;
     private final OpenCitizenAssignmentPayload payload;
@@ -43,9 +42,9 @@ public final class CitizenYsmModelScreen extends Screen {
 
     @Override
     protected void init() {
-        int left = (width - WIDTH) / 2;
-        int top = (height - HEIGHT) / 2;
-        search = new EditBox(font, left + 18, top + 48, 258, 20,
+        int left = (viewWidth() - WIDTH) / 2;
+        int top = (viewHeight() - HEIGHT) / 2;
+        search = new EditBox(font, left + 18, top + 48, 192, 20,
                 Component.translatable("gui.exiledsettlement.citizen.ysm_search"));
         search.setHint(Component.translatable("gui.exiledsettlement.citizen.ysm_search_hint"));
         search.setResponder(ignored -> filterModels());
@@ -53,31 +52,31 @@ public final class CitizenYsmModelScreen extends Screen {
         for (int row = 0; row < ROWS; row++) {
             int visibleRow = row;
             Button button = Button.builder(Component.empty(), ignored -> selectVisible(visibleRow))
-                    .bounds(left + 18, top + 72 + row * 20, 258, 18).build();
+                    .bounds(left + 18, top + 72 + row * 20, 192, 18).build();
             modelButtons.add(addRenderableWidget(button));
         }
         textureButton = addRenderableWidget(Button.builder(Component.empty(), ignored -> cycleTexture())
-                .bounds(left + 316, top + 225, 226, 20).build());
+                .bounds(left + 222, top + 225, 180, 20).build());
         addRenderableWidget(Button.builder(
                 Component.translatable("gui.exiledsettlement.citizen.ysm_use_current"),
                 button -> useCurrentPlayerModel())
-                .bounds(left + 316, top + 249, 110, 18).build());
+                .bounds(left + 222, top + 249, 86, 18).build());
         addRenderableWidget(Button.builder(
                 Component.translatable("gui.exiledsettlement.citizen.ysm_refresh"),
                 button -> reloadModels())
-                .bounds(left + 432, top + 249, 110, 18).build());
+                .bounds(left + 316, top + 249, 86, 18).build());
         addRenderableWidget(Button.builder(
                 Component.translatable("gui.exiledsettlement.citizen.ysm_apply"),
                 button -> apply())
-                .bounds(left + 18, top + 278, 164, 22).build());
+                .bounds(left + 18, top + 278, 124, 22).build());
         addRenderableWidget(Button.builder(
                 Component.translatable("gui.exiledsettlement.citizen.ysm_disable"),
                 button -> disable())
-                .bounds(left + 198, top + 278, 164, 22).build());
+                .bounds(left + 148, top + 278, 124, 22).build());
         addRenderableWidget(Button.builder(
                 Component.translatable("gui.exiledsettlement.citizen.ysm_back"),
-                button -> CitizenAssignmentScreen.open(payload))
-                .bounds(left + 378, top + 278, 164, 22).build());
+                button -> minecraft.popGuiLayer())
+                .bounds(left + 278, top + 278, 124, 22).build());
 
         if (minecraft != null && minecraft.level != null) {
             preview = ModEntities.SETTLEMENT_CITIZEN.get().create(minecraft.level);
@@ -96,7 +95,8 @@ public final class CitizenYsmModelScreen extends Screen {
     }
 
     private void reloadModels() {
-        models = YsmModelCatalogAccess.models();
+        models = com.hkin.exiledsettlement.compat.YsmCompatibility.available()
+                ? YsmModelCatalogAccess.models() : List.of();
         if (!selectedModel.isBlank() && models.stream().noneMatch(model -> model.id().equals(selectedModel))) {
             models = withFallback(models, new YsmModelCatalogAccess.ModelOption(
                     selectedModel, selectedModel,
@@ -143,7 +143,7 @@ public final class CitizenYsmModelScreen extends Screen {
             button.visible = true;
             button.active = !model.id().equals(selectedModel);
             String marker = model.id().equals(selectedModel) ? "▶ " : "";
-            button.setMessage(Component.literal(marker + font.plainSubstrByWidth(model.displayName(), 226)));
+            button.setMessage(Component.literal(marker + font.plainSubstrByWidth(model.displayName(), 164)));
         }
         updateTextureButton();
     }
@@ -195,7 +195,7 @@ public final class CitizenYsmModelScreen extends Screen {
     }
 
     private void useCurrentPlayerModel() {
-        String current = minecraft == null ? null : YsmPlayerStateAccess.currentModelId(minecraft.player);
+        String current = minecraft == null || !com.hkin.exiledsettlement.compat.YsmCompatibility.available() ? null : YsmPlayerStateAccess.currentModelId(minecraft.player);
         if (current == null) {
             status = Component.translatable("gui.exiledsettlement.citizen.ysm_current_unavailable");
             return;
@@ -230,39 +230,38 @@ public final class CitizenYsmModelScreen extends Screen {
     }
 
     @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        renderBackground(graphics, mouseX, mouseY, partialTick);
-        int left = (width - WIDTH) / 2;
-        int top = (height - HEIGHT) / 2;
+    protected void renderPanel(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+
+        int left = (viewWidth() - WIDTH) / 2;
+        int top = (viewHeight() - HEIGHT) / 2;
         graphics.fill(left, top, left + WIDTH, top + HEIGHT, 0xF2D8C79C);
         graphics.renderOutline(left, top, WIDTH, HEIGHT, 0xFF4A321E);
         graphics.fill(left + 1, top + 1, left + WIDTH - 1, top + 34, 0xFF6A472A);
-        super.render(graphics, mouseX, mouseY, partialTick);
-        graphics.drawCenteredString(font, title, left + WIDTH / 2, top + 12, 0xFFF8E8C8);
+        drawWidgets(graphics, mouseX, mouseY, partialTick);
+        SettlementStyle.heading(graphics,font,title.getString(),left+WIDTH/2,top+9,WIDTH-24);
         graphics.drawString(font, Component.translatable("gui.exiledsettlement.citizen.ysm_model_list"),
                 left + 18, top + 38, 0xFF2C2118, false);
         graphics.drawString(font, Component.translatable("gui.exiledsettlement.citizen.ysm_preview"),
-                left + 316, top + 38, 0xFF2C2118, false);
-        graphics.drawCenteredString(font, status, left + WIDTH / 2, top + 268, 0xFF8A5B16);
+                left + 222, top + 38, 0xFF2C2118, false);
+        SettlementStyle.centered(graphics,font, status, left + WIDTH / 2, top + 268, 0xFF8A5B16);
         if (!selectedModel.isBlank()) {
             YsmModelCatalogAccess.ModelOption selected = selectedOption();
             String displayName = selected == null ? selectedModel : selected.displayName();
-            graphics.drawCenteredString(font, font.plainSubstrByWidth(displayName, 220),
-                    left + 429, top + 210, 0xFF2C2118);
+            SettlementStyle.centered(graphics,font, font.plainSubstrByWidth(displayName, 178),
+                    left + 312, top + 210, 0xFF2C2118);
         }
         if (preview != null) {
             preview.setYsmModelSelection(selectedModel, selectedTexture);
-            InventoryScreen.renderEntityInInventoryFollowsMouse(
-                    graphics, left + 306, top + 46, left + 552, top + 208,
-                    64, 0.0625F, mouseX, mouseY, preview);
+            SettlementStyle.preview(graphics,fit(), left + 214, top + 46, left + 410, top + 208,
+                    64, mouseX, mouseY, preview);
         }
     }
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
-        int left = (width - WIDTH) / 2;
-        int top = (height - HEIGHT) / 2;
-        if (mouseX >= left + 18 && mouseX < left + 276 && mouseY >= top + 72 && mouseY < top + 252) {
+        int left = (viewWidth() - WIDTH) / 2;
+        int top = (viewHeight() - HEIGHT) / 2;
+        if (mouseX/fit() >= left + 18 && mouseX/fit() < left + 210 && mouseY/fit() >= top + 72 && mouseY/fit() < top + 252) {
             int next = scrollOffset - (int) Math.signum(scrollY);
             scrollOffset = Math.max(0, Math.min(next, Math.max(0, filteredModels.size() - ROWS)));
             updateModelButtons();
@@ -273,7 +272,7 @@ public final class CitizenYsmModelScreen extends Screen {
 
     @Override
     public void onClose() {
-        CitizenAssignmentScreen.open(payload);
+        minecraft.popGuiLayer();
     }
 
     @Override public boolean isPauseScreen() { return false; }

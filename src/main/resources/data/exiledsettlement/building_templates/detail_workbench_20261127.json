@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_workbench_20261127",
+  "building_type": "bench",
+  "source_interior_facing": "north",
+  "size": [
+    4,
+    3,
+    2
+  ],
+  "anchor": [
+    2,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        2,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        0,
+        1,
+        1
+      ],
+      "block": "minecraft:crafting_table",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        1,
+        1
+      ],
+      "block": "minecraft:stripped_oak_log",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        2,
+        1,
+        1
+      ],
+      "block": "minecraft:spruce_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "west",
+        "half": "top",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        3,
+        1,
+        1
+      ],
+      "block": "minecraft:stripped_spruce_log",
+      "role": "decoration",
+      "state": {
+        "axis": "y"
+      }
+    },
+    {
+      "pos": [
+        3,
+        2,
+        1
+      ],
+      "block": "minecraft:grindstone",
+      "role": "decoration",
+      "state": {
+        "face": "floor",
+        "facing": "west"
+      }
+    }
+  ]
+}

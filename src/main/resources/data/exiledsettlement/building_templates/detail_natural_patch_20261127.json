@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_natural_patch_20261127",
+  "building_type": "flowerbed",
+  "source_interior_facing": "north",
+  "size": [
+    4,
+    3,
+    2
+  ],
+  "anchor": [
+    2,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        2,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        0,
+        0,
+        0
+      ],
+      "block": "minecraft:moss_block",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        0,
+        0
+      ],
+      "block": "minecraft:moss_block",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        0,
+        0
+      ],
+      "block": "minecraft:moss_block",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        3,
+        0,
+        0
+      ],
+      "block": "minecraft:coarse_dirt",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        0,
+        1
+      ],
+      "block": "minecraft:moss_block",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        0,
+        1
+      ],
+      "block": "minecraft:moss_block",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        0,
+        1
+      ],
+      "block": "minecraft:moss_block",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        3,
+        0,
+        1
+      ],
+      "block": "minecraft:coarse_dirt",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        0
+      ],
+      "block": "minecraft:fern",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        1,
+        0
+      ],
+      "block": "minecraft:moss_carpet",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        1
+      ],
+      "block": "minecraft:andesite_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        1,
+        1,
+        1
+      ],
+      "block": "minecraft:mossy_cobblestone",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        1,
+        1
+      ],
+      "block": "minecraft:cobblestone_stairs",
+      "role": "decoration",
+      "state": {
+        "facing": "west",
+        "half": "bottom",
+        "shape": "straight"
+      }
+    },
+    {
+      "pos": [
+        1,
+        2,
+        1
+      ],
+      "block": "minecraft:mossy_cobblestone_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    }
+  ]
+}

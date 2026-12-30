@@ -3,5 +3,6 @@
   "deck": "minecraft:oak_planks",
   "abutment": "minecraft:cobblestone",
   "rail": "minecraft:oak_fence",
-  "stair": "minecraft:oak_stairs"
+  "stair": "minecraft:oak_stairs",
+  "timber_details": true
 }

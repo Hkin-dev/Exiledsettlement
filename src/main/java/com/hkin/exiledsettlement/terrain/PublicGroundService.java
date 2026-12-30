@@ -1,5 +1,8 @@
 package com.hkin.exiledsettlement.terrain;
 
+import it.unimi.dsi.fastutil.longs.Long2DoubleLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import com.hkin.exiledsettlement.blueprint.*;
 import com.hkin.exiledsettlement.building.*;
 import com.hkin.exiledsettlement.road.*;
@@ -20,6 +23,11 @@ public final class PublicGroundService {
     /** Runtime generation of mathematical heights; paid blocks are independent. */
     public static long roadPlanningRevision(SettlementRecord s){return s.terrain().publicGround.roadPlanningRevision;}
     public static void requestReview(SettlementRecord s){
+        if(InstantTerrainService.batchActive(s)){
+            var w=s.terrain().publicGround;w.reviewRequestRevision++;w.releasedConstraintReview=true;
+            return;
+        }
+        s.terrain().publicGround.wallGround=com.hkin.exiledsettlement.fortification.FortificationGroundContract.around(s);
         if(com.hkin.exiledsettlement.debug.SaveAcceptanceService.enabled()){
             var w=s.terrain().publicGround;
             String caller=StackWalker.getInstance().walk(frames->frames.skip(1).findFirst().map(f->f.getClassName()+"."+f.getMethodName()).orElse("unknown"));
@@ -31,6 +39,7 @@ public final class PublicGroundService {
     /** Removing a temporary constraint does not invalidate its already safe solved plane. */
     public static void queueReleasedConstraintReview(SettlementRecord s){
         var w=s.terrain().publicGround;
+        w.reviewRequestRevision++;
         if(w.phase==0)w.signature=Long.MIN_VALUE;
         else w.releasedConstraintReview=true;
     }
@@ -41,20 +50,26 @@ public final class PublicGroundService {
         if(!road && !bounds(w,at.getX(),at.getZ()) && s.terrain().publicPlane(at)==null)return;
         // Ordinary edits change actual blocks, not the approved target heights.
         // Recheck only this column and its immediate support/connection neighbors.
+        boolean queued=false;
         for(int dx=-1;dx<=1;dx++)for(int dz=-1;dz<=1;dz++){
             long k=key(at.getX()+dx,at.getZ()+dz);
-            if(w.goals.containsKey(k))w.dirtyColumns.add(k);
+            if(w.goals.containsKey(k)){w.dirtyColumns.add(k);queued=true;}
         }
+        if(queued)w.reviewRequestRevision++;
         if(w.phase==0 && !w.dirtyColumns.isEmpty())w.nextReview=0;
     }
     public static boolean reviewQueued(SettlementRecord s){var w=s.terrain().publicGround;return w.releasedConstraintReview || !w.dirtyColumns.isEmpty();}
+    static long reviewRequestRevision(SettlementRecord s){return s.terrain().publicGround.reviewRequestRevision;}
     record Rect(int x1,int z1,int x2,int z2,int margin) {
         boolean contains(int x,int z){return x>=x1-margin && x<=x2+margin && z>=z1-margin && z<=z2+margin;}
     }
     public static final class State {
         public int heightVersion=HEIGHT_VERSION;
+        private Map<Long,Integer> wallGround;
         public long signature,nextReview,cursor;
         private long roadPlanningRevision;
+        // Runtime notification sequence: observing an edit must not consume ordinary maintenance.
+        private long reviewRequestRevision;
         // The building constraints captured by begin(), independent of mutable road rows.
         private long constraintSignature=Long.MIN_VALUE;
         public int phase,minX,minZ,maxX,maxZ,representative,waterCursor,planCursor;
@@ -74,17 +89,17 @@ public final class PublicGroundService {
             }
             return footprintColumns.contains(key(x,z));
         }
-        final Map<Long,Integer> anchors=new LinkedHashMap<>(),goals=new LinkedHashMap<>();
-        final Map<Long,Integer> anchorRadii=new LinkedHashMap<>(),baselines=new LinkedHashMap<>();
+        final Map<Long,Integer> anchors=new Long2ObjectLinkedOpenHashMap<>(),goals=new Long2ObjectLinkedOpenHashMap<>();
+        final Map<Long,Integer> anchorRadii=new Long2ObjectLinkedOpenHashMap<>(),baselines=new Long2ObjectLinkedOpenHashMap<>();
         final List<Rect> buildings=new ArrayList<>();
-        final Map<Long,Long> nearest=new LinkedHashMap<>();
-        final Map<Long,Long> nearestRoad=new LinkedHashMap<>();
-        final Map<Long,Integer> roadDistances=new LinkedHashMap<>();
-        final Map<Long,Double> roadHeights=new LinkedHashMap<>();
-        final Map<Long,Integer> distances=new LinkedHashMap<>(),barriers=new LinkedHashMap<>();
-        final Map<Long,Double> heights=new LinkedHashMap<>(),nextHeights=new LinkedHashMap<>();
-        final Map<Long,Double> lower=new LinkedHashMap<>(),upper=new LinkedHashMap<>();
-        final Set<Long> queued=new HashSet<>();
+        final Map<Long,Long> nearest=new Long2ObjectLinkedOpenHashMap<>();
+        final Map<Long,Long> nearestRoad=new Long2ObjectLinkedOpenHashMap<>();
+        final Map<Long,Integer> roadDistances=new Long2ObjectLinkedOpenHashMap<>();
+        final Map<Long,Double> roadHeights=new Long2ObjectLinkedOpenHashMap<>();
+        final Map<Long,Integer> distances=new Long2ObjectLinkedOpenHashMap<>(),barriers=new Long2ObjectLinkedOpenHashMap<>();
+        final Map<Long,Double> heights=new Long2ObjectLinkedOpenHashMap<>(),nextHeights=new Long2ObjectLinkedOpenHashMap<>();
+        final Long2DoubleLinkedOpenHashMap lower = new Long2DoubleLinkedOpenHashMap(), upper = new Long2DoubleLinkedOpenHashMap();
+        final LongOpenHashSet queued = new LongOpenHashSet();
         int stableSweeps;
         boolean sourcesFinal,roadsIntegrated,releasedConstraintReview;
         int roadCursor;
@@ -94,6 +109,12 @@ public final class PublicGroundService {
         private List<Long> publicationKeys=List.of();
         final Set<Long> dirtyColumns=new LinkedHashSet<>();
         boolean localPublication;
+        // This is a cursor over the current solved plane. A restart recomputes
+        // it from the remaining live orders; retirement is per column.
+        private ArrayDeque<Obligation> outstanding;
+        // During a restart the core and its surrounding work areas load
+        // independently. A skipped live check is not an accepted grade.
+        private final ArrayDeque<Obligation> unseen=new ArrayDeque<>();
         List<Long> publicationKeys(){
             if(localPublication)return publicationKeys;
             if(publicationKeys.size()!=goals.size()){
@@ -116,30 +137,33 @@ public final class PublicGroundService {
         long bestSeam;
         int bestDistance=Integer.MAX_VALUE;
         final Map<String,Integer> skipped=new LinkedHashMap<>();
-        public CompoundTag save(){
-            var t=new CompoundTag();t.putInt("Version",3);t.putInt("HeightVersion",heightVersion);t.put("AnchorRadii",planes(anchorRadii));t.put("Baselines",planes(baselines));t.putLong("Signature",signature);t.putLong("NextReview",nextReview);t.putLong("Cursor",cursor);
+        public CompoundTag save() {
+            return PublicGroundSave.save(this, saveHeader());
+        }
+
+        public CompoundTag freezeForDisk() {
+            return PublicGroundSave.freezeForDisk(this, saveHeader());
+        }
+
+        private CompoundTag saveHeader() {
+            var t=new CompoundTag();t.putInt("Version",3);t.putInt("HeightVersion",heightVersion);t.putLong("Signature",signature);t.putLong("NextReview",nextReview);t.putLong("Cursor",cursor);
             t.putLong("ConstraintSignature",constraintSignature);
-            t.put("Barriers",planes(barriers));t.put("Distances",planes(distances));t.putInt("StableSweeps",stableSweeps);t.putDouble("SweepChange",sweepChange);
-            var ns=new ListTag();nearest.forEach((k,v)->{var a=new CompoundTag();a.putLong("Column",k);a.putLong("Anchor",v);ns.add(a);});t.put("Nearest",ns);
-            var roads=new ListTag();nearestRoad.forEach((k,v)->{var a=new CompoundTag();a.putLong("Column",k);a.putLong("Anchor",v);roads.add(a);});t.put("NearestRoad",roads);
-            t.put("RoadDistances",planes(roadDistances));t.put("RoadHeights",heightTags(roadHeights));
+            t.putInt("StableSweeps",stableSweeps);t.putDouble("SweepChange",sweepChange);
             t.putBoolean("SourcesFinal",sourcesFinal);t.putBoolean("RoadsIntegrated",roadsIntegrated);t.putInt("RoadCursor",roadCursor);t.putLongArray("IntegratedRoads",array(integratedRoads));t.putLongArray("RoadGeneratedAnchors",array(roadGeneratedAnchors));
             t.putBoolean("ReleasedConstraintReview",releasedConstraintReview);
             t.putLongArray("PublicationKeys",array(publicationKeys));
             t.putLongArray("DirtyColumns",array(dirtyColumns));t.putBoolean("LocalPublication",localPublication);
-            t.put("Heights",heightTags(heights));t.put("NextHeights",heightTags(nextHeights));
-            t.put("Lower",heightTags(lower));t.put("Upper",heightTags(upper));
             var bs=new ListTag();for(var r:buildings){var a=new CompoundTag();a.putIntArray("Bounds",new int[]{r.x1,r.z1,r.x2,r.z2});bs.add(a);}t.put("Buildings",bs);
             t.putInt("Phase",phase);t.putInt("MinX",minX);t.putInt("MinZ",minZ);t.putInt("MaxX",maxX);t.putInt("MaxZ",maxZ);t.putInt("Representative",representative);t.putInt("WaterCursor",waterCursor);t.putInt("PlanCursor",planCursor);t.putString("Status",status);
             var rs=new ListTag();for(var r:footprints){var a=new CompoundTag();a.putIntArray("Bounds",new int[]{r.x1,r.z1,r.x2,r.z2,r.margin});rs.add(a);}t.put("Footprints",rs);
-            t.put("Anchors",planes(anchors));t.put("Goals",planes(goals));t.putLongArray("Mask",array(mask));t.putLongArray("Outside",array(outside));t.putLongArray("Wet",array(wet));t.putLongArray("OpenWater",array(openWater));t.putLongArray("Planned",array(planned));t.putLongArray("Queue",array(queue));
+            t.putLongArray("Mask",array(mask));t.putLongArray("Outside",array(outside));t.putLongArray("Wet",array(wet));t.putLongArray("OpenWater",array(openWater));t.putLongArray("Planned",array(planned));t.putLongArray("Queue",array(queue));
             t.putLongArray("Seams",array(seams));t.putLongArray("SeenSeams",array(seenSeams));t.putLong("BestSeam",bestSeam);t.putInt("BestDistance",bestDistance);
             t.putLongArray("Deferred",array(deferred));
             var stairTags=new ListTag();stairs.forEach((k,d)->{var a=new CompoundTag();a.putLong("Column",k);a.putString("Facing",d.getName());stairTags.add(a);});t.put("Stairs",stairTags);
-            var passageTags=new ListTag();passageGroups.forEach((k,g)->{var a=new CompoundTag();a.putLong("Column",k);a.putLong("Group",g);passageTags.add(a);});t.put("PassageGroups",passageTags);
             var errors=new CompoundTag();skipped.forEach(errors::putInt);t.put("Skipped",errors);return t;
         }
         public void load(CompoundTag t){
+            wallGround=null;
             // Older snapshots may have acknowledged a building without capturing its anchors.
             constraintSignature=t.contains("ConstraintSignature")?t.getLong("ConstraintSignature"):Long.MIN_VALUE;
             heightVersion=t.contains("HeightVersion")?t.getInt("HeightVersion"):1;readPlanes(t.getList("AnchorRadii",10),anchorRadii);readPlanes(t.getList("Baselines",10),baselines);
@@ -165,18 +189,23 @@ public final class PublicGroundService {
             var stairTags=t.getList("Stairs",10);for(int i=0;i<stairTags.size();i++){var a=stairTags.getCompound(i);var d=Direction.byName(a.getString("Facing"));if(d!=null)stairs.put(a.getLong("Column"),d);}
             passageGroups.clear();var passageTags=t.getList("PassageGroups",10);for(int i=0;i<passageTags.size();i++){var a=passageTags.getCompound(i);passageGroups.put(a.getLong("Column"),a.getLong("Group"));}
         }
-        private static ListTag planes(Map<Long,Integer> values){var list=new ListTag();values.forEach((k,y)->{var a=new CompoundTag();a.putLong("Column",k);a.putInt("Y",y);list.add(a);});return list;}
-        private static ListTag heightTags(Map<Long,Double> values){var list=new ListTag();values.forEach((k,y)->{var a=new CompoundTag();a.putLong("Column",k);a.putDouble("Y",y);list.add(a);});return list;}
         private static void readHeights(ListTag list,Map<Long,Double> out){for(int i=0;i<list.size();i++){var a=list.getCompound(i);out.put(a.getLong("Column"),a.getDouble("Y"));}}
         private static void readPlanes(ListTag list,Map<Long,Integer> out){for(int i=0;i<list.size();i++){var a=list.getCompound(i);out.put(a.getLong("Column"),a.getInt("Y"));}}
         private static long[] array(Collection<Long> values){return values.stream().mapToLong(Long::longValue).toArray();}
         private static void readSet(CompoundTag t,String name,Set<Long> out){for(long k:t.getLongArray(name))out.add(k);}
     }
-    private static long key(int x,int z){return new BlockPos(x,0,z).asLong();}
+    private static long key(int x,int z){return BlockPos.asLong(x,0,z);}
     private static boolean bounds(State w,int x,int z){return x>=w.minX && x<=w.maxX && z>=w.minZ && z<=w.maxZ;}
-    private static long constraintSignature(SettlementRecord s){
+    static long constraintSignature(SettlementRecord s){
         long h=Objects.hash(s.corePosition(),TerrainConfig.PUBLIC_CHECKPOINT_WEIGHT.get(),TerrainConfig.PUBLIC_ROAD_WEIGHT.get(),TerrainConfig.PUBLIC_GRADE_RUN.get(),TerrainConfig.PUBLIC_CLIFF_RISE.get(),TerrainConfig.PUBLIC_MARGIN.get(),TerrainConfig.PUBLIC_GAP.get(),TerrainConfig.PUBLIC_EDGE_DROP.get());for(var b:s.buildings())if(b.active() && !b.demolitionQueued())h=31*h+Objects.hash(b.id(),b.minCorner(),b.maxCorner(),regionSignature(b.region()),siteSignature(b.productionSite()));
         for(var b:s.formalBlueprints())if(!b.cancellationQueued()){var t=BlueprintTemplates.create(b);h=31*h+Objects.hash(b.id(),t.minCorner(),t.maxCorner(),regionSignature(b.region()),siteSignature(b.productionSite()));}
+        for(var b:s.buildings())if(b.active()&&!b.demolitionQueued()&&com.hkin.exiledsettlement.fortification.FortificationService.type(b.type()))
+            h=31*h+Objects.hash(com.hkin.exiledsettlement.fortification.FortificationGroundContract.VERSION,com.hkin.exiledsettlement.fortification.FortificationGroundContract.feet(BlueprintTemplates.createForBuilding(b)));
+        for(var b:s.formalBlueprints())if(!b.cancellationQueued()&&com.hkin.exiledsettlement.fortification.FortificationService.type(b.type()))
+            h=31*h+Objects.hash(com.hkin.exiledsettlement.fortification.FortificationGroundContract.VERSION,com.hkin.exiledsettlement.fortification.FortificationGroundContract.feet(BlueprintTemplates.create(b)));
+        var landings=BridgeRoadConnections.landings(s);
+        if(!landings.isEmpty())h=31*h+BridgeBankGrading.VERSION;
+        for(var landing:landings)h=31*h+landing.asLong();
         return h;
     }
     private static long signature(ServerLevel level,SettlementRecord s){
@@ -194,6 +223,11 @@ public final class PublicGroundService {
         long h=signature(level,s);
         for(var r:s.autoRoads().routes.values())h=31*h+Objects.hash(r.building,r.entrance,r.cells,r.centerline,r.suppressed,r.p0Invalidated);
         return h;
+    }
+    /** An unchanged-layout repair republishes the same solved plane, not a new survey. */
+    static void acknowledgeInstantRepair(ServerLevel level,SettlementRecord s){
+        var w=s.terrain().publicGround;
+        w.signature=signature(level,s);w.constraintSignature=constraintSignature(s);w.roadsIntegrated=true;
     }
     /** Fixed road grades constrain their surroundings; exclusive automatic roads follow the shared plane. */
     public static boolean fixedRoad(ServerLevel level,SettlementRecord s,BlockPos p){
@@ -245,11 +279,82 @@ public final class PublicGroundService {
         var t=site.template();w.buildings.add(new Rect(t.minCorner().getX(),t.minCorner().getZ(),t.maxCorner().getX(),t.maxCorner().getZ(),0));
         w.footprintColumns=null;
     }
+    private record HouseLayout(BuildingType type,int version,Direction facing) {}
+    private record HouseGround(BlockPos min,BlockPos max,int entranceY,List<BlockPos> stairs) {}
+    private static final Map<HouseLayout,HouseGround> HOUSE_GROUND=new HashMap<>();
+
+    private static boolean fixedFootprint(SettlementRecord s, BuildingRecord b){
+        return b.active() && !b.demolitionQueued() && b.region()==null && b.productionSite()==null
+                && (!b.type().isDynamicArea() || BlueprintTemplates.fixedProduction(b.type(),b.templateVersion()))
+                && !com.hkin.exiledsettlement.decoration.DecorationService.owned(s,b.id());
+    }
+
+    /** The player can survey a bridge before the first grading pass. Use
+     * the exact same fixed perimeter as that pass, without publishing it. */
+    public static Integer landingCheckpoint(SettlementRecord town, BlockPos port){
+        Integer known=checkpointAt(town,port);
+        if(known!=null || !town.terrain().enabled)return known;
+        State nearby=null;
+        for(var b:town.buildings()){
+            var min=b.minCorner();var max=b.maxCorner();
+            if(port.getX()<min.getX()-1 || port.getX()>max.getX()+1
+                    || port.getZ()<min.getZ()-1 || port.getZ()>max.getZ()+1
+                    || !fixedFootprint(town,b) || !BlueprintTemplates.hasTemplate(b))continue;
+            if(nearby==null)nearby=new State();
+            buildingCheckpoints(nearby,b);
+        }
+        return nearby==null?null:nearby.anchors.get(key(port.getX(),port.getZ()));
+    }
+
+    private static void buildingCheckpoints(State w,BuildingRecord building) {
+        if(!BlueprintTemplates.hasReviewedHouseLayout(building)){
+            checkpoints(w,BlueprintTemplates.createForBuilding(building));
+            return;
+        }
+        var key=new HouseLayout(building.type(),building.templateVersion(),building.facing());
+        var origin=building.position();
+        var shape=HOUSE_GROUND.computeIfAbsent(key,ignored->{
+            var t=BlueprintTemplates.createForBuilding(building);
+            int ground=entranceGround(t);
+            var stairs=new ArrayList<BlockPos>();
+            for(var p:t.placements())if(entranceStair(t,p,ground))stairs.add(p.position().subtract(origin));
+            return new HouseGround(t.minCorner().subtract(origin),t.maxCorner().subtract(origin),
+                    ground-origin.getY(),List.copyOf(stairs));
+        });
+        for(var stair:shape.stairs()){
+            var at=origin.offset(stair);
+            w.anchors.put(key(at.getX(),at.getZ()),at.getY());
+        }
+        outsideRing(w,origin.offset(shape.min()),origin.offset(shape.max()),origin.getY()+shape.entranceY());
+    }
+
+    private static int entranceGround(BuildingBlueprintTemplate t) {
+        return t.entrances().stream().mapToInt(e->e.position().getY()-1).min().orElse(t.anchor().getY()-1);
+    }
+
+    private static boolean entranceStair(BuildingBlueprintTemplate t,BlueprintPlacement p,int ground) {
+        return p.position().getY()<=ground && p.state().getBlock() instanceof StairBlock
+                && t.entrances().stream().anyMatch(e->e.position().distManhattan(p.position())<=8);
+    }
+
     private static void checkpoints(State w,BuildingBlueprintTemplate t){
-        var a=t.minCorner();var b=t.maxCorner();int y=t.entrances().stream().mapToInt(e->e.position().getY()-1).min().orElse(t.anchor().getY()-1);
-        for(var placement:t.placements())if(placement.state().getBlock() instanceof net.minecraft.world.level.block.StairBlock
-                && placement.position().getY()<=y && t.entrances().stream().anyMatch(e->e.position().distManhattan(placement.position())<=8))
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(t.type())){
+            if(com.hkin.exiledsettlement.fortification.FortificationGroundContract.feet(t).size()<com.hkin.exiledsettlement.fortification.FortificationService.columns(t).size())
+                skip(w,"旧城防部分构件缺少可靠墙脚基准，保留待处理");
+            for(long key:com.hkin.exiledsettlement.fortification.FortificationService.columns(t)){
+                var at=BlockPos.of(key);w.buildings.add(new Rect(at.getX(),at.getZ(),at.getX(),at.getZ(),0));
+                w.footprints.add(new Rect(at.getX(),at.getZ(),at.getX(),at.getZ(),0));
+            }
+            if(t.type()==com.hkin.exiledsettlement.building.BuildingType.CITY_GATE)
+                for(var e:t.entrances())addAnchor(w,key(e.position().getX(),e.position().getZ()),e.position().getY()-1);
+            return;
+        }
+        int y=entranceGround(t);
+        for(var placement:t.placements())if(entranceStair(t,placement,y))
             w.anchors.put(key(placement.position().getX(),placement.position().getZ()),placement.position().getY());
+        outsideRing(w,t.minCorner(),t.maxCorner(),y);
+    }
+    private static void outsideRing(State w,BlockPos a,BlockPos b,int y) {
         w.buildings.add(new Rect(a.getX(),a.getZ(),b.getX(),b.getZ(),0));
         w.footprints.add(new Rect(a.getX(),a.getZ(),b.getX(),b.getZ(),TerrainConfig.PUBLIC_MARGIN.get()));
         for(int x=a.getX()-1;x<=b.getX()+1;x++)for(int z=a.getZ()-1;z<=b.getZ()+1;z++){
@@ -259,7 +364,7 @@ public final class PublicGroundService {
     }
     private static void begin(ServerLevel level,SettlementRecord s,State w,long signature){
         w.roadPlanningRevision++;
-        w.localPublication=false;w.dirtyColumns.clear();
+        w.localPublication=false;w.dirtyColumns.clear();w.outstanding=null;
         w.constraintSignature=constraintSignature(s);
         AutoRoadPlanner.invalidateOptional(s);PublicRoadIntegration.reset(s);w.roadsIntegrated=false;w.roadCursor=0;w.integratedRoads.clear();w.roadGeneratedAnchors.clear();w.signature=signature;w.phase=1;w.cursor=0;w.waterCursor=0;w.planCursor=0;w.footprints.clear();w.anchors.clear();w.goals.clear();w.mask.clear();w.outside.clear();w.wet.clear();w.openWater.clear();w.planned.clear();w.queue.clear();w.skipped.clear();
         w.seams.clear();w.seenSeams.clear();w.stairs.clear();w.passageGroups.clear();w.bestDistance=Integer.MAX_VALUE;
@@ -268,13 +373,12 @@ public final class PublicGroundService {
         w.nearestRoad.clear();w.roadDistances.clear();w.roadHeights.clear();
         w.buildings.clear();w.nearest.clear();w.distances.clear();w.barriers.clear();w.heights.clear();w.nextHeights.clear();w.lower.clear();w.upper.clear();w.queued.clear();w.iterationKeys=List.of();w.publicationKeys=List.of();w.stableSweeps=0;w.sweepChange=0;
         var core=s.corePosition();w.footprints.add(new Rect(core.getX(),core.getZ(),core.getX(),core.getZ(),6));w.anchors.put(key(core.getX(),core.getZ()),core.getY()-1);
-        for(var b:s.buildings())if(b.active() && !b.demolitionQueued() && b.region()==null && b.productionSite()==null
-                && (!b.type().isDynamicArea() || BlueprintTemplates.fixedProduction(b.type(),b.templateVersion())) && !com.hkin.exiledsettlement.decoration.DecorationService.owned(s,b.id())) {
-            if(!BlueprintTemplates.supports(b.type())) {
+        for(var b:s.buildings())if(fixedFootprint(s,b)) {
+            if(!BlueprintTemplates.hasTemplate(b)) {
                 w.footprints.add(new Rect(b.minCorner().getX(),b.minCorner().getZ(),b.maxCorner().getX(),b.maxCorner().getZ(),TerrainConfig.PUBLIC_MARGIN.get()));
                 continue;
             }
-            checkpoints(w,BlueprintTemplates.createForBuilding(b));
+            buildingCheckpoints(w,b);
         }
         for(var b:s.blueprints())if(b.terrainProject()==null && !b.cancellationQueued() && b.region()==null && b.productionSite()==null
                 && (!b.type().isDynamicArea() || BlueprintTemplates.fixedProduction(b.type(),b.templateVersion())) && !com.hkin.exiledsettlement.decoration.DecorationService.owned(s,b.id()))checkpoints(w,BlueprintTemplates.create(b));
@@ -285,8 +389,18 @@ public final class PublicGroundService {
         for(var b:s.buildings())if(b.active() && !b.demolitionQueued() && b.productionSite()!=null && seenSites.add(b.productionSite()))siteCheckpoints(w,b.productionSite());
         for(var b:s.formalBlueprints())if(!b.cancellationQueued() && b.productionSite()!=null && seenSites.add(b.productionSite()))siteCheckpoints(w,b.productionSite());
         for(var r:s.autoRoads().routes.values())if(!r.suppressed && !r.p0Invalidated)for(var p:r.cells)w.footprints.add(new Rect(p.getX(),p.getZ(),p.getX(),p.getZ(),4));
+        // Both banks influence the public grade even before the road
+        // search finishes. Do not draw a footprint between the two ends.
+        for(var p:BridgeRoadConnections.landings(s))if(s.contains(p))
+            w.footprints.add(new Rect(p.getX(),p.getZ(),p.getX(),p.getZ(),4));
         // Widen surveyed shoulders without changing exact protected workplace membership.
         for(var b:w.buildings)w.footprints.add(new Rect(b.x1,b.z1,b.x2,b.z2,TerrainConfig.PUBLIC_MARGIN.get()));
+        w.wallGround=com.hkin.exiledsettlement.fortification.FortificationGroundContract.around(s);
+        for(var route:s.autoRoads().routes.values())if(!route.manualBridge&&!AutoRoadService.fixedConstructionGrade(s,route)&&!route.suppressed
+                &&route.cells.stream().anyMatch(p->{var y=w.wallGround.get(key(p.getX(),p.getZ()));return y!=null&&y!=p.getY();})){
+            route.p0Invalidated=true;route.reviewAfter=0;route.status="旧路基会埋住城墙，保留实际方块与付费记录，等待按墙脚重新接路";
+        }
+        for(long k:w.wallGround.keySet()){var p=BlockPos.of(k);w.footprints.add(new Rect(p.getX(),p.getZ(),p.getX(),p.getZ(),0));}
         w.minX=w.footprints.stream().mapToInt(r->r.x1-r.margin).min().orElse(core.getX())-1;w.maxX=w.footprints.stream().mapToInt(r->r.x2+r.margin).max().orElse(core.getX())+1;
         w.minZ=w.footprints.stream().mapToInt(r->r.z1-r.margin).min().orElse(core.getZ())-1;w.maxZ=w.footprints.stream().mapToInt(r->r.z2+r.margin).max().orElse(core.getZ())+1;
         for(var p:RoadSpaceData.get(level).decorationPositions())if(bounds(w,p.getX(),p.getZ()) && level.hasChunkAt(p)
@@ -309,11 +423,28 @@ public final class PublicGroundService {
         pinConstructionGrades(s,w);
         for(var project:s.terrain().projects.values())if(project.escapeFor!=null && !project.cancelled)
             for(var p:project.accessSurfaces)w.anchors.put(key(p.getX(),p.getZ()),p.getY());
+        var wallGrades=new HashMap<>(w.wallGround);
+        for(var e:w.wallGround.entrySet()){
+            var p=BlockPos.of(e.getKey()).atY(e.getValue());
+            if(InstantTerrainService.reserved(s,p)){wallGrades.remove(e.getKey());skip(w,"墙脚过渡与已登记设施冲突，保留设施");continue;}
+            var road=RoadSpaceData.get(level).columnHeight(p);
+            if(road!=null && road!=p.getY() && fixedRoad(level,s,p.atY(road))){wallGrades.remove(e.getKey());skip(w,"墙脚与固定道路高度冲突，需调整连接");continue;}
+            w.anchors.put(e.getKey(),e.getValue());w.barriers.remove(e.getKey());
+            if(w.roadHeights.containsKey(e.getKey()))w.roadHeights.put(e.getKey(),(double)e.getValue());
+        }
+        w.wallGround=Map.copyOf(wallGrades);
         w.representative=core.getY()-1;w.status="正在固定建筑外圈一格检查点并识别内部空地";
     }
     static void pinConstructionGrades(SettlementRecord s,State w){
         for(var r:s.autoRoads().routes.values())if(AutoRoadService.fixedConstructionGrade(s,r))for(var p:r.cells){
             long k=key(p.getX(),p.getZ());w.anchors.putIfAbsent(k,p.getY());w.roadHeights.put(k,(double)p.getY());
+        }
+        for(var p:BridgeRoadConnections.landings(s)){
+            long k=key(p.getX(),p.getZ());
+            if(bounds(w,p.getX(),p.getZ()) && s.contains(p) && !BridgeService.column(s,p)){
+                var pinned=w.anchors.putIfAbsent(k,p.getY());
+                if(pinned==null || pinned==p.getY())w.roadHeights.put(k,(double)p.getY());
+            }
         }
     }
     public static boolean planningTickDue(long tick,int phase){
@@ -321,7 +452,7 @@ public final class PublicGroundService {
     }
     private static boolean migrate(SettlementRecord s,State w){
         int migrated=0;
-        for(var project:s.terrain().projects.values())if(!project.cancelled && (project.publicGround && project.publicGroundVersion<HEIGHT_VERSION
+        for(var project:s.terrain().migrationCandidates())if(!project.cancelled && (project.publicGround && project.publicGroundVersion<HEIGHT_VERSION
                 || !project.road && !project.explicit && (project.layoutVersion>0 || project.name.startsWith("修整 · ")) && project.layoutVersion<TerrainService.LAYOUT_VERSION
                     && project.dependencies.stream().noneMatch(id->{var b=s.blueprint(id);return b!=null && !b.cancellationQueued() && b.terrainProject()==null;}))){
             project.heightSuperseded=true;project.cancelled=true;s.terrain().index(project);
@@ -338,7 +469,6 @@ public final class PublicGroundService {
         if(!s.active() || s.community().evacuation || !level.hasChunkAt(s.corePosition()))return;
         if(InstantTerrainService.enabled(level,s)){
             InstantTerrainService.tick(level,s);
-            com.hkin.exiledsettlement.debug.TerrainEvolveDebugService.tick(level,s,System.nanoTime()+16_000_000L);
             return;
         }
         int evolve=com.hkin.exiledsettlement.debug.TerrainEvolveDebugService.multiplier(level,s);
@@ -358,6 +488,21 @@ public final class PublicGroundService {
             for(int z=(w.minZ-8)>>4;z<=(w.maxZ+8)>>4;z++)level.getChunk(x,z);
         w.deadline=Long.MAX_VALUE;
         while(w.phase!=5 || !w.roadsIntegrated)advancePlanning(level,s,Long.MAX_VALUE);
+    }
+    /** Resumable equivalent of the instant solver; unknown chunks remain deferred. */
+    static void beginInstantBatch(ServerLevel level,SettlementRecord s){
+        s.terrain().publicGround.heightVersion=HEIGHT_VERSION;
+        begin(level,s,s.terrain().publicGround,signature(level,s));
+    }
+    static boolean advanceInstantBatch(ServerLevel level,SettlementRecord s,long deadline){
+        var w=s.terrain().publicGround;w.deadline=deadline;w.instantSampling=false;
+        try {
+            while(w.phase!=5 || !w.roadsIntegrated){
+                if(System.nanoTime()>=deadline)return false;
+                advancePlanning(level,s,deadline);
+            }
+            return true;
+        }finally{w.deadline=Long.MAX_VALUE;}
     }
     private static void planTick(ServerLevel level,SettlementRecord s,int multiplier,long deadline){
         int slices = (Math.floorMod(level.getDayTime(),24000L) >= 13000 ? TerrainConfig.NIGHT_PLANNING_SLICES.get() : 4)*multiplier;
@@ -379,12 +524,16 @@ public final class PublicGroundService {
     }
     private static void advancePlanning(ServerLevel level,SettlementRecord s,long deadline){
         var w=s.terrain().publicGround;long now=level.getGameTime();
-        if(w.phase==0){if(now<w.nextReview)return;long hash=signature(level,s);
+        if(w.phase==0){
+            if(committed(w) && (w.outstanding==null || !w.outstanding.isEmpty() || !w.unseen.isEmpty())){
+                if(!reconcile(level,s,w))return;
+            }
+            if(now<w.nextReview)return;long hash=signature(level,s);
             if(hash==w.signature && w.constraintSignature==constraintSignature(s) && w.roadsIntegrated && !w.goals.isEmpty()
-                    && w.deferred.stream().noneMatch(k->level.hasChunkAt(BlockPos.of(k)))){
+                    && w.deferred.stream().noneMatch(k->observable(level,BlockPos.of(k)))){
                 // Geometry signatures do not describe current blocks. Recheck the committed
                 // plane in bounded publication slices, without letting a new pothole lower it.
-                w.phase=5;w.planCursor=0;w.localPublication=!w.dirtyColumns.isEmpty();
+                w.phase=5;w.planCursor=0;w.outstanding=null;w.localPublication=!w.dirtyColumns.isEmpty();
                 w.publicationKeys=w.localPublication?List.copyOf(w.dirtyColumns):List.of();w.dirtyColumns.clear();
                 if(!w.localPublication)w.planned.clear();w.skipped.clear();
                 w.status=w.localPublication?"正在复查局部地形变化":"正在复查既定公共地坪的实际缺口";
@@ -516,6 +665,7 @@ public final class PublicGroundService {
         if(p.getX()==s.corePosition().getX() && p.getZ()==s.corePosition().getZ())return "聚落核心";
         for(var b:s.buildings())if(b.active() && b.containsColumn(p))return "建筑、生产区域或水景";
         for(var b:s.formalBlueprints())if(!b.cancellationQueued() && b.containsColumn(p))return "建筑预留";
+        if(FishingGround.inUse(level,s,p) && !roadColumn(level,s,p))return "保留渔屋水面与作业岸线";
         return "";
     }
     private static void skip(State w,String reason){w.skipped.merge(reason,1,Integer::sum);}
@@ -598,7 +748,7 @@ public final class PublicGroundService {
                 var pending=BlockPos.of(k);w.cursor=((long)pending.getZ()-w.minZ)*((long)w.maxX-w.minX+1)+pending.getX()-w.minX;return;
             }
             var column=BlockPos.of(k);int x=column.getX(),z=column.getZ();
-            if(!level.hasChunkAt(new BlockPos(x,0,z))){w.deferred.add(k);continue;}
+            if(!observable(level,column)){w.deferred.add(k);continue;}
             var p=new BlockPos(x,w.representative,z);String reason=excluded(level,s,p);if(!reason.isEmpty() && !(x==s.corePosition().getX() && z==s.corePosition().getZ())){skip(w,reason);continue;}
             if(w.openWater.contains(k)){skip(w,"保留贯穿水体");continue;}
             var local=localHeight(level,s,x,z,samples);if(local==null)local=w.anchors.get(k);if(local==null && w.roadHeights.containsKey(k))local=(int)Math.floor(w.roadHeights.get(k)+.5);
@@ -654,20 +804,34 @@ public final class PublicGroundService {
     }
     static void startEnvelopes(State w){
         w.phase=11;w.planCursor=0;w.lower.clear();w.upper.clear();w.queue.clear();w.queued.clear();
-        w.anchors.forEach((k,y)->{if(w.goals.containsKey(k)){w.lower.put(k,(double)y);w.upper.put(k,(double)y);w.queue.add(k);w.queued.add(k);}});
+        w.anchors.forEach((k,y)->{if(w.goals.containsKey(k)){w.lower.put(k.longValue(), (double)y);w.upper.put(k.longValue(), (double)y);w.queue.add(k);w.queued.add(k);}});
     }
     /** Feasible slope envelopes. Conflicting fixed levels form a retaining boundary,
      * rather than silently forcing a cliff inside the supposedly smooth region. */
     static void envelopes(State w){
         double rise=1D/TerrainConfig.PUBLIC_GRADE_RUN.get();
         for(int budget=0;budget<512 && !w.queue.isEmpty() && w.timeFor(budget);budget++){
-            long k=w.queue.removeFirst();w.queued.remove(k);var p=BlockPos.of(k);
-            for(var d:Direction.Plane.HORIZONTAL){long n=p.relative(d).asLong();if(!w.goals.containsKey(n) || blocked(w,k,d))continue;
-                double low=Math.max(w.lower.getOrDefault(n,Double.NEGATIVE_INFINITY),w.lower.get(k)-rise);
-                double high=Math.min(w.upper.getOrDefault(n,Double.POSITIVE_INFINITY),w.upper.get(k)+rise);
-                if(low>high+1e-7){block(w,k,d);startEnvelopes(w);return;}
-                if(low>w.lower.getOrDefault(n,Double.NEGATIVE_INFINITY)+1e-7 || high<w.upper.getOrDefault(n,Double.POSITIVE_INFINITY)-1e-7){
-                    w.lower.put(n,low);w.upper.put(n,high);if(w.queued.add(n))w.queue.add(n);
+            long k = w.queue.removeFirst();
+            w.queued.remove(k);
+            double fromLow = w.lower.get(k) - rise;
+            double fromHigh = w.upper.get(k) + rise;
+            int barriers = w.barriers.getOrDefault(k, 0);
+            for (var d : Direction.Plane.HORIZONTAL) {
+                long n = BlockPos.offset(k, d);
+                if ((barriers & bit(d)) != 0 || !w.goals.containsKey(n)) continue;
+                double previousLow = w.lower.getOrDefault(n, Double.NEGATIVE_INFINITY);
+                double previousHigh = w.upper.getOrDefault(n, Double.POSITIVE_INFINITY);
+                double low = Math.max(previousLow, fromLow);
+                double high = Math.min(previousHigh, fromHigh);
+                if (low > high + 1e-7) {
+                    block(w, k, d);
+                    startEnvelopes(w);
+                    return;
+                }
+                if (low > previousLow + 1e-7 || high < previousHigh - 1e-7) {
+                    w.lower.put(n, low);
+                    w.upper.put(n, high);
+                    if (w.queued.add(n)) w.queue.add(n);
                 }
             }
         }
@@ -742,6 +906,7 @@ public final class PublicGroundService {
         // Road integration can update its own rows, but must not acknowledge buildings
         // added/cancelled since begin(). Finish this bounded pass, then recapture them.
         if(w.constraintSignature!=constraintSignature(s))w.releasedConstraintReview=true;
+        BridgeBankGrading.join(s,w);
         w.roadsIntegrated=true;w.signature=signature(level,s);startSources(w);
         w.status="通路横坡与台阶已核对，正在将周边地面接入同一高度方案";
     }
@@ -757,17 +922,15 @@ public final class PublicGroundService {
     public static boolean publishRoadColumn(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos at,OptionalWorkBudget capacity){
         var w=s.terrain().publicGround;
         if(route.p0Invalidated || !AutoRoadService.earthworkPlanningReady(s,route) || BridgeService.column(s,at))return false;
-        var proposed=w.goals.get(key(at.getX(),at.getZ()));
-        boolean publishing=w.roadsIntegrated && (w.phase==0 || w.phase==5) && proposed!=null && proposed==at.getY();
+        boolean publishing=committedRoad(s,at);
         try(var scope=RoadEarthworkService.planningScope(s,publishing)){if(!RoadEarthworkService.plannable(level,s,at))return false;}
         var y=targetAt(s,at);if(s.terrain().enabled && !s.terrain().publicPaused && y!=null && y!=at.getY() && !publishing){route.reviewAfter=0;route.status="等待公共通路高程联合复查";return false;}
-        var desired=RoadEarthworkService.surfaceTarget(level,s,route,at);
         // Paid paving needs only its headroom repaired. Do not rebuild its
         // supports or retire an unrelated shared earthwork column.
         var clearance=roadClearanceSteps(level,s,route,at);
         if(clearance!=null && !clearance.isEmpty()){
             if(!roadClearanceConflict(level,s,route,clearance).isEmpty())return false;
-            if(!capacity.fits(clearance,null)){route.status=capacity.status();return false;}
+            if(!capacity.column(level.getGameTime(),route,at,clearance)){route.status=capacity.status();return false;}
             AdaptiveRoadService.releaseCompletedRoadTargets(s,clearance);
             var project=ProductionRegionService.publish(level,s,route.id,"道路四格净空修复",at,clearance);
             if(project!=null){project.publicGround=true;project.road=true;project.explicit=false;project.groundSurfaces.add(at);s.terrain().index(project);}
@@ -776,10 +939,10 @@ public final class PublicGroundService {
             capacity.reserve(clearance,null);return true;
         }
         // Fixed/manual/player surfaces keep their actual material and geometry.
-        if(desired==null)return RoadEarthworkService.surfaceReady(level,s,route,at) && capacity.admitPaving(route,at);
+        var desired=RoadEarthworkService.surfaceTarget(level,s,route,at);
+        if(desired==null)return RoadEarthworkService.surfaceReady(level,s,route,at);
         var steps=column(level,s,w,at,desired,true);if(steps==null)return false;
-        var paving=AutoRoadService.laidCell(level,s,route,at)?null:at;
-        if(!route.manualBridge && !capacity.fits(steps,paving)){route.status=capacity.status();return false;}
+        if(!route.manualBridge && !capacity.column(level.getGameTime(),route,at,steps)){route.status=capacity.status();return false;}
         retireRoadColumn(s,at,desired);
         retireOldColumn(s,at);
         var project=ProductionRegionService.publish(level,s,route.id,"公共地面与通路挖填",at,steps);
@@ -788,53 +951,157 @@ public final class PublicGroundService {
         for(var step:steps){var owner=s.terrain().projects.get(s.terrain().cells.get(step.position()));
             if(owner!=null && !owner.cancelled){owner.dependencies.add(route.id);owner.road=true;
                 if(AutoRoadService.required(s,route))owner.dependencies.add(route.building);}}
-        if(!route.manualBridge){capacity.reserve(steps,paving);capacity.admitPaving(route,at);}
+        if(!route.manualBridge)capacity.reserve(steps,null);
         return true;
     }
-    public static Integer targetAt(SettlementRecord s,BlockPos p){
-        var fixed=AutoRoadService.fixedConstructionSurface(s,p);if(fixed!=null)return fixed.getY();
+    /** A retired or still-installed plane records the OLD work.
+     * Once a joint solve and the live corridor agree on a replacement,
+     * discovery, publication and repair must all target that same plane.
+     * Keep fixed obstacles and the ordinary permission checks intact. */
+    public static boolean committedRoad(SettlementRecord s,BlockPos p){
         var w=s.terrain().publicGround;
-        var committed=s.terrain().publicPlane(p);if(committed!=null)return committed.getY();
-        if(w.heightVersion==HEIGHT_VERSION && (w.phase==5 || w.phase==0))return w.goals.get(key(p.getX(),p.getZ()));
+        if(!s.terrain().enabled || s.terrain().publicPaused || !w.roadsIntegrated
+                || w.heightVersion!=HEIGHT_VERSION || w.phase!=0 && w.phase!=5)return false;
+        long k=key(p.getX(),p.getZ());
+        if(!w.integratedRoads.contains(k) || !Objects.equals(w.goals.get(k),p.getY()))return false;
+        boolean used=false;
+        for(var route:s.autoRoads().routes.values()){
+            if(route.suppressed || route.p0Invalidated)continue;
+            var at=route.cellInColumn(p);
+            if(at==null)continue;
+            if(!at.equals(p))return false;
+            used=true;
+        }
+        return used;
+    }
+    public static Integer targetAt(SettlementRecord s,BlockPos p){
+        var fixed=AutoRoadService.fixedConstructionSurface(s,p);if(fixed!=null)return wallGrade(s,p,fixed.getY());
+        var w=s.terrain().publicGround;
+        var committed=s.terrain().roadPlane(s,p);
+        if(committed!=null){
+            var goal=w.goals.get(key(p.getX(),p.getZ()));
+            if(goal!=null && goal!=committed.getY() && committedRoad(s,p.atY(goal)))return wallGrade(s,p,goal);
+            return wallGrade(s,p,committed.getY());
+        }
+        if(w.heightVersion==HEIGHT_VERSION && (w.phase==5 || w.phase==0))return wallGrade(s,p,w.goals.get(key(p.getX(),p.getZ())));
         // Solving a future revision must not invalidate the currently published
         // physical columns and connected roads before replacement publication.
         return null;
     }
     /** Mathematical alternatives use the future grade without authorizing construction on it. */
     public static Integer planningTargetAt(SettlementRecord s,BlockPos p){
-        var fixed=AutoRoadService.fixedConstructionSurface(s,p);if(fixed!=null)return fixed.getY();
+        var fixed=AutoRoadService.fixedConstructionSurface(s,p);if(fixed!=null)return wallGrade(s,p,fixed.getY());
         var w=s.terrain().publicGround;
         return w.heightVersion==HEIGHT_VERSION && (w.phase==0 || w.phase==5 || w.phase==14)
-                ?w.goals.get(key(p.getX(),p.getZ())):targetAt(s,p);
+                ?wallGrade(s,p,w.goals.get(key(p.getX(),p.getZ()))):targetAt(s,p);
+    }
+    private static Integer wallGrade(SettlementRecord s,BlockPos p,Integer y){
+        var limit=wallTargetAt(s,p);
+        if(limit==null)return y;
+        return limit;
+    }
+    /** Hard wall-foot constraint shared by road search and actual road earthwork. */
+    public static Integer wallTargetAt(SettlementRecord s,BlockPos p){
+        var w=s.terrain().publicGround;if(w.wallGround==null)w.wallGround=com.hkin.exiledsettlement.fortification.FortificationGroundContract.around(s);
+        return w.wallGround.get(key(p.getX(),p.getZ()));
+    }
+    private record Obligation(UUID project, BlockPos surface) { }
+    private static boolean committed(State w){
+        return w.heightVersion==HEIGHT_VERSION && w.roadsIntegrated && (w.phase==0 || w.phase==5);
+    }
+    /** Public smoothing is an intention. Fixed structures, access roads
+     * and work owned by others still have their own reservations. */
+    public static boolean acceptsPersonalStep(ServerLevel level,SettlementRecord s,BlockPos at){
+        var y=targetAt(s,at);
+        if(y==null || at.getY()<=y)return true;
+        if(!s.autonomous() || !observable(level,at) || !excluded(level,s,at).isEmpty() || roadColumn(level,s,at)
+                || checkpointAt(s,at)!=null)return false;
+        for(var p:s.terrain().projectsInColumn(at))
+            if(!p.cancelled && !p.completed && !p.heightSuperseded && !TerrainChildLifecycle.plannedByTown(s,p))
+                return false;
+        return true;
+    }
+    public static void personalStepPlaced(SettlementRecord s,BlockPos at) {
+        var y=targetAt(s,at);
+        if(y==null || y>=at.getY())return;
+        s.terrain().publicGround.outstanding=null;
+        queueSurfaceReview(s,at,false);
+    }
+    // A water face has an adjacent stand with a one-cell safety margin.
+    // Never interpret absent neighbours as a clear, unused work surface.
+    private static boolean observable(ServerLevel level,BlockPos at) {
+        return level.hasChunksAt(at.offset(-2,0,-2),at.offset(2,0,2));
+    }
+    // The same target predicate governs admission, retirement and each worker action.
+    private static boolean retained(ServerLevel level,SettlementRecord s,State w,TerrainProject p,BlockPos surface){
+        // A new facility can claim an old, already funded column. Retire
+        // that optional intent through the regular refund lifecycle.
+        if(TerrainChildLifecycle.plannedByTown(s,p) && (s.terrain().lowerThanTread(level,surface)
+                || FishingGround.inUse(level,s,surface)))return false;
+        long k=key(surface.getX(),surface.getZ());
+        if(!Objects.equals(w.goals.get(k),surface.getY()))return false;
+        var cap=p.placementAt(surface);
+        var facing=w.anchors.containsKey(k)?null:w.stairs.get(k);
+        if(facing==null)return cap==null || !(cap.state().getBlock() instanceof StairBlock);
+        return cap!=null && TerrainService.satisfied(cap.state(),
+                Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,facing));
+    }
+    /** Retire withdrawn work BEFORE measuring available capacity, including columns
+     * missing from the new publication list. Unobserved columns retain their claims. */
+    private static boolean reconcile(ServerLevel level,SettlementRecord s,State w){
+        if(!committed(w))return false;
+        if(w.outstanding==null){
+            w.outstanding=new ArrayDeque<>();
+            w.unseen.clear();
+            for(var p:s.terrain().unfinishedProjects())if(TerrainChildLifecycle.plannedByTown(s,p))
+                for(var at:p.groundSurfaces)w.outstanding.addLast(new Obligation(p.id,at));
+        }
+        // A bounded, rotating queue lets one unloaded area wait without
+        // pinning unrelated publication. Still recheck while at capacity:
+        // dropping superseded intent is what releases its occupied slot.
+        for(int count=Math.min(24,w.unseen.size());count>0;count--){
+            var entry=w.unseen.removeFirst();
+            if(observable(level,entry.surface()))w.outstanding.addLast(entry);
+            else w.unseen.addLast(entry);
+        }
+        for(int i=0;i<64 && !w.outstanding.isEmpty() && w.timeFor(i);i++){
+            var entry=w.outstanding.removeFirst();
+            var p=s.terrain().projects.get(entry.project());
+            var at=entry.surface();long k=key(at.getX(),at.getZ());
+            if(!TerrainChildLifecycle.plannedByTown(s,p) || !p.groundSurfaces.contains(at)
+                    || w.deferred.contains(k))continue;
+            if(!observable(level,at)){w.unseen.addLast(entry);continue;}
+            if(retained(level,s,w,p,at))continue;
+            TerrainChildLifecycle.retireSurface(s,p,at);
+            SettlementSavedData.get(level).touch();
+        }
+        if(w.outstanding.isEmpty())return true;
+        w.status="正在核对旧地坪工程，还剩 "+w.outstanding.size()+" 列";
+        w.capacityPaused=false;
+        return false;
     }
     /** Revalidate both excavation and placement, including work claimed before a revision. */
     static String workGuard(ServerLevel level,SettlementRecord s,TerrainProject project,TerrainProject.Step step){
         if(project==null || !project.publicGround || project.road || project.bridge || project.areaClearance)return "";
         var w=s.terrain().publicGround;
-        boolean publishing=w.heightVersion==HEIGHT_VERSION && w.roadsIntegrated && (w.phase==0 || w.phase==5);
+        boolean publishing=committed(w);
         if(!publishing && s.terrain().publicPlane(step.position())==null)return "CONSTRUCTION_TARGET_CHANGED";
         var at=step.position();var y=targetAt(s,at);
         if(y==null)return "CONSTRUCTION_TARGET_CHANGED";
+        // Some older carriers have no per-column surface evidence. They still
+        // cannot place soil above a frozen wall foot while a revision is pending.
+        if(step.fill() && at.getY()>y && FarmEarthworkPlan.soil(step.target())
+                && w.wallGround.containsKey(key(at.getX(),at.getZ())))return "CONSTRUCTION_TARGET_CHANGED";
+        if(!observable(level,at))return "BLUEPRINT_AREA_NOT_LOADED";
         if(!excluded(level,s,at).isEmpty())return "PROTECTED_AREA";
         if(step.fill() && step.target().getBlock() instanceof WallBlock
                 && !PublicEdgeSafety.needed(level,s,at.below()))return "CONSTRUCTION_TARGET_CHANGED";
         for(var surface:project.groundSurfaces)if(surface.getX()==at.getX() && surface.getZ()==at.getZ() && surface.getY()!=y)return "CONSTRUCTION_TARGET_CHANGED";
-        // A completed mathematical plan can withdraw or turn a stair without changing
-        // its elevation. Stop stale actions before replacement publication reaches this
-        // column; retain the order and paid evidence for the normal bounded transfer.
-        // During an unfinished solve the frozen physical column remains authoritative.
-        if(publishing)for(var surface:project.groundSurfaces)if(surface.getX()==at.getX() && surface.getZ()==at.getZ()){
-            long column=key(at.getX(),at.getZ());var revisedY=w.goals.get(column);
-            if(revisedY==null || revisedY!=surface.getY())return "CONSTRUCTION_TARGET_CHANGED";
-            var cap=project.template().placementAt(surface);
-            var facing=w.anchors.containsKey(column)?null:w.stairs.get(column);
-            if(facing!=null || cap!=null && cap.state().getBlock() instanceof StairBlock){
-                var desired=facing==null?Blocks.DIRT.defaultBlockState():Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,facing);
-                if(cap==null || !TerrainService.satisfied(cap.state(),desired))return "CONSTRUCTION_TARGET_CHANGED";
-            }
-        }
+        if(publishing)for(var surface:project.groundSurfaces)
+            if(surface.getX()==at.getX() && surface.getZ()==at.getZ() && !retained(level,s,w,project,surface))
+                return "CONSTRUCTION_TARGET_CHANGED";
         // A material replacement may have a paired dig; a pure clearance may never remove support.
-        var finalGoal=project.template().placementAt(at);
+        var finalGoal=project.placementAt(at);
         if(!step.fill() && at.getY()<=y && (finalGoal==null || finalGoal.state().isAir()))return "CONSTRUCTION_TARGET_CHANGED";
         return "";
     }
@@ -889,12 +1156,15 @@ public final class PublicGroundService {
     static void passages(SettlementRecord s,State w){
         if(PublicPassages.advance(w)){
             w.roadPlanningRevision++;
-            w.phase=5;w.planCursor=0;w.publicationKeys=List.of();
+            w.phase=5;w.planCursor=0;w.publicationKeys=List.of();w.outstanding=null;
+            if(!s.terrain().playerBridges().isEmpty())
+                w.publicationKeys=BridgeBankGrading.publishOrder(s,w.publicationKeys());
             w.status="公共通路已按三格净宽及分段平台规划，正在发布挖填工程";
         }
     }
     private static boolean natural(BlockState state){return TerrainService.natural(state) && !(state.getBlock() instanceof CropBlock) && !(state.getBlock() instanceof StemBlock) && !(state.getBlock() instanceof AttachedStemBlock) && !state.is(Blocks.FARMLAND);}
     private static void build(ServerLevel level,SettlementRecord s,State w){
+        if(!reconcile(level,s,w))return;
         var entries=w.publicationKeys();var capacity=OptionalWorkBudget.snapshot(s);
         w.capacityPaused=false;
         // Let released quota accumulate for an actual paid-road obstruction.
@@ -902,7 +1172,7 @@ public final class PublicGroundService {
         // reserve admission or block optional publication.
         if(unpublishedRoadClearance(level,s)){w.capacityPaused=true;w.status="优先发布已铺道路四格净空修复；现有工程继续施工";return;}
         for(int budget=0;budget<TerrainConfig.PUBLIC_PUBLISH_COLUMNS.get() && w.planCursor<entries.size() && w.timeFor(budget);budget++){
-            long key=entries.get(w.planCursor);var at=BlockPos.of(key).atY(w.goals.get(key));if(!level.hasChunkAt(at)){w.planCursor++;w.deferred.add(key);skip(w,"局部等待加载");continue;}
+            long key=entries.get(w.planCursor);var at=BlockPos.of(key).atY(w.goals.get(key));if(!observable(level,at)){w.planCursor++;w.deferred.add(key);skip(w,"局部等待加载");continue;}
             String reason=excluded(level,s,at);if(!reason.isEmpty()){w.planCursor++;skip(w,reason);continue;}
             if(roadColumn(level,s,at)){
                 var route=s.autoRoads().routes.values().stream().filter(r->!r.suppressed && !r.p0Invalidated && r.cellInColumn(at)!=null).findFirst().orElse(null);
@@ -913,6 +1183,7 @@ public final class PublicGroundService {
                 w.planCursor++;
                 continue;
             }
+            if(s.terrain().lowerThanTread(level,at)){w.planCursor++;skip(w,"保留居民退路");continue;}
             var steps=column(level,s,w,at,null,false);if(steps==null){w.planCursor++;continue;}
             if(!capacity.fits(steps,null)){w.capacityPaused=true;w.status=capacity.status();return;}
             retireOldColumn(s,at);
@@ -930,26 +1201,33 @@ public final class PublicGroundService {
             w.phase=0;w.nextReview=w.dirtyColumns.isEmpty() && !w.releasedConstraintReview?level.getGameTime()+1200:0;w.localPublication=false;
             if(w.releasedConstraintReview){w.signature=Long.MIN_VALUE;w.releasedConstraintReview=false;}
             w.status="公共空地规划已发布：目标 "+w.goals.size()+"列；无高度来源待定 "+Math.max(0,w.baselines.size()-w.goals.size())+"列；保留外部水体 "+w.openWater.size()+"列；实际地面需扫描复核";
+            if(w.skipped.keySet().stream().anyMatch(x->x.startsWith("旧城防")))w.status+="；部分旧城防缺少可靠墙脚基准，保留待处理";
         }
     }
     private static List<TerrainProject.Step> roadClearanceSteps(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos at){
-        if(!AutoRoadService.laidCell(level,s,route,at) || !RoadEarthworkService.permitted(level,s,at))return null;
+        if (!level.hasChunkAt(at)) return null;
         var steps=new ArrayList<TerrainProject.Step>();
-        for(int h=RoadEarthworkService.ROAD_CLEARANCE_HEIGHT;h>=1;h--){var p=at.above(h);if(!level.hasChunkAt(p))return null;
+        for(int h=RoadEarthworkService.ROAD_CLEARANCE_HEIGHT;h>=1;h--){var p=at.above(h);
             var state=level.getBlockState(p);if(state.isAir())continue;
-            if(!state.getFluidState().isEmpty() || (!natural(state) && !com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p) && !RoadEarthworkService.ownedPublicObstacle(level,s,p)) || state.hasBlockEntity()
+            if (steps.isEmpty() && (!AutoRoadService.pavementIntact(level,s,route,at)
+                    || !RoadEarthworkService.permitted(level,s,at))) return null;
+            if(!state.getFluidState().isEmpty() || (!natural(state) && !RoadEarthworkService.undergrowth(state) && !com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p) && !RoadEarthworkService.ownedPublicObstacle(level,s,p)) || state.hasBlockEntity()
                     || (s.terrain().supersededChanged(p,state) && !natural(state)) || s.terrain().suppressed.contains(p.asLong()))return null;
             steps.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),state));}
         return steps;
     }
     private static boolean unpublishedRoadClearance(ServerLevel level,SettlementRecord s){
         if(!AutoRoadService.allowed(s))return false;
-        for(var route:s.autoRoads().routes.values())if(!route.suppressed && !route.p0Invalidated && AutoRoadService.parentValid(level,s,route)){
+        for(var route:s.autoRoads().routes.values())if(!route.suppressed && !route.p0Invalidated){
             int budget=32;
             for(int i=route.repairs.nextSetBit(0);i>=0 && i<route.cells.size() && budget-->0;i=route.repairs.nextSetBit(i+1)){
                 var steps=roadClearanceSteps(level,s,route,route.cells.get(i));
                 if(steps==null || steps.isEmpty() || !roadClearanceConflict(level,s,route,steps).isEmpty())continue;
-                if(steps.stream().anyMatch(step->!TerrainService.pendingAt(s,step.position())))return true;
+                if (steps.stream().anyMatch(step -> !TerrainService.pendingAt(s, step.position()))) {
+                    // A route without a publishable repair needs no entrance survey.
+                    if (AutoRoadService.parentValid(level, s, route)) return true;
+                    break;
+                }
             }
         }
         return false;
@@ -970,59 +1248,123 @@ public final class PublicGroundService {
     }
     private static void retireRoadColumn(SettlementRecord s,BlockPos at,BlockState desired){
         for(var project:s.terrain().projectsInColumn(at))if(!project.cancelled && !project.bridge && !project.roadReclaim && (project.road || project.publicGround)){
-            var placements=project.template().placements().stream().filter(p->p.position().getX()==at.getX() && p.position().getZ()==at.getZ() && !p.state().isAir()).toList();
+            var placements=project.columnPlacements(at).stream().filter(p->!p.state().isAir()).toList();
             if(placements.isEmpty())continue;
             int top=placements.stream().mapToInt(p->p.position().getY()).max().orElse(at.getY());
-            var cap=project.template().placementAt(at);
+            var cap=project.placementAt(at);
             if(top==at.getY() && cap!=null && TerrainService.satisfied(cap.state(),desired))continue;
             // Do not release a pure support column below the requested road cap.
             if(top<at.getY() && cap==null)continue;
-            project.retireColumn(at);s.terrain().index(project);
-            for(var step:project.steps)if(step.position().getX()==at.getX() && step.position().getZ()==at.getZ())s.terrain().cells.remove(step.position(),project.id);
+            s.terrain().retireColumn(project,at);
         }
     }
     static void retireOldColumn(SettlementRecord s,BlockPos at){
         for(var project:s.terrain().projectsInColumn(at))if(project.publicGround && !project.cancelled
-                && (project.groundSurfaces.stream().anyMatch(p->p.getX()==at.getX() && p.getZ()==at.getZ() && p.getY()!=at.getY()) || changedStairTarget(s,project,at))){
+                && (project.hasGroundSurfaceAtDifferentHeight(at) || changedStairTarget(s,project,at))){
             // Preserve paid block evidence before abandoning the former target.
-            project.retireColumn(at);s.terrain().index(project);
-            for(var step:project.steps)if(step.position().getX()==at.getX() && step.position().getZ()==at.getZ())s.terrain().cells.remove(step.position(),project.id);
+            s.terrain().retireColumn(project,at);
         }
     }
     private static boolean changedRail(TerrainProject p,BlockPos at,List<TerrainProject.Step> steps){
-        var old=p.template().placementAt(at.above());
+        var old=p.placementAt(at.above());
         return p.publicGround && !p.road && old!=null && old.state().getBlock() instanceof WallBlock
                 && steps.stream().anyMatch(step->step.position().equals(at.above()) && !step.fill());
     }
     private static void retireChangedRail(ServerLevel level,SettlementRecord s,BlockPos at,List<TerrainProject.Step> steps){
         for(var p:s.terrain().projectsInColumn(at))if(!p.cancelled && p.publicGround && !p.road
                 && (changedRail(p,at,steps) || !PublicEdgeSafety.needed(level,s,at)
-                    && p.template().placementAt(at.above())!=null
-                    && p.template().placementAt(at.above()).state().getBlock() instanceof WallBlock)){
-            p.retireColumn(at);s.terrain().index(p);
-            for(var step:p.steps)if(step.position().getX()==at.getX() && step.position().getZ()==at.getZ())s.terrain().cells.remove(step.position(),p.id);
+                    && p.placementAt(at.above())!=null
+                    && p.placementAt(at.above()).state().getBlock() instanceof WallBlock)){
+            s.terrain().retireColumn(p,at);
         }
     }
     private static boolean soilWallCap(TerrainProject project,BlockPos at){
         if(!project.publicGround || project.road || project.bridge || project.roadReclaim || project.cancelled || !project.groundSurfaces.contains(at))return false;
-        var cap=project.template().placementAt(at);
+        var cap=project.placementAt(at);
         return cap!=null && cap.state().is(Blocks.DIRT);
     }
     private static void retireSoilWallCap(SettlementRecord s,BlockPos at){
         for(var project:s.terrain().projectsInColumn(at))if(soilWallCap(project,at)){
-            project.retireColumn(at);s.terrain().index(project);
-            for(var step:project.steps)if(step.position().getX()==at.getX() && step.position().getZ()==at.getZ())s.terrain().cells.remove(step.position(),project.id);
+            s.terrain().retireColumn(project,at);
         }
     }
     private static boolean changedStairTarget(SettlementRecord s,TerrainProject project,BlockPos at){
         // Road caps are compared against their route in retireRoadColumn, not the
         // independent public-ground staircase map (which may be empty).
         if(project.road)return false;
-        var placement=project.template().placementAt(at);if(placement==null)return false;
+        var placement=project.placementAt(at);if(placement==null)return false;
         var facing=s.terrain().publicGround.stairs.get(key(at.getX(),at.getZ()));
         if(facing==null)return placement.state().getBlock() instanceof StairBlock || placement.state().is(BuriedFillMaterials.WALL);
         return !BlueprintService.matchesPlacedState(placement.state(),Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,facing));
     }
+    /** A bare public square needs a walkable grade. It has no crop
+     * or timber soil requirement. Preserve an undisturbed mineral
+     * surface at exactly that level, including a sand bank only if
+     * the entire falling column rests on a durable bearing layer.
+     * This grants no permission to excavate, pave, plant or build. */
+    static boolean existingGrade(ServerLevel level,SettlementRecord town,BlockPos at,BlockState state){
+        return town!=null && town.natural() && town.autonomous()
+                && (TerrainSurface.rock(state) || state.is(Blocks.SAND)
+                    || state.is(Blocks.RED_SAND) || state.is(Blocks.GRAVEL))
+                && !state.hasBlockEntity() && state.getFluidState().isEmpty()
+                && state.isCollisionShapeFullBlock(level,at) && TerrainSurface.bearing(level,at);
+    }
+    private static boolean frozenApproach(ServerLevel level, SettlementRecord town, boolean road, BlockPos at, BlockPos cell) {
+        return road && cell.getY()<=at.getY() && TerrainSurface.frozenWater(level,cell)
+                && com.hkin.exiledsettlement.road.BridgeRoadConnections.approachGap(level,town,at);
+    }
+    /** The exposed face belongs to the published ground, including under an outgoing road. */
+    private static int faceBase(ServerLevel level,SettlementRecord s,State w,BlockPos at){
+        int base=at.getY();
+        for(var d:Direction.Plane.HORIZONTAL){
+            var n=at.relative(d);
+            if(!level.hasChunkAt(n))return Integer.MIN_VALUE;
+            var desired=w.goals.get(key(n.getX(),n.getZ()));
+            var fixed=AutoRoadService.fixedConstructionSurface(s,n);
+            int ground=fixed!=null?fixed.getY():desired!=null?desired:currentGround(level,n);
+            if(at.getY()-ground>=2)base=Math.min(base,ground+1);
+        }
+        return base;
+    }
+
+    private static BlockState fillAt(BlockPos surface,int faceBase,int y){
+        return faceBase<surface.getY() && y<surface.getY() ? Blocks.COBBLESTONE.defaultBlockState()
+                : Blocks.DIRT.defaultBlockState();
+    }
+
+    /**
+     * Return only the final use of a redundant road cell. Other cells in
+     * this column still belong to the ordinary ground survey. Neither an
+     * earlier receipt nor an unpublished plane authorizes lowering a road.
+     */
+    public static BlockState afterRoad(ServerLevel level,SettlementRecord s,BlockPos old){
+        var ground=s.terrain();
+        var w=ground.publicGround;
+        var soil=Blocks.DIRT.defaultBlockState();
+        if(!ground.enabled)return soil;
+        if(!committed(w) || !observable(level,old))return null;
+        long column=key(old.getX(),old.getZ());
+        var goal=wallGrade(s,old,w.goals.get(column));
+        if(goal==null || goal==old.getY() || w.outside.contains(column) || w.openWater.contains(column))return soil;
+        var surface=old.atY(goal);
+        if(!excluded(level,s,surface).isEmpty() || ground.lowerThanTread(level,surface))return soil;
+        if(goal < old.getY()){
+            // Clear the old surface directly only onto real dry ground.
+            // Never uncover a hole, fluid or unstable sediment to save soil.
+            var support=old.below();
+            var floor=level.getBlockState(support);
+            if(!TerrainSurface.columnBase(level,support,floor)
+                    || floor.getBlock() instanceof FallingBlock
+                    && !TerrainSurface.bearing(level,support))return soil;
+            if(!TerrainSurface.dryOpening(level,old) || level.getBlockState(old.above()).getBlock() instanceof FallingBlock)return soil;
+            return Blocks.AIR.defaultBlockState();
+        }
+        int base=faceBase(level,s,w,surface);
+        if(base==Integer.MIN_VALUE)return null;
+        return old.getY()>=base ? fillAt(surface,base,old.getY()) : soil;
+    }
+
+
     private static List<TerrainProject.Step> column(ServerLevel level,SettlementRecord s,State w,BlockPos at,BlockState roadTarget,boolean road){
         if(!road && !w.stairs.containsKey(key(at.getX(),at.getZ()))
                 && level.getBlockState(at).getBlock() instanceof StairBlock
@@ -1033,34 +1375,44 @@ public final class PublicGroundService {
         boolean rail=!road && PublicEdgeSafety.needed(level,s,at);
         var clears=new ArrayList<TerrainProject.Step>();var fills=new ArrayList<TerrainProject.Step>();int top=level.getHeight(Heightmap.Types.WORLD_SURFACE,at.getX(),at.getZ())-1;
         if(road)top=Math.max(at.getY()+RoadEarthworkService.clearanceHeight(s,at),s.terrain().supersededColumn(at).stream().mapToInt(BlockPos::getY).max().orElse(at.getY()+2));
-        for(int y=top;y>at.getY();y--){var p=at.atY(y);var state=level.getBlockState(p);if(state.isAir())continue;if(!road && state.getBlock() instanceof StairBlock && !w.stairs.containsKey(key(at.getX(),at.getZ())) && (s.terrain().registeredPublicPaid(p,state) || s.terrain().supersededPaid(p,state)) && !PublicPassages.replacementReady(level,w,at)){skip(w,"保留旧台阶，等待替代通路实际接通");return null;}if(rail && p.equals(at.above()) && state.is(Blocks.COBBLESTONE_WALL) && (s.terrain().registeredPublicPaid(p,state) || s.terrain().supersededPaid(p,state)))continue;if((s.terrain().supersededChanged(p,state) && !natural(state)) || !(natural(state) || road && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p) || s.terrain().supersededPaid(p,state) || s.terrain().registeredPublicPaid(p,state) || road && AdaptiveRoadService.editableSurface(level,s,p)) || !state.getFluidState().isEmpty()){skip(w,"保留设施或高于地坪的水");return null;}clears.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),state));}
-        int faceBottom=at.getY();boolean retaining=false;
-        for(var d:Direction.Plane.HORIZONTAL){var n=at.relative(d);var desired=w.goals.get(key(n.getX(),n.getZ()));
-            if(!level.hasChunkAt(n)){w.deferred.add(key(n.getX(),n.getZ()));skip(w,"相邻范围等待加载");return null;}
-            var fixed=AutoRoadService.fixedConstructionSurface(s,n);
-            int ground=fixed!=null?fixed.getY():desired!=null?desired:currentGround(level,n);
-            if(at.getY()-ground>=2 && level.hasChunkAt(n)){retaining=true;faceBottom=Math.min(faceBottom,ground+1);}
+        for(int y=top;y>at.getY();y--){var p=at.atY(y);var state=level.getBlockState(p);if(state.isAir())continue;if(!road && state.getBlock() instanceof StairBlock && !w.stairs.containsKey(key(at.getX(),at.getZ())) && (s.terrain().registeredPublicPaid(p,state) || s.terrain().supersededPaid(p,state)) && !PublicPassages.replacementReady(level,w,at)){skip(w,"保留旧台阶，等待替代通路实际接通");return null;}if(rail && p.equals(at.above()) && state.is(Blocks.COBBLESTONE_WALL) && (s.terrain().registeredPublicPaid(p,state) || s.terrain().supersededPaid(p,state)))continue;if((s.terrain().supersededChanged(p,state) && !natural(state)) || !(natural(state) || road && (RoadEarthworkService.undergrowth(state) || com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p)) || s.terrain().supersededPaid(p,state) || s.terrain().registeredPublicPaid(p,state) || road && AdaptiveRoadService.editableSurface(level,s,p)) || !state.getFluidState().isEmpty()){skip(w,"保留设施或高于地坪的水");return null;}clears.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),state));}
+        int faceBottom=faceBase(level,s,w,at);
+        if(faceBottom==Integer.MIN_VALUE){
+            for(var side:Direction.Plane.HORIZONTAL){
+                var n=at.relative(side);
+                if(!level.hasChunkAt(n))w.deferred.add(key(n.getX(),n.getZ()));
+            }
+            skip(w,"相邻范围等待加载");return null;
         }
+        boolean retaining=faceBottom<at.getY();
         int bottom=Math.min(at.getY()-1,faceBottom-1);while(bottom>=level.getMinBuildHeight()){
-            var p=at.atY(bottom);var state=level.getBlockState(p);if(bottom<faceBottom && TerrainSurface.ground(level,p) && !com.hkin.exiledsettlement.citizen.TreeSurvey.candidate(state))break;
-            if((s.terrain().supersededChanged(p,state) && !natural(state)) || !natural(state) && !(road && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p)) && !TerrainService.replaceableWater(state) && !s.terrain().supersededPaid(p,state) && !s.terrain().registeredPublicPaid(p,state) && !(road && AdaptiveRoadService.editableSurface(level,s,p))){skip(w,"保留地下设施");return null;}bottom--;
+            var p=at.atY(bottom);var state=level.getBlockState(p);if(bottom<faceBottom && TerrainSurface.columnBase(level,p,state))break;
+            if((s.terrain().supersededChanged(p,state) && !natural(state)) || !natural(state) && !(road && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p)) && !TerrainService.replaceableWater(state) && !frozenApproach(level,s,road,at,p) && !s.terrain().supersededPaid(p,state) && !s.terrain().registeredPublicPaid(p,state) && !(road && AdaptiveRoadService.editableSurface(level,s,p))){skip(w,"保留地下设施");return null;}bottom--;
         }
         if(bottom<level.getMinBuildHeight()){skip(w,"无连续实际支撑");return null;}
         for(int y=bottom+1;y<=at.getY();y++){
-            var p=at.atY(y);var state=level.getBlockState(p);var target=retaining && y<at.getY()?Blocks.COBBLESTONE.defaultBlockState():Blocks.DIRT.defaultBlockState();
+            var p=at.atY(y);var state=level.getBlockState(p);var target=fillAt(at,faceBottom,y);
             var facing=w.stairs.get(key(at.getX(),at.getZ()));
             if(!road && y==at.getY() && facing!=null && !w.anchors.containsKey(key(at.getX(),at.getZ())))target=Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,facing);
             if(road && y==at.getY())target=roadTarget;
+            if(!road && y==at.getY() && target.is(Blocks.DIRT) && existingGrade(level,s,p,state))continue;
             // Reuse approved stone already present; a periodic review must not rebuild it as cobblestone.
             if(retaining && (!road || y<at.getY()) && target.is(Blocks.COBBLESTONE) && BuriedFillMaterials.existingWall(level,s,p,state))continue;
             if(TerrainService.satisfied(state,target))continue;
             if((s.terrain().supersededChanged(p,state) && !natural(state))){skip(w,"保留旧土石位置的非地形设施");return null;}
             // Preview precedes retirement. A still-registered paid cap is just as
             // recoverable as retired evidence; unknown/player-changed stairs are not.
-            if(!natural(state) && !(road && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p)) && !TerrainService.replaceableWater(state) && !s.terrain().supersededPaid(p,state) && !s.terrain().registeredPublicPaid(p,state) && !(road && AdaptiveRoadService.editableSurface(level,s,p))){skip(w,"保留地面设施");return null;}
-            if(!state.isAir() && !TerrainService.replaceableWater(state))clears.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),state));
-            if(TerrainService.replaceableWater(state) && target.getBlock() instanceof StairBlock){fills.add(new TerrainProject.Step(p,Blocks.DIRT.defaultBlockState(),state));fills.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),Blocks.DIRT.defaultBlockState()));fills.add(new TerrainProject.Step(p,target,Blocks.AIR.defaultBlockState()));}
-            else fills.add(new TerrainProject.Step(p,target,TerrainService.replaceableWater(state)?state:Blocks.AIR.defaultBlockState()));
+            if(!natural(state) && !(road && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,p)) && !TerrainService.replaceableWater(state) && !frozenApproach(level,s,road,at,p) && !s.terrain().supersededPaid(p,state) && !s.terrain().registeredPublicPaid(p,state) && !(road && AdaptiveRoadService.editableSurface(level,s,p))){skip(w,"保留地面设施");return null;}
+            boolean wet=TerrainService.replaceableWater(state);
+            if(!state.isAir() && !wet)clears.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),state));
+            // A staircase cannot displace water by itself. The temporary
+            // solid is paid before it can be removed, even after a thaw.
+            var original=wet?state:Blocks.AIR.defaultBlockState();
+            if((wet || frozenApproach(level,s,road,at,p)) && target.getBlock() instanceof StairBlock){
+                fills.add(new TerrainProject.Step(p,Blocks.DIRT.defaultBlockState(),original));
+                fills.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),Blocks.DIRT.defaultBlockState()));
+                fills.add(new TerrainProject.Step(p,target,Blocks.AIR.defaultBlockState()));
+            }else fills.add(new TerrainProject.Step(p,target,original));
         }
         if(rail){
             var p=at.above();var actual=level.getBlockState(p);
@@ -1075,10 +1427,10 @@ public final class PublicGroundService {
         var checked=clears.stream().filter(step->{var p=s.terrain().projects.get(s.terrain().cells.get(step.position()));
             if(p==null || p.cancelled || p.bridge || p.roadReclaim)return true;
             if(!road && (changedRail(p,at,clears) || stoneCap && soilWallCap(p,at)))return false;
-            if(p.publicGround && (p.groundSurfaces.stream().anyMatch(g->g.getX()==at.getX() && g.getZ()==at.getZ() && g.getY()!=at.getY()) || changedStairTarget(s,p,at)))return false;
+            if(p.publicGround && (p.hasGroundSurfaceAtDifferentHeight(at) || changedStairTarget(s,p,at)))return false;
             if(road && (p.road || p.publicGround)){
-                var oldTop=p.template().placements().stream().filter(g->g.position().getX()==at.getX() && g.position().getZ()==at.getZ() && !g.state().isAir()).mapToInt(g->g.position().getY()).max().orElse(Integer.MIN_VALUE);
-                var cap=p.template().placementAt(at);return oldTop<at.getY() && cap==null || oldTop==at.getY() && cap!=null && TerrainService.satisfied(cap.state(),roadTarget);
+                var oldTop=p.columnPlacements(at).stream().filter(g->!g.state().isAir()).mapToInt(g->g.position().getY()).max().orElse(Integer.MIN_VALUE);
+                var cap=p.placementAt(at);return oldTop<at.getY() && cap==null || oldTop==at.getY() && cap!=null && TerrainService.satisfied(cap.state(),roadTarget);
             }
             return true;
         }).toList();
@@ -1115,8 +1467,8 @@ public final class PublicGroundService {
         out.addProperty("deferredColumns",w.deferred.size());
         var skipped=new com.google.gson.JsonObject();w.skipped.forEach(skipped::addProperty);out.add("skipped",skipped);
         var goals=new LinkedHashMap<>(w.goals);var planned=new HashSet<>(w.planned);var wet=new HashSet<>(w.wet);var expected=new HashMap<Long,BlockState>();
-        for(var project:s.terrain().projects.values())if(project.publicGround && !project.cancelled){for(var p:project.groundSurfaces){long k=key(p.getX(),p.getZ());goals.put(k,p.getY());planned.add(k);var goal=project.template().placementAt(p);if(goal!=null)expected.put(k,goal.state());}for(var step:project.steps)if(project.groundSurfaces.contains(step.position()) && TerrainService.replaceableWater(step.original()))wet.add(key(step.position().getX(),step.position().getZ()));}
+        for(var project:s.terrain().projects.values())if(project.publicGround && !project.cancelled){for(var p:project.groundSurfaces){long k=key(p.getX(),p.getZ());goals.put(k,p.getY());planned.add(k);var goal=project.placementAt(p);if(goal!=null)expected.put(k,goal.state());}for(var step:project.steps)if(project.groundSurfaces.contains(step.position()) && TerrainService.replaceableWater(step.original()))wet.add(key(step.position().getX(),step.position().getZ()));}
         out.addProperty("publishedSurfaces",planned.size());
-        var actual=new com.google.gson.JsonArray();for(var e:goals.entrySet()){var p=BlockPos.of(e.getKey()).atY(e.getValue());var a=new com.google.gson.JsonObject();var xyz=new com.google.gson.JsonArray();xyz.add(p.getX());xyz.add(p.getY());xyz.add(p.getZ());a.add("position",xyz);a.addProperty("planned",planned.contains(e.getKey()));a.addProperty("initialWet",wet.contains(e.getKey()));a.addProperty("loaded",level.hasChunkAt(p));if(level.hasChunkAt(p)){a.addProperty("actual",level.getBlockState(p).toString());a.addProperty("above",level.getBlockState(p.above()).toString());var state=level.getBlockState(p);var facing=w.stairs.get(e.getKey());var desired=expected.get(e.getKey());boolean ground=desired!=null?TerrainService.satisfied(state,desired):facing!=null?BlueprintService.matchesPlacedState(state,Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,facing)):TerrainService.satisfied(state,Blocks.DIRT.defaultBlockState()) || state.is(Blocks.COBBLESTONE);a.addProperty("surfaceReady",ground && level.getBlockState(p.above()).getFluidState().isEmpty() && level.getBlockState(p.above(2)).getFluidState().isEmpty() && level.getBlockState(p.above()).getCollisionShape(level,p.above()).isEmpty() && level.getBlockState(p.above(2)).getCollisionShape(level,p.above(2)).isEmpty());}actual.add(a);}out.add("surfaces",actual);return out;
+        var actual=new com.google.gson.JsonArray();for(var e:goals.entrySet()){var p=BlockPos.of(e.getKey()).atY(e.getValue());var a=new com.google.gson.JsonObject();var xyz=new com.google.gson.JsonArray();xyz.add(p.getX());xyz.add(p.getY());xyz.add(p.getZ());a.add("position",xyz);a.addProperty("planned",planned.contains(e.getKey()));a.addProperty("initialWet",wet.contains(e.getKey()));a.addProperty("loaded",level.hasChunkAt(p));if(level.hasChunkAt(p)){a.addProperty("actual",level.getBlockState(p).toString());a.addProperty("above",level.getBlockState(p.above()).toString());var state=level.getBlockState(p);var facing=w.stairs.get(e.getKey());var desired=expected.get(e.getKey());boolean ground=desired!=null?TerrainService.satisfied(state,desired):facing!=null?BlueprintService.matchesPlacedState(state,Blocks.COBBLESTONE_STAIRS.defaultBlockState().setValue(StairBlock.FACING,facing)):TerrainService.satisfied(state,Blocks.DIRT.defaultBlockState()) || state.is(Blocks.COBBLESTONE) || existingGrade(level,s,p,state);a.addProperty("surfaceReady",ground && level.getBlockState(p.above()).getFluidState().isEmpty() && level.getBlockState(p.above(2)).getFluidState().isEmpty() && level.getBlockState(p.above()).getCollisionShape(level,p.above()).isEmpty() && level.getBlockState(p.above(2)).getCollisionShape(level,p.above(2)).isEmpty());}actual.add(a);}out.add("surfaces",actual);return out;
     }
 }

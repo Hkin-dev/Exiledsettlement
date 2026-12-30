@@ -8,7 +8,7 @@ import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import java.util.*;
 
-/** Approved layered mine. Old mine geometry is deliberately not retained. */
+/** Layered mine with versioned headworks and a shared underground expansion plan. */
 public final class MineBlueprint {
     private MineBlueprint() {}
     public static BlockPos position(BlockPos anchor, Direction facing, int x, int y, int z) {
@@ -26,8 +26,11 @@ public final class MineBlueprint {
             case EAST -> Rotation.COUNTERCLOCKWISE_90;default -> Rotation.NONE;};
     }
     public static BuildingBlueprintTemplate create(BlockPos anchor, Direction facing) {
+        return create(anchor, facing, BlueprintTemplates.currentTemplateVersion(BuildingType.MINE));
+    }
+    public static BuildingBlueprintTemplate create(BlockPos anchor, Direction facing, int templateVersion) {
         var placements=new ArrayList<BlueprintPlacement>();
-        for(var cell:com.hkin.exiledsettlement.building.LayeredMinePlan.initial()) {
+        for(var cell:com.hkin.exiledsettlement.building.LayeredMinePlan.initial(templateVersion)) {
             var p=cell.position();var state=cell.state().rotate(rotation(facing));
             placements.add(new BlueprintPlacement(position(anchor,facing,p.getX(),p.getY(),p.getZ()),state,
                     state.isAir() || state.getBlock().asItem()==Items.AIR?null:state.getBlock().asItem(),
@@ -42,6 +45,11 @@ public final class MineBlueprint {
                 new BlockPos(minX,minY,minZ),new BlockPos(maxX,maxY,maxZ),0,placements,
                 List.of(new BlueprintEntrance(position(anchor,facing,-3,0,5),facing),
                         new BlueprintEntrance(position(anchor,facing,-2,0,5),facing)));
+    }
+    /** The two bottom landings of the six-step descent. Each candidate
+     * still needs a real two-way route on the current world geometry. */
+    public static List<BlockPos> accessLandings(BlockPos anchor,Direction facing) {
+        return List.of(position(anchor,facing,-3,-6,-4),position(anchor,facing,-2,-6,-4));
     }
     public static List<BlockPos> workPositions(BlockPos anchor,Direction facing) {
         var positions=new ArrayList<BlockPos>();

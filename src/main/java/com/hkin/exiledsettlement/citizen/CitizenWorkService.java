@@ -1,7 +1,17 @@
 package com.hkin.exiledsettlement.citizen;
+import com.hkin.exiledsettlement.settlement.TownLedger;
+import com.hkin.exiledsettlement.settlement.FishingGround;
 import com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups;
+import com.hkin.exiledsettlement.building.MobRecoveryService;
 import com.hkin.exiledsettlement.blueprint.ConstructionOccupancy;
+import com.hkin.exiledsettlement.blueprint.TimedConstructionService;
+import com.hkin.exiledsettlement.building.MineExpansionService;
+import com.hkin.exiledsettlement.building.MineWaterproofingService;
+import com.hkin.exiledsettlement.blueprint.ConstructionAnimalSafety;
 import com.hkin.exiledsettlement.terrain.FoundationPlacement;
+import com.hkin.exiledsettlement.terrain.TerrainLayerService;
+import com.hkin.exiledsettlement.terrain.TerrainLayerService.GroundCell;
+import com.hkin.exiledsettlement.terrain.TerrainService;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 
 import com.hkin.exiledsettlement.decoration.*;
@@ -14,8 +24,13 @@ import com.hkin.exiledsettlement.blueprint.BlueprintTemplates;
 import com.hkin.exiledsettlement.blueprint.BuildingBlueprintTemplate;
 import com.hkin.exiledsettlement.blueprint.ConstructionPlanService;
 import com.hkin.exiledsettlement.building.BuildingRecord;
+import com.hkin.exiledsettlement.building.MineProductionService;
+import com.hkin.exiledsettlement.building.PublicStores;
+import com.hkin.exiledsettlement.building.ConstructionOrder;
+import com.hkin.exiledsettlement.building.CampStorageAccess;
 import com.hkin.exiledsettlement.building.BuildingDemolitionService;
 import com.hkin.exiledsettlement.building.BuildingRepairService;
+import com.hkin.exiledsettlement.building.RepairWork;
 import com.hkin.exiledsettlement.building.BuildingType;
 import com.hkin.exiledsettlement.building.WorksiteAssignmentMode;
 import com.hkin.exiledsettlement.debug.ConstructionDebugService;
@@ -78,9 +93,10 @@ public final class CitizenWorkService {
     public static final int WORK_INTERVAL_TICKS = 8;
     public static final int FARM_ACTION_INTERVAL_TICKS = 10;
     private static final int TRANSFER_STACK_LIMIT = 64;
+    private static final double LOCAL_HAUL_RANGE = 32.0D;
+    private static final double HAUL_DETOUR_LIMIT = 4.0D;
     private static final int MAX_DEMOLISHERS_PER_SITE = 2;
     private static final int DEMOLITION_BATCH_SIZE = 1;
-    private static final int MAX_LOCAL_CONSTRUCTION_ACTIONS_PER_CYCLE = 64;
     // A single stack is not enough for a large roof plus its return route.
     // Builders own a 36-slot inventory and should load a meaningful work batch
     // before climbing instead of exhausting one stack at height and spending
@@ -101,6 +117,10 @@ public final class CitizenWorkService {
     private static final int MAX_REUSED_FOOTING_ROUTE_DEPTH = 12;
     private static final int MAX_FOOTING_BASE_SEARCH_RADIUS = 16;
     private static final int SAWMILL_LOG_BATCH_LIMIT = 256;
+    private record SawmillApproach(UUID mill, Map<BlockPos, Long> failedUntil) {}
+    private record StrandedHauler(BlockPos feet, UUID warehouse, long retry) {}
+    private static final Map<CitizenRecord, StrandedHauler> STRANDED = new java.util.WeakHashMap<>();
+    private static final Map<SettlementCitizenEntity, SawmillApproach> SAWMILL_APPROACHES = new java.util.WeakHashMap<>();
     // Eight full stacks, rather than two, before a routine crop delivery.
     private static final double PUBLIC_ITEM_SEARCH_RADIUS = 12.0D;
     private static final long FARM_TARGET_RETRY_DELAY_TICKS = 200L;
@@ -121,7 +141,7 @@ public final class CitizenWorkService {
     private static final double MAX_CONSTRUCTION_REACH = 4.0D;
     private static final double PREFERRED_CONSTRUCTION_REACH = 4.0D;
     private static final double LOCAL_CONSTRUCTION_BATCH_REACH = 4.0D;
-    private static final double WALK_SPEED = 0.65D;
+    static final double WALK_SPEED = 0.65D;
     private static final double INTERACTION_DISTANCE_SQUARED = 6.25D;
     private static final long WORK_START_TICK = 1000L;
     private static final long WORK_END_TICK = 12000L;
@@ -182,14 +202,19 @@ public final class CitizenWorkService {
     private static boolean staggerWork;
     private static boolean staggerConstruction;
     private static boolean workDue(ServerLevel level,CitizenRecord citizen) {
+        if(WorksiteReturn.inTransit(citizen))return false;
         int interval=citizen.workState()==CitizenWorkState.TO_FARM?CitizenToolSpeed.schedulerInterval(citizen,WORK_INTERVAL_TICKS):WORK_INTERVAL_TICKS;
         return !staggerWork || com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),citizen.id(),interval,0);
     }
+    private static boolean constructionDue(ServerLevel level,CitizenRecord citizen) {
+        return com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),citizen.id(),CitizenToolSpeed.schedulerInterval(citizen,5),2);
+    }
+
     public static void tickLevel(ServerLevel level) {
         SettlementSavedData data = SettlementSavedData.get(level);
         staggerWork=true;
         try {
-            for (SettlementRecord settlement : data.settlements()) {
+            for (SettlementRecord settlement : data.simulation(level)) {
                 if (!settlement.active() || !level.hasChunkAt(settlement.corePosition())) continue;
                 tickSettlement(level, data, settlement);
             }
@@ -200,9 +225,8 @@ public final class CitizenWorkService {
     public static void tickSettlement(
             ServerLevel level, SettlementSavedData data, SettlementRecord settlement
     ) {
+        com.hkin.exiledsettlement.settlement.CommunityLifeService.prepareWork(level, data, settlement, staggerWork);
         if(!staggerWork || level.getGameTime()%WORK_INTERVAL_TICKS==0) {
-            com.hkin.exiledsettlement.settlement.CommunityLifeService.prepareWork(level, data, settlement);
-            handoffChangedConstructionSites(level, data, settlement);
             if (ConstructionDebugService.workEnabled(level, settlement)) {
                 suspendBlueprintWorkForDebug(level, data, settlement);
             }
@@ -221,44 +245,48 @@ public final class CitizenWorkService {
         routeIdleResidents(level, data, settlement);
     }
 
-    private static final Map<CitizenRecord, UUID> LAST_MATERIAL_SITE = new java.util.WeakHashMap<>();
+    private record MissingSiteMaterial(UUID site, BlockPos position, Item item, int cost) { }
+    private static final Map<CitizenRecord, MissingSiteMaterial> MISSING_SITE_MATERIAL = new java.util.WeakHashMap<>();
 
-    private static void handoffChangedConstructionSites(ServerLevel level, SettlementSavedData data, SettlementRecord settlement) {
-        for (CitizenRecord donor : settlement.citizens()) {
-            UUID current = donor.targetBlueprintId();
-            if (!donor.alive() || current == null) continue;
-            UUID previous = LAST_MATERIAL_SITE.put(donor, current);
-            if (previous == null || previous.equals(current)) continue;
-            BlueprintRecord old = settlement.blueprint(previous);
-            if (old == null || old.cancellationQueued()) continue;
-            Map<Item, Integer> need = new HashMap<>();
-            for (var p : BlueprintService.pendingPlacements(level, old, Set.of())) {
-                if (p.placement().material() != null) need.merge(p.placement().material(), 1, Integer::sum);
+    private static void missingSiteMaterial(SettlementSavedData data, CitizenRecord citizen,
+            SettlementCitizenEntity entity, Item item, int cost) {
+        var site = citizen.targetBlueprintId();
+        var position = citizen.targetPosition();
+        if (site != null && position != null && item != null && cost > 0) {
+            var previous = MISSING_SITE_MATERIAL.get(citizen);
+            if (previous == null || previous.item() != item || previous.cost() != cost
+                    || !site.equals(previous.site()) || !position.equals(previous.position())) {
+                MISSING_SITE_MATERIAL.put(citizen, new MissingSiteMaterial(site, position.immutable(), item, cost));
             }
-            var receivers = settlement.citizens().stream().filter(c -> c != donor && c.alive()
-                    && previous.equals(c.targetBlueprintId())).toList();
-            for (CitizenRecord receiver : receivers) for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
-                ItemStack stack = receiver.inventoryItem(slot);
-                need.computeIfPresent(stack.getItem(), (item, count) -> Math.max(0, count - stack.getCount()));
-            }
-            for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
-                ItemStack stack = donor.inventoryItem(slot);
-                if (stack.isEmpty() || CitizenEquipmentService.isReservedEquipment(donor, slot)) continue;
-                for (CitizenRecord receiver : receivers) {
-                    int amount = Math.min(stack.getCount(), Math.min(need.getOrDefault(stack.getItem(), 0), receiver.inventoryCapacityFor(stack)));
-                    if (amount <= 0) continue;
-                    Item material = stack.getItem();
-                    ItemStack extracted = donor.extractInventoryItem(s -> ItemStack.isSameItemSameComponents(s, stack), amount);
-                    ItemStack remainder = receiver.insertIntoInventory(extracted);
-                    int moved = extracted.getCount() - remainder.getCount();
-                    if (!remainder.isEmpty()) donor.insertIntoInventory(remainder);
-                    stack.shrink(moved);
-                    need.computeIfPresent(material, (item, count) -> count - moved);
-                    data.touch();
-                }
+        } else {
+            MISSING_SITE_MATERIAL.remove(citizen);
+        }
+        setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
+    }
+
+    /** Report workers' observed shortages without querying warehouses, recipes, or terrain. */
+    public static Map<Item,Integer> materialWaits(SettlementRecord settlement, BlueprintRecord site) {
+        if (site.cancellationQueued()) return Map.of();
+        var waiting = new LinkedHashMap<BlockPos, MissingSiteMaterial>();
+        for (var citizen : settlement.citizens()) {
+            if (!citizen.alive() || citizen.activity() != CitizenActivity.BLOCKED
+                    || !"MATERIALS_MISSING".equals(citizen.workFailure()) || !site.id().equals(citizen.targetBlueprintId())) continue;
+            var observed = MISSING_SITE_MATERIAL.get(citizen);
+            if (observed == null || !site.id().equals(observed.site()) || !observed.position().equals(citizen.targetPosition())) continue;
+            int missing = observed.cost();
+            if (missing <= 0) continue;
+            var previous = waiting.get(observed.position());
+            if (previous == null || previous.item() == observed.item() && missing < previous.cost()) {
+                waiting.put(observed.position(), new MissingSiteMaterial(site.id(),observed.position(),observed.item(),missing));
             }
         }
+        var result = new LinkedHashMap<Item,Integer>();
+        waiting.values().forEach(cell -> result.merge(cell.item(),cell.cost(),Integer::sum));
+        return result;
     }
+
+    // Changing assignment only changes the work claim. Cargo remains with its carrier until
+    // an actual local handoff, a placement by that carrier, or an accepted warehouse deposit.
 
     /** Safe work-cycle boundary: never interrupts an in-flight scaffold movement or an item transfer. */
     public static void releasePendingWorksiteAssignments(
@@ -319,7 +347,7 @@ public final class CitizenWorkService {
                              || citizen.workState() == CitizenWorkState.TO_EQUIPMENT
                              || mineRestCollection(level,settlement,citizen)))) continue;
             if (com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(citizen)) continue;
-            SettlementCitizenEntity entity = CitizenProjectionService.findProjection(level, citizen);
+            SettlementCitizenEntity entity = CitizenProjectionService.findTickingProjection(level, citizen);
             if (entity == null) continue;
             if ((ConstructionDebugService.workEnabled(level, settlement)
                     || com.hkin.exiledsettlement.debug.TerrainEvolveDebugService.handles(level,settlement,settlement.blueprint(citizen.targetBlueprintId())))
@@ -343,8 +371,11 @@ public final class CitizenWorkService {
                 clear(data, citizen, entity);
                 continue;
             }
+            if (leaveGrownCanopy(level,data,settlement,citizen,entity)) continue;
             resumeRegionPitFill(level,data,settlement,citizen,entity);
             if(PitEscapeService.tick(level,data,settlement,citizen,entity))continue;
+            if (PitEscapeService.seekBank(level,settlement,citizen,entity,SITE_SUCCESS_TICKS.getOrDefault(entity,0L))) continue;
+            if (SurfaceCommute.resume(level,settlement,citizen,entity)) continue;
             if (pauseForCargoDelivery(level, data, settlement, citizen, entity)) continue;
             if (yieldStalledEngineering(level, data, settlement, citizen, entity)) continue;
             if(WorkerAccessService.tick(level,data,settlement,citizen,entity))continue;
@@ -355,10 +386,20 @@ public final class CitizenWorkService {
                 case TO_WAREHOUSE -> deliverWarehouse(level, data, settlement, citizen, entity);
                 case TO_FARM_SUPPLY -> fetchFarmInput(level, data, settlement, citizen, entity);
                 case TO_FARM -> farm(level, data, settlement, citizen, entity);
-                case TO_CONSTRUCTION_SUPPLY -> fetchConstructionMaterial(level, data, settlement, citizen, entity);
-                case TO_FOOTING_SUPPLY -> fetchConstructionMaterial(level, data, settlement, citizen, entity);
-                case TO_BLUEPRINT -> build(level, data, settlement, citizen, entity);
-                case TO_REPAIR_SUPPLY -> fetchRepairMaterial(level, data, settlement, citizen, entity);
+                // Older saves may contain a supply trip. Release only the claim and station.
+                // Existing cargo stays real and goes through the regular delivery job.
+                case TO_CONSTRUCTION_SUPPLY, TO_FOOTING_SUPPLY, TO_REPAIR_SUPPLY -> {
+                    releaseSupplyStation(level,entity);
+                    clear(data,citizen,entity);
+                    data.touch();
+                }
+                case TO_BLUEPRINT -> {
+                    // On a construction pulse the action phase owns the
+                    // station check. Other dispatch pulses can still move
+                    // the worker between actions without advancing labour.
+                    if (!staggerWork || !constructionDue(level,citizen))
+                        prepareSiteStation(level, data, settlement, citizen, entity);
+                }
                 case TO_REPAIR -> repair(level, data, settlement, citizen, entity);
                 case TO_DEMOLITION -> {
                     advanceDemolitionOnCadence(level, data, settlement, citizen, entity);
@@ -373,6 +414,8 @@ public final class CitizenWorkService {
                 case TO_MINE -> mine(level, data, settlement, citizen, entity);
                 case TO_MINE_STORAGE -> storeMineCargo(level, data, settlement, citizen, entity);
                 case TO_SAWMILL_SUPPLY -> fetchSawmillInput(level, data, settlement, citizen, entity);
+                case TO_SMELTER -> CampSmelter.work(level,data,settlement,citizen,entity);
+                case TO_GATHER -> PioneerHarvest.work(level,data,settlement,citizen,entity);
                 case TO_SAWMILL -> sawLogs(level, data, settlement, citizen, entity);
                 case TO_PUBLIC_ITEM -> collectPublicItem(level, data, settlement, citizen, entity);
                 case IDLE -> {
@@ -382,11 +425,11 @@ public final class CitizenWorkService {
     }
 
     private static void assignWork(ServerLevel level, SettlementSavedData data, SettlementRecord settlement) {
-        boolean constructionAllowed = com.hkin.exiledsettlement.debug.ForceWorkDebugService.enabled(level,settlement) || !settlement.community().policy.equals("emergency");
+        boolean constructionAllowed = com.hkin.exiledsettlement.debug.ForceWorkDebugService.enabled(level,settlement) || !settlement.community().emergencySupply();
         // Yield an optional public goal at the real action boundary. Carried materials remain in the backpack.
         if(constructionAllowed)for(var c:settlement.citizens()) {
             if(!workDue(level,c))continue;
-            var t=WorkTaskService.task(settlement,c);var worker=CitizenProjectionService.findProjection(level,c);
+            var t=WorkTaskService.task(settlement,c);var worker=CitizenProjectionService.findTickingProjection(level,c);
             boolean extra=t!=null && t.priority()==0 && settlement.blueprint(t.mother())!=null
                     && WorkTaskService.assigned(settlement,t.mother())>WorkTaskService.defaultWorkers(settlement.blueprint(t.mother()));
             if(t==null || t.priority()!=2 && com.hkin.exiledsettlement.building.MobRecoveryService.task(settlement,c)==null && !extra || !constructionCapable(c.profession()) || !c.canWork() || c.workerAccess.block!=null
@@ -410,7 +453,7 @@ public final class CitizenWorkService {
             if(ready)clear(data,c,worker);
         }
         Set<UUID> claimedEntities = new HashSet<>();
-        Set<BlockPos> claimedBlocks = new HashSet<>();
+        Set<BlockPos> claimedBlocks = TreeSurvey.mutableClaims();
         for (CitizenRecord citizen : settlement.citizens()) {
             if (citizen.targetItemEntityId() != null) claimedEntities.add(citizen.targetItemEntityId());
             if (citizen.pastureJob.active()) {
@@ -428,7 +471,9 @@ public final class CitizenWorkService {
                 .filter(c -> c.workState() == CitizenWorkState.IDLE)
                 .toList()) {
             var interacting = CitizenProjectionService.findProjection(level, citizen);
-            if (interacting != null && CitizenInteractionService.held(interacting)) continue;
+            if (interacting != null && (!level.isPositionEntityTicking(interacting.blockPosition())
+                    || CitizenInteractionService.held(interacting))) continue;
+            if(interacting!=null && leaveGrownCanopy(level,data,settlement,citizen,interacting))continue;
             if(interacting!=null && resumeRegionPitFill(level,data,settlement,citizen,interacting))continue;
             // At a safe idle boundary, make actual room for new material types
             // before another site can monopolize a full construction backpack.
@@ -438,6 +483,9 @@ public final class CitizenWorkService {
                 if(CitizenEquipmentService.prepareConstructionDeparture(level,settlement,citizen,interacting)){
                     WorkTaskService.reserve(settlement,citizen);data.touch();continue;
                 }
+            }
+            if(constructionAllowed && DescentScaffold.assign(level,settlement,citizen,interacting,claimedBlocks)){
+                WorkTaskService.reserve(settlement,citizen);data.touch();continue;
             }
             boolean hasPreferredWorksite = constructionAllowed && constructionCapable(citizen.profession())
                     && citizen.preferredWorksiteId() != null;
@@ -451,6 +499,8 @@ public final class CitizenWorkService {
                         : assignDemolition(level, data, settlement, citizen, claimedBlocks));
             if (!assigned && hasPreferredWorksite) assigned = assignPreferredWorksite(level, data, settlement, citizen, claimedBlocks);
             if (!assigned && schedulePhase(level.getDayTime(), citizen) != SchedulePhase.WORK) continue;
+            if (!assigned && constructionAllowed && !preferredWorksiteLocked && citizen.profession()==CitizenProfession.WORKER)
+                assigned = ResidentExitFoundation.assign(level,settlement,citizen,interacting,claimedBlocks);
             if(!assigned && constructionAllowed && !preferredWorksiteLocked && constructionCapable(citizen.profession()))
                 assigned=assignBlueprint(level,data,settlement,citizen,claimedBlocks,false,false,true);
             if(!assigned && constructionAllowed && !preferredWorksiteLocked && constructionCapable(citizen.profession()))
@@ -459,12 +509,17 @@ public final class CitizenWorkService {
                     && assignBlueprintCleanup(level, data, settlement, citizen, claimedBlocks, true);
             if (!assigned && citizen.profession() == CitizenProfession.FARMER
                     && CitizenEquipmentService.missingEquipment(citizen) == null
-                    && !shouldFarmerDeliver(level, settlement, citizen)) {
+                    && !deliveryDue(level, settlement, citizen)) {
                 assigned = assignFarm(level, settlement, citizen, claimedBlocks);
             }
             if (!assigned && citizen.profession()==CitizenProfession.WAREHOUSE_KEEPER)
                 assigned = assignWarehouseKeeping(level,settlement,citizen);
             if (!assigned) assigned = assignPersonalDelivery(level, settlement, citizen);
+            if (!assigned && !preferredWorksiteLocked && !settlement.community().emergencySupply()){
+                assigned=PioneerHarvest.assign(level,settlement,citizen,interacting,claimedBlocks);
+                if(!assigned)assigned=CampSmelter.assign(level,settlement,citizen);
+            }
+            if (!assigned) SpecialistToolSupply.requestReturn(level, data, settlement, citizen);
             Item missingEquipment = CitizenEquipmentService.nextEquipment(level, settlement, citizen);
             if (!assigned && missingEquipment != null) {
                 BuildingRecord warehouse = CitizenEquipmentService.supplyWarehouse(
@@ -482,9 +537,16 @@ public final class CitizenWorkService {
             }
             if (!assigned && constructionAllowed && !preferredWorksiteLocked) assigned = constructionCapable(citizen.profession())
                     && assignDemolition(level, data, settlement, citizen, claimedBlocks);
+            WorkerDispatchBudget.Ticket dispatch=null;
+            if(!assigned && citizen.profession()==CitizenProfession.WORKER && citizen.preferredWorksiteId()==null){
+                dispatch=WorkerDispatchBudget.begin(level,citizen);
+                if(dispatch==null)continue;
+            }
+            try {
             if (!assigned) assigned = switch (citizen.profession()) {
-                case WORKER -> !preferredWorksiteLocked && ((!settlement.community().policy.equals("emergency")
-                        && (assignBlueprint(level,data,settlement,citizen,claimedBlocks,false,false,true)
+                case WORKER -> !preferredWorksiteLocked && ((!settlement.community().emergencySupply()
+                        && ((!settlement.autonomous() || !constructionAllowed)
+                                && assignBlueprint(level,data,settlement,citizen,claimedBlocks,false,false,true)
                             || com.hkin.exiledsettlement.road.AutoRoadService.assign(level,settlement,citizen,claimedBlocks)
                             || assignBlueprint(level, data, settlement, citizen, claimedBlocks)))
                         || assignHaul(level, settlement, citizen)
@@ -506,11 +568,16 @@ public final class CitizenWorkService {
                 default -> false;
             };
             if (assigned) {WorkTaskService.reserve(settlement,citizen);data.touch();}
-            if (!assigned && constructionCapable(citizen.profession()) && !preferredWorksiteLocked && !settlement.community().evacuation) {
+            // With normal policy the worker has just checked all roads and
+            // blueprints, including the public subset. Emergency policy skips
+            // that pass, so retain its independent public-work fallback.
+            if (!assigned && constructionCapable(citizen.profession()) && !preferredWorksiteLocked && !settlement.community().evacuation
+                    && (!settlement.autonomous() || settlement.community().emergencySupply())) {
                 assigned=assignBlueprint(level,data,settlement,citizen,claimedBlocks,false,true);
                 if (!assigned) assigned=com.hkin.exiledsettlement.road.AutoRoadService.assign(level,settlement,citizen,claimedBlocks);
                 if (assigned) {WorkTaskService.reserve(settlement,citizen);data.touch();}
             }
+            } finally {if(dispatch!=null)dispatch.close();}
         }
     }
 
@@ -551,7 +618,8 @@ public final class CitizenWorkService {
         var site = s.blueprint(siteId);
         var at = c.targetBlueprintId() != null ? c.targetPosition() : c.constructionResumePosition();
         if ((!road || constructionCapable(c.profession()))
-                && (site == null || blueprintWorkAllowed(s, c, site, at))) return false;
+                && (site == null || blueprintWorkAllowed(s, c, site, at)
+                && (c.workState()!=CitizenWorkState.TO_BLUEPRINT || !site.permission.waiting(level)))) return false;
         if (leaveScaffoldingBeforeLogistics(level, data, s, c, entity)) return true;
         if (entity.hasActiveConstructionMovement() || !entity.onGround()) return true;
         SITE_STATIONS.remove(entity);
@@ -576,6 +644,7 @@ public final class CitizenWorkService {
                 return assignBlueprintCleanupAt(level, data, settlement, citizen, claimed, blueprint);
             }
             if (ConstructionDebugService.workEnabled(level, settlement)
+                    || blueprint.permission.waiting(level)
                     || com.hkin.exiledsettlement.debug.TerrainEvolveDebugService.handles(level,settlement,blueprint)) return false;
             // Finished soil can be tilled/enclosed while other columns still need preparation.
             // Region pending goals already enforce local soil, support and irrigation dependencies.
@@ -591,7 +660,7 @@ public final class CitizenWorkService {
             // A manually assigned builder also owns this building's real preparation chain.
             boolean foundationPending=!com.hkin.exiledsettlement.terrain.TerrainService.dependenciesReady(settlement,blueprint.id());
             if(!com.hkin.exiledsettlement.terrain.TerrainService.allowed(settlement,blueprint) || blueprint.region()!=null || foundationPending){
-                for(var order:settlement.terrain().projects.values().stream()
+                for(var order:settlement.terrain().orderedDependents(preferred).stream()
                         .sorted(Comparator.comparingInt(p->"农业旧灌溉回收".equals(p.name)?0:com.hkin.exiledsettlement.region.FarmEntranceService.NAME.equals(p.name)?1:2)).toList())if(!order.cancelled && !order.completed && order.dependencies.contains(preferred)){
                     if(order.road || order.bridge)continue;
                     var preparation=settlement.blueprint(order.id);if(preparation==null || !com.hkin.exiledsettlement.terrain.TerrainService.allowed(settlement,preparation))continue;
@@ -630,15 +699,156 @@ public final class CitizenWorkService {
         return building != null && building.active() && building.demolitionQueued();
     }
 
+    private record Haul(BuildingRecord from,BuildingRecord to) {}
     private static boolean assignHaul(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen) {
-        BuildingRecord warehouse = nearestBuilding(settlement, citizen.lastPosition(), BuildingType.WAREHOUSE);
-        if (warehouse == null) return false;
+        var route=haulRoute(level,settlement,citizen);
+        if(route==null)return false;
+        var pickup=route.from();
+        if (deliverableSlot(citizen)<0)
+            pickup=firstPickupOnReturnRoute(level,settlement,citizen,pickup,route.to());
+        return citizen.startContainerHaul(pickup.id(),route.to().id());
+    }
+    /** Use the dispatcher's source rules. In particular, only miners carry
+     * underground output during rest. It is never a vacant worker seat. */
+    public static boolean workerHaulAvailable(ServerLevel level,SettlementRecord town) {
+        return haulRoute(level,town,null)!=null;
+    }
+    private static Haul haulRoute(ServerLevel level,SettlementRecord settlement,@Nullable CitizenRecord citizen) {
+        var warehouses = settlement.buildings().stream().filter(b -> usable(b, BuildingType.WAREHOUSE)).toList();
+        if (warehouses.isEmpty()) return null;
+        BuildingRecord pickup = null;
+        BuildingRecord delivery = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
         for (BuildingRecord source : settlement.buildings()) {
-            if (!source.operational() || source.type() == BuildingType.WAREHOUSE || source.type().isHouse()
-                    || source.type() == BuildingType.WAGON || source.type() == BuildingType.MINE
-                    || source.id().equals(warehouse.id())) continue;
-            if (WarehouseInventoryService.hasAnyItem(level, source)
-                    && citizen.startContainerHaul(source.id(), warehouse.id())) return true;
+            if (!haulSource(source)) continue;
+            double toSource = Math.sqrt(source.position().distSqr(citizen==null?settlement.corePosition():citizen.lastPosition()));
+            if (toSource >= bestDistance) continue;
+            for (BuildingRecord warehouse : warehouses) {
+                double distance = toSource + Math.sqrt(source.position().distSqr(warehouse.position()));
+                if (distance >= bestDistance || !hasHaulCargo(level, source, warehouse, citizen)) continue;
+                bestDistance = distance;
+                pickup = source;
+                delivery = warehouse;
+            }
+        }
+        return pickup==null?null:new Haul(pickup,delivery);
+    }
+
+    private static boolean haulSource(BuildingRecord source) {
+        return usable(source) && source.type() != BuildingType.WAREHOUSE && !source.type().isHouse()
+                && source.type() != BuildingType.WAGON && source.type() != BuildingType.MINE;
+    }
+
+    private static double haulDistance(BlockPos from, BlockPos to) {
+        return Math.sqrt(from.distSqr(to));
+    }
+
+    /** Only combine local loads if the second workshop is on the return leg to the same accepting warehouse. */
+    private static boolean onHaulReturn(BlockPos from, BlockPos via, BlockPos sink) {
+        double between = haulDistance(from, via);
+        double direct = haulDistance(from, sink);
+        double remaining = haulDistance(via, sink);
+        return between <= LOCAL_HAUL_RANGE && remaining < direct && between + remaining <= direct + HAUL_DETOUR_LIMIT;
+    }
+
+    private static boolean pickupClaimed(SettlementRecord settlement, CitizenRecord worker, BuildingRecord source) {
+        return settlement.citizens().stream().anyMatch(other -> other != worker && other.alive()
+                && other.workState() == CitizenWorkState.TO_OUTPUT_CONTAINER && source.id().equals(other.sourceBuildingId()));
+    }
+
+    private static BuildingRecord firstPickupOnReturnRoute(ServerLevel level, SettlementRecord settlement,
+            CitizenRecord worker, BuildingRecord nearest, BuildingRecord warehouse) {
+        if (pickupClaimed(settlement, worker, nearest)) return nearest;
+        var sink = warehouse.position();
+        var start = worker.lastPosition();
+        BuildingRecord first = nearest;
+        double bestSaving = 0;
+        for (var source : settlement.buildings()) {
+            if (source == nearest || !haulSource(source) || !onHaulReturn(source.position(), nearest.position(), sink)) continue;
+            double separate = haulDistance(start, nearest.position()) + haulDistance(nearest.position(), sink)
+                    + 2 * haulDistance(sink, source.position());
+            double combined = haulDistance(start, source.position()) + haulDistance(source.position(), nearest.position())
+                    + haulDistance(nearest.position(), sink);
+            double saving = separate - combined;
+            if (saving <= bestSaving || pickupClaimed(settlement, worker, source)) continue;
+            if (canCombineLoads(level, worker, source, nearest, warehouse)) {
+                first = source;
+                bestSaving = saving;
+            }
+        }
+        return first;
+    }
+
+    private static boolean canCombineLoads(ServerLevel level, CitizenRecord worker, BuildingRecord first,
+            BuildingRecord second, BuildingRecord warehouse) {
+        var load = singleHaulLoad(level, worker, first, warehouse);
+        if (load == null) return false;
+        int capacity = Math.min(worker.inventoryCapacityFor(load.stack()), WarehouseInventoryService.stock(level, warehouse).room());
+        if (load.amount() >= capacity) return false;
+        var other = singleHaulLoad(level, worker, second, warehouse);
+        return other != null && ItemStack.isSameItemSameComponents(load.stack(), other.stack()) && other.amount() <= capacity - load.amount();
+    }
+
+    private record HaulLoad(ItemStack stack, int amount) {}
+
+    @Nullable
+    private static HaulLoad singleHaulLoad(ServerLevel level, CitizenRecord worker, BuildingRecord source, BuildingRecord warehouse) {
+        ItemStack match = ItemStack.EMPTY;
+        int count = 0;
+        for (var at : WarehouseInventoryService.loadedContainers(level, source)) {
+            var container = at.container();
+            for (int slot = 0; slot < container.getContainerSize(); slot++) {
+                var stack = container.getItem(slot);
+                if (!canLoadOutput(worker, stack) || !WarehouseInventoryService.canAccept(level, warehouse, stack)) continue;
+                if (!match.isEmpty() && !ItemStack.isSameItemSameComponents(stack, match)) return null;
+                match = stack;
+                count += stack.getCount();
+            }
+        }
+        return match.isEmpty() ? null : new HaulLoad(match, count);
+    }
+
+    private static boolean collectOnReturn(ServerLevel level, SettlementRecord settlement, CitizenRecord worker,
+            BuildingRecord current, BuildingRecord warehouse) {
+        var slot = deliverableSlot(worker);
+        if (slot < 0 || warehouse.type() != BuildingType.WAREHOUSE) return false;
+        var cargo = worker.inventoryItem(slot);
+        for (int i = 0; i < CitizenRecord.INVENTORY_SIZE; i++) {
+            int amount = CitizenEquipmentService.deliverableCount(worker, i);
+            if (amount == 0) continue;
+            if (!ItemStack.isSameItemSameComponents(cargo, worker.inventoryItem(i))) return false;
+        }
+        int room = Math.min(worker.inventoryCapacityFor(cargo), remainingHaulRoom(level, warehouse, worker));
+        if (room <= 0 || !WarehouseInventoryService.canAccept(level, warehouse, cargo)) return false;
+        BuildingRecord pickup = null;
+        double shortest = Double.POSITIVE_INFINITY;
+        for (var source : settlement.buildings()) {
+            if (source == current || !haulSource(source) || !onHaulReturn(current.position(), source.position(), warehouse.position())) continue;
+            double length = haulDistance(current.position(), source.position()) + haulDistance(source.position(), warehouse.position());
+            if (length >= shortest || pickupClaimed(settlement, worker, source)) continue;
+            var extra = singleHaulLoad(level, worker, source, warehouse);
+            if (extra != null && ItemStack.isSameItemSameComponents(extra.stack(), cargo) && extra.amount() <= room) {
+                pickup = source;
+                shortest = length;
+            }
+        }
+        return pickup != null && worker.continueContainerHaul(pickup.id());
+    }
+
+    private static int remainingHaulRoom(ServerLevel level, BuildingRecord warehouse, CitizenRecord worker) {
+        if (!com.hkin.exiledsettlement.building.WarehouseStock.applies(warehouse)) return Integer.MAX_VALUE;
+        int room = WarehouseInventoryService.stock(level, warehouse).room();
+        for (int i = 0; i < CitizenRecord.INVENTORY_SIZE; i++) room -= CitizenEquipmentService.deliverableCount(worker, i);
+        return Math.max(0, room);
+    }
+
+    private static boolean hasHaulCargo(ServerLevel level, BuildingRecord source, BuildingRecord warehouse, CitizenRecord citizen) {
+        for (var containerAt : WarehouseInventoryService.loadedContainers(level, source)) {
+            var container = containerAt.container();
+            for (int slot = 0; slot < container.getContainerSize(); slot++) {
+                var stack = container.getItem(slot);
+                if (canLoadOutput(citizen, stack) && WarehouseInventoryService.canAccept(level, warehouse, stack)) return true;
+            }
         }
         return false;
     }
@@ -649,14 +859,22 @@ public final class CitizenWorkService {
         var source=settlement.building(citizen.sourceBuildingId());
         return citizen.profession()==CitizenProfession.MINER
                 && citizen.workState()==CitizenWorkState.TO_OUTPUT_CONTAINER
-                && source!=null && source.type()==BuildingType.MINE && source.id().equals(citizen.workBuildingId())
+                && MineProductionService.open(source) && source.id().equals(citizen.workBuildingId())
                 && schedulePhase(level.getDayTime(),citizen)==SchedulePhase.REST;
     }
 
+    /** Only a miner can remove cargo from the underground store. An
+     * outbound load needs a real destination but no free slot at source. */
+    public static boolean mineHaulAvailable(ServerLevel level,SettlementRecord town,BuildingRecord mine) {
+        if(!MineProductionService.open(mine))return false;
+        for(var item:loadableOutputItems(level,mine,null))
+            if(acceptingWarehouse(level,town,mine.position(),new ItemStack(item))!=null)return true;
+        return false;
+    }
     private static boolean assignMineRestHaul(ServerLevel level,SettlementRecord settlement,CitizenRecord citizen) {
         if(citizen.profession()!=CitizenProfession.MINER || schedulePhase(level.getDayTime(),citizen)!=SchedulePhase.REST)return false;
         var source=workplace(settlement,citizen,BuildingType.MINE);
-        if(source==null || !source.repairPositions().isEmpty())return false;
+        if(!MineProductionService.open(source))return false;
         for(Item item:loadableOutputItems(level,source,citizen)) {
             var destination=acceptingWarehouse(level,settlement,citizen.lastPosition(),new ItemStack(item));
             if(destination!=null)return citizen.startContainerHaul(source.id(),destination.id());
@@ -715,6 +933,7 @@ public final class CitizenWorkService {
                         new AABB(citizen.lastPosition()).inflate(PUBLIC_ITEM_SEARCH_RADIUS),
                         item -> publicItemAvailable(settlement, item)
                                 && !claimed.contains(item.getUUID())
+                                && !insideUnfinishedMine(settlement,item.blockPosition())
                                 && citizen.inventoryCapacityFor(item.getItem()) > 0
                                 && WarehouseInventoryService.canAccept(level, warehouse, item.getItem()))
                 .stream()
@@ -728,13 +947,24 @@ public final class CitizenWorkService {
                 target.blockPosition(), target.getUUID(), null);
     }
 
+    /** An open shaft can still be missing its walkable stairs. Do not send a
+     * collector down for loose drops. Ordinary hand pickups stay available. */
+    private static boolean insideUnfinishedMine(SettlementRecord settlement, BlockPos pos) {
+        for (var site : settlement.formalBlueprints()) {
+            if (site.type()!=BuildingType.MINE || site.customTemplate()!=null
+                    || pos.getY()>=site.anchor().getY()-1) continue;
+            var template=BlueprintTemplates.create(site);
+            var min=template.minCorner();
+            var max=template.maxCorner();
+            if (pos.getX()>=min.getX() && pos.getX()<=max.getX()
+                    && pos.getZ()>=min.getZ() && pos.getZ()<=max.getZ()) return true;
+        }
+        return false;
+    }
+
     /** Public drops are unowned world items inside the settlement, never player-owned drops. */
     public static boolean publicItemAvailable(SettlementRecord settlement, ItemEntity item) {
-        return item.isAlive() && !item.getItem().isEmpty()
-                && item.getOwner() == null
-                && item.getTarget() == null
-                && !item.hasPickUpDelay()
-                && settlement.contains(item.blockPosition());
+        return settlement.contains(item.blockPosition()) && ResidentIntake.available(item);
     }
 
     /** Opportunity pickup has no navigation intent and cannot interrupt the current work task. */
@@ -742,11 +972,7 @@ public final class CitizenWorkService {
                                         CitizenRecord citizen, SettlementCitizenEntity entity) {
         for (ItemEntity item : level.getEntitiesOfClass(ItemEntity.class, entity.getBoundingBox().inflate(1.5D),
                 candidate -> publicItemAvailable(settlement, candidate)).stream().limit(8).toList()) {
-            ItemStack original = item.getItem();
-            ItemStack remainder = citizen.insertIntoInventory(original);
-            if (remainder.getCount() == original.getCount()) continue;
-            if (remainder.isEmpty()) item.discard(); else item.setItem(remainder);
-            data.touch();
+            if (ResidentIntake.take(settlement,citizen,entity,item,Integer.MAX_VALUE)>0) data.touch();
         }
     }
 
@@ -756,23 +982,21 @@ public final class CitizenWorkService {
     ) {
         Entity targetEntity = citizen.targetItemEntityId() == null
                 ? null : level.getEntity(citizen.targetItemEntityId());
-        if (!(targetEntity instanceof ItemEntity item) || !publicItemAvailable(settlement, item)) {
+        if (!(targetEntity instanceof ItemEntity item) || !publicItemAvailable(settlement, item)
+                || insideUnfinishedMine(settlement,item.blockPosition())) {
             clear(data, citizen, entity);
             return;
         }
         BlockPos target = item.blockPosition();
         if (!target.equals(citizen.targetPosition()) && citizen.updateTargetPosition(target)) data.touch();
-        if (!near(entity, target)) {
+        if (!near(entity, target) || !entity.hasLineOfSight(item)) {
             move(data, citizen, entity, target, CitizenActivity.COLLECTING_PUBLIC_ITEM);
             return;
         }
-        ItemStack remaining = citizen.insertIntoInventory(item.getItem());
-        if (remaining.getCount() == item.getItem().getCount()) {
+        if (ResidentIntake.take(settlement,citizen,entity,item,Integer.MAX_VALUE)==0) {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "INVENTORY_FULL");
             return;
         }
-        if (remaining.isEmpty()) item.discard();
-        else item.setItem(remaining);
         clear(data, citizen, entity);
         if (assignPersonalDelivery(level, settlement, citizen)) syncHeldItem(citizen, entity);
         data.touch();
@@ -782,7 +1006,7 @@ public final class CitizenWorkService {
             ServerLevel level, SettlementRecord settlement, CitizenRecord citizen, Set<BlockPos> claimed
     ) {
         BuildingRecord farm = workplace(settlement, citizen, BuildingType.FARM_FIELD);
-        if (farm == null) return false;
+        if (farm == null || FarmAccessService.entryDeferred(level,citizen,farm)) return false;
         // An entrance is access infrastructure, not seasonal crop work. Finish
         // its real support/old-fence clearance/gate before recurring farm jobs.
         if(assignFarmIrrigation(level,settlement,citizen,farm,claimed,true))return true;
@@ -890,7 +1114,7 @@ public final class CitizenWorkService {
             ServerLevel level, SettlementRecord settlement, CitizenRecord citizen, Set<BlockPos> claimed
     ) {
         BuildingRecord farm = workplace(settlement, citizen, BuildingType.MELON_FIELD);
-        if (farm == null) return false;
+        if (farm == null || FarmAccessService.entryDeferred(level,citizen,farm)) return false;
         if(farm.productionSite()!=null || farm.region()!=null)return assignFarm(level,settlement,citizen,claimed);
         if (com.hkin.exiledsettlement.settlement.CommunityLifeService.winter(settlement,
                 com.hkin.exiledsettlement.settlement.CommunityLifeService.day(level))) return false;
@@ -936,7 +1160,7 @@ public final class CitizenWorkService {
                 : workplace(settlement, citizen, BuildingType.FARM_FIELD);
     }
 
-    private static List<BlockPos> farmGroundPositions(BuildingRecord farm) {
+    static List<BlockPos> farmGroundPositions(BuildingRecord farm) {
         if(farm.productionSite()!=null)return farm.productionSite().workCells().stream()
                 .filter(c->c.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.CROP).map(c->c.ground()).toList();
         if(farm.region()!=null)return farm.region().ordered().stream().filter(c->c.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.CROP && farm.region().readyCrops.contains(c.ground().asLong())).map(c->c.ground()).toList();
@@ -1012,7 +1236,7 @@ public final class CitizenWorkService {
         if (ConstructionDebugService.workEnabled(level, settlement)) return false;
         List<BlueprintRecord> candidates = settlement.blueprints().stream()
                 .filter(blueprint -> !blueprint.cancellationQueued())
-                .filter(blueprint -> !siteDeferred(level,citizen,blueprint.id()))
+                .filter(blueprint -> !blueprint.permission.waiting(level) && !siteDeferred(level,citizen,blueprint.id()))
                 .filter(blueprint -> !com.hkin.exiledsettlement.debug.TerrainEvolveDebugService.handles(level,settlement,blueprint))
                 .filter(blueprint -> !publicOnly || blueprint.terrainProject()!=null)
                 .filter(blueprint -> !priorityOnly || WorkTaskService.priority(settlement,blueprint)==0)
@@ -1035,19 +1259,34 @@ public final class CitizenWorkService {
             int connection=b.terrainProject()!=null && b.terrainProject().road?0:1;
             int areaLoad=com.hkin.exiledsettlement.terrain.PublicWorkAreas.applies(settlement,b)
                     ?areaCounts.getOrDefault(com.hkin.exiledsettlement.terrain.PublicWorkAreas.area(b.anchor()),0):0;
-            return new Rank(b,constructionPriority(settlement,b),areaLoad,connection,assigned==0?0:1,fill,(double)assigned/com.hkin.exiledsettlement.terrain.PublicWorkService.demand(level,b),b.anchor().distSqr(citizen.lastPosition()));
+            int priority=RescueAccess.assisting(level,settlement,b)?-1:constructionPriority(settlement,b);
+            return new Rank(b,priority,areaLoad,connection,assigned==0?0:1,fill,(double)assigned/com.hkin.exiledsettlement.terrain.PublicWorkService.demand(level,b),b.anchor().distSqr(citizen.lastPosition()));
         }).sorted(Comparator.comparingInt(Rank::priority).thenComparingInt(Rank::areaLoad).thenComparingInt(Rank::connection).thenComparingInt(Rank::empty).thenComparingDouble(Rank::fill)
                 .thenComparingDouble(Rank::demand).thenComparingDouble(Rank::distance).thenComparing(r->r.site().id())).map(Rank::site).toList();
         var worker=CitizenProjectionService.findProjection(level,citizen);
+        // Neither tree expansion nor the replacement route can change
+        // while this one worker is choosing. Do not retain either on the task.
+        var queryClaims=TreeSurvey.claimsForPlanningPass(level,claimed);
+        var selection=new TerrainService.Selection(level,settlement);
         for (BlueprintRecord blueprint : candidates) {
             if(WorkTaskService.building(settlement,blueprint)
                     && counts.getOrDefault(blueprint.id(),0)>=WorkTaskService.defaultWorkers(blueprint))continue;
-            BlueprintService.PendingPlacement pending = BlueprintService.pendingPlacements(level,blueprint,claimed,citizen.lastPosition()).stream()
+            BlueprintService.PendingPlacement pending = BlueprintService.pendingPlacements(level,blueprint,queryClaims,citizen.lastPosition(),selection).stream()
                     .filter(p->!priorityOnly || WorkTaskService.priorityAt(settlement,blueprint,p.placement().position())==0)
                     .filter(p->WorkTaskService.automaticSlotAvailable(settlement,blueprint,p.placement().position(),counts))
                     .filter(p->worker==null || !worker.constructionTargetDeferred(p.placement().position()))
-                    .filter(p->constructionSupplyAvailable(level,settlement,citizen,blueprint,p.placement())).findFirst().orElse(null);
-            if (pending == null || !claimed.add(pending.placement().position())) continue;
+                    .filter(p->constructionSupplyAvailable(level,settlement,citizen,blueprint,p.placement(),selection)).findFirst().orElse(null);
+            if (pending == null) continue;
+            // Existing priority and load balancing choose the area. Within it, dispatch
+            // to a usable station before asking a resident to walk to another column.
+            var at=pending.placement().position();
+            if(worker!=null && !priorityOnly && TerrainLayerService.automaticGround(settlement,blueprint,at)
+                    && !RescueAccess.assisting(level,settlement,blueprint)){
+                var cell=groundTarget(level,settlement,citizen,worker,at,queryClaims,selection,counts);
+                if(cell!=null && claimed.add(cell.at()))
+                    return citizen.startTask(CitizenWorkState.TO_BLUEPRINT,cell.at(),null,cell.site().id());
+            }
+            if(!claimed.add(at))continue;
             return citizen.startTask(CitizenWorkState.TO_BLUEPRINT,
                     pending.placement().position(), null, blueprint.id());
         }
@@ -1076,36 +1315,25 @@ public final class CitizenWorkService {
     public static int constructionDeliveryCount(SettlementRecord s, CitizenRecord c, int slot) {
         return personalDeliveryCount(s, c, slot);
     }
-    private static boolean constructionSupplyAvailable(ServerLevel level,SettlementRecord s,CitizenRecord c,BlueprintRecord site,BlueprintPlacement placement) {
-        if(com.hkin.exiledsettlement.blueprint.TimedConstructionService.building(site)
-                || com.hkin.exiledsettlement.blueprint.TimedConstructionService.fill(level,site,placement.position())) {
-            var material=placement.material();
-            return material==null || s.creativeCoreInstalled() || countInventoryItem(c,material)>0
-                    || WarehouseConstructionSupply.available(level,s,material,1)
-                    || s.citizens().stream().anyMatch(other->site.id().equals(other.targetBlueprintId()) && countInventoryItem(other,material)>0);
-        }
+    static boolean constructionSupplyAvailable(ServerLevel level,SettlementRecord s,CitizenRecord c,BlueprintRecord site,BlueprintPlacement placement) {
+        return constructionSupplyAvailable(level,s,c,site,placement,null);
+    }
+
+    private static boolean constructionSupplyAvailable(ServerLevel level, SettlementRecord s, CitizenRecord c,
+            BlueprintRecord site, BlueprintPlacement placement, @Nullable TerrainService.Selection selection) {
+        if(site.permission.waiting(level))return false;
+        if(!com.hkin.exiledsettlement.road.PlayerBridgeWork.canDispatch(level,s,site.terrainProject(),c,placement.position()))return false;
+        if(!com.hkin.exiledsettlement.road.BridgeRoadConnections.servedFrom(s,site.terrainProject(),placement.position(),c.lastPosition()))return false;
+        var fill=com.hkin.exiledsettlement.blueprint.TimedConstructionService.currentFill(level,site,placement.position(),selection);
+        if (fill!=null) return com.hkin.exiledsettlement.terrain.FillSupply.canFund(level,s,site,fill);
+        if (site.materials().ordered() || com.hkin.exiledsettlement.blueprint.TimedConstructionService.building(site))
+            return ConstructionOrder.canFund(level,s,site,placement.material(),placement.materialCount());
         if(c.preferredWorksiteId()==null && siteDeferred(level,c,WorkTaskService.mother(s,site,placement.position())))return false;
         var item=site.hasClearanceTarget(placement.position()) || placement.state().isAir()
                 || com.hkin.exiledsettlement.terrain.TerrainService.soft(level.getBlockState(placement.position())) ? null : placement.material();
-        if(item!=null && site.terrainProject()!=null){var plan=site.terrainProject();for(int i:plan.indices(placement.position()))if(plan.steps.get(i).fill()){
-            var chosen=com.hkin.exiledsettlement.terrain.BuriedFillMaterials.choose(level,s,plan,plan.steps.get(i),c);item=chosen.getBlock().asItem();
-        }}
-        final var requiredItem=item;
-        if(requiredItem!=null && !c.hasInventoryItem(stack->stack.is(requiredItem))
-                && c.inventoryCapacityFor(new ItemStack(requiredItem))==0
-                && s.citizens().stream().noneMatch(other->site.id().equals(other.targetBlueprintId())
-                    && canShareSiteMaterial(level,c,other) && other.hasInventoryItem(stack->stack.is(requiredItem))))return false;
-        if(s.creativeCoreInstalled())return true;
-        if(requiredItem!=null && c.findInventorySlot(stack->stack.is(requiredItem))<0 && s.citizens().stream().noneMatch(other->site.id().equals(other.targetBlueprintId()) && other.lastPosition().distSqr(c.lastPosition())<=144 && other.findInventorySlot(stack->stack.is(requiredItem))>=0)
-                && !WarehouseConstructionSupply.available(level,s,requiredItem,1))return false;
-        var current=level.getBlockState(placement.position());
-        var tag=(site.terrainProject()!=null && !placement.state().isAir() || placement.state().is(Blocks.DIRT_PATH))?net.minecraft.tags.ItemTags.SHOVELS:placement.mode()==BlueprintPlacementMode.FARM_TILL?net.minecraft.tags.ItemTags.HOES
-                : placement.state().isAir() && current.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_PICKAXE)?net.minecraft.tags.ItemTags.PICKAXES
-                : placement.state().isAir() && current.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_AXE)?net.minecraft.tags.ItemTags.AXES
-                : placement.state().isAir() && current.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL)?net.minecraft.tags.ItemTags.SHOVELS:null;
-        if(tag==null || c.findInventorySlot(stack->stack.is(tag))>=0)return true;
-        return SettlementInventoryService.warehouses(s).stream().anyMatch(w->WarehouseInventoryService.hasCreativeSupply(level,w)
-                || WarehouseInventoryService.summarize(level,w).keySet().stream().anyMatch(i->new ItemStack(i).is(tag)));
+        // Clearing has no warehouse price. A tool affects labour rate and
+        // vanilla drops at the worker's position, never dispatch permission.
+        return item==null || ConstructionOrder.canFund(level,s,site,item,placement.materialCount());
     }
     private static int assignedBuilderCount(SettlementRecord settlement, UUID blueprintId) {
         return (int) settlement.citizens().stream()
@@ -1113,7 +1341,7 @@ public final class CitizenWorkService {
                 .count();
     }
 
-    private static boolean builderWithinCap(
+    static boolean builderWithinCap(
             SettlementRecord settlement, CitizenRecord citizen, UUID blueprintId
     ) {
         BlueprintRecord blueprint = settlement.blueprint(blueprintId);
@@ -1140,19 +1368,43 @@ public final class CitizenWorkService {
     ) {
         BuildingRecord lodge = workplace(settlement, citizen, BuildingType.HUNTING_LODGE);
         if (lodge == null) return false;
-        for (Animal animal : level.getEntitiesOfClass(Animal.class, area(lodge.position(), 48, 12), CitizenWorkService::huntable)) {
-            if (protectedFromHunting(level, settlement, animal)) continue;
-            if (claimed.add(animal.getUUID())) {
+        var actor=CitizenProjectionService.findTickingProjection(level,citizen);
+        for (Animal animal : huntingTargets(level,settlement,lodge.position())) {
+            if (!claimed.contains(animal.getUUID()) && HuntingGround.pursuit(level,settlement,citizen,actor,animal.blockPosition())) {
+                claimed.add(animal.getUUID());
                 return citizen.startTask(CitizenWorkState.TO_HUNT, animal.blockPosition(), animal.getUUID(), null);
             }
         }
         return false;
     }
 
+    public static boolean smithNeeded(ServerLevel level, SettlementRecord town, boolean engineering, boolean requireInputs) {
+        return !toolStockAtLimit(level,town) && WorkshopTool.needed(level,town,engineering,requireInputs);
+    }
+    public static boolean huntingAvailable(ServerLevel level,SettlementRecord town,BlockPos origin){
+        return !huntingTargets(level,town,origin).isEmpty();
+    }
+    static List<Animal> huntingTargets(ServerLevel level,SettlementRecord town,BlockPos origin){
+        var wild=level.getEntitiesOfClass(Animal.class,area(origin,48,12),animal->
+                (!town.autonomous() || level.isPositionEntityTicking(animal.blockPosition()))
+                        && !protectedFromHunting(level,town,animal));
+        if(!town.autonomous() || wild.isEmpty())return wild;
+        var body=town.citizens().stream().filter(CitizenRecord::canWork)
+                .map(c->CitizenProjectionService.findTickingProjection(level,c)).filter(Objects::nonNull)
+                .findFirst().orElse(null);
+        return wild.stream().sorted(Comparator.comparingDouble(a->a.blockPosition().distSqr(origin)))
+                .filter(a->HuntingGround.offers(level,town,body,a.blockPosition())).toList();
+    }
+
     private static boolean assignToolmaking(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen) {
         BuildingRecord workshop = workplace(settlement, citizen, BuildingType.TOOL_WORKSHOP);
-        return workshop != null && !toolStockAtLimit(level, settlement)
-                && citizen.startTask(CitizenWorkState.TO_TOOL_WORKSHOP, workshop.position(), null, null);
+        if (workshop == null || toolStockAtLimit(level, settlement)) return false;
+        boolean byDemand = settlement.autonomous() && !citizen.hasManualAssignment();
+        WorkshopTool tool = byDemand ? WorkshopTool.choose(level, settlement, citizen) : null;
+        if (byDemand && tool == null) return false;
+        if (!citizen.startTask(CitizenWorkState.TO_TOOL_WORKSHOP, workshop.position(), null, null)) return false;
+        citizen.workshopTool = tool;
+        return true;
     }
 
     private static boolean assignSawmill(
@@ -1163,14 +1415,19 @@ public final class CitizenWorkService {
         if (citizen.findInventorySlot(stack -> isCarpenterInput(stack.getItem())) >= 0) {
             return citizen.startTask(CitizenWorkState.TO_SAWMILL, sawmill.position(), null, null);
         }
-        BuildingRecord warehouse = SettlementInventoryService.warehouses(settlement).stream()
+        BuildingRecord warehouse = sawmillInputWarehouse(level, settlement, citizen.lastPosition());
+        return warehouse != null && citizen.startSawmillSupply(warehouse.id(), sawmill.position());
+    }
+
+    @Nullable
+    private static BuildingRecord sawmillInputWarehouse(ServerLevel level, SettlementRecord settlement, BlockPos from) {
+        return SettlementInventoryService.warehouses(settlement).stream()
                 .filter(BuildingRecord::operational)
                 .filter(candidate -> WarehouseInventoryService.hasCreativeSupply(level, candidate)
                         || WarehouseInventoryService.summarize(level, candidate).keySet().stream()
                         .anyMatch(CitizenWorkService::isCarpenterInput))
-                .min(Comparator.comparingDouble(candidate -> candidate.position().distSqr(citizen.lastPosition())))
+                .min(Comparator.comparingDouble(candidate -> candidate.position().distSqr(from)))
                 .orElse(null);
-        return warehouse != null && citizen.startSawmillSupply(warehouse.id(), sawmill.position());
     }
 
     private static boolean toolStockAtLimit(ServerLevel level, SettlementRecord settlement) {
@@ -1244,10 +1501,12 @@ public final class CitizenWorkService {
             ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
             CitizenRecord citizen, Set<BlockPos> claimedPositions, BlueprintRecord blueprint
     ) {
+        if (WorksiteReturn.workingAbove(level,settlement,blueprint))return false;
         if (assignedBlueprintCleanupCount(settlement, blueprint.id()) >= MAX_DEMOLISHERS_PER_SITE) return false;
         BlueprintPlacement cleanup = BlueprintCancellationService.nextCleanup(level, blueprint, claimedPositions);
         if (cleanup == null) {
-            if (BlueprintCancellationService.nextCleanup(level, blueprint, Set.of()) != null) return false;
+            if (BlueprintCancellationService.nextCleanup(level, blueprint, Set.of()) != null
+                    || !blueprint.temporaryFootings().isEmpty()) return false;
             if (blueprint.cancellationQueued()) {
                 if (settlement.removeBlueprint(blueprint.id())) data.touch();
             } else if (BlueprintService.completeAfterFootingCleanup(
@@ -1283,45 +1542,32 @@ public final class CitizenWorkService {
     private static boolean assignRepair(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
             CitizenRecord citizen, Set<BlockPos> claimed, boolean decoration) {
         if (ConstructionDebugService.workEnabled(level, settlement)) return false;
-        if (settlement.community().policy.equals("emergency")) return false;
+        if (settlement.community().emergencySupply()) return false;
         for (BuildingRecord building : settlement.buildings()) {
             var feature = DecorationService.forBuilding(settlement, building.id());
             if ((feature != null) != decoration) continue;
             if (feature != null && (!DecorationService.allowed(settlement, feature)
                     || settlement.blueprints().stream().anyMatch(b -> !DecorationService.owned(settlement, b.id()) && !b.cancellationQueued()))) continue;
-            for (BlockPos position : List.copyOf(building.repairPositions())) {
-                if (!workerMayRepair(building, position)) continue;
-                if(com.hkin.exiledsettlement.building.MobRecoveryService.owns(settlement,position))continue;
-                BlockState expected = BuildingRepairService.expectedState(level, settlement, building, position);
-                if (expected == null || BuildingRepairService.satisfied(level, building, position)) {
-                    if (building.clearRepairPosition(position)) data.touch();
-                    continue;
-                }
-                var repairTemplate = BlueprintTemplates.createForBuilding(building);
-                var repairPlacement = repairTemplate.placementAt(position);
-                if (repairPlacement != null && com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups
-                        .claimed(repairTemplate, repairPlacement, claimed)) continue;
-                if (claimed.add(position)) {
-                    for (var part : com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups.parts(
-                            repairTemplate, repairPlacement)) claimed.add(part.position());
-                    return citizen.startRepair(building.id(), position);
-                }
-            }
+            if (claimRepair(level,data,settlement,citizen,claimed,building,building.repairPositions())) return true;
         }
-        if (decoration) return false;
-        for (BlockPos position : List.copyOf(settlement.roadRepairPositions())) {
-            if(com.hkin.exiledsettlement.building.MobRecoveryService.owns(settlement,position))continue;
-            BlockState expected = BuildingRepairService.expectedState(level, settlement, null, position);
-            if (expected == null || level.getBlockState(position).equals(expected)) {
-                if (settlement.clearRoadRepair(position)) data.touch();
+        return !decoration && claimRepair(level,data,settlement,citizen,claimed,null,settlement.roadRepairPositions());
+    }
+
+    private static boolean claimRepair(ServerLevel level,SettlementSavedData data,SettlementRecord town,
+            CitizenRecord worker,Set<BlockPos> claimed,@Nullable BuildingRecord building,Set<BlockPos> damage) {
+        if (damage.isEmpty()) return false;
+        for (var at : List.copyOf(damage)) {
+            var check=town.repairs.inspect(level,town,building,at);
+            if (check.resolved()) {
+                if (BuildingRepairService.clearRepair(town,building,at)) data.touch();
                 continue;
             }
-            // Live automatic roads already have shared, supported earthwork
-            // and paid paving. Do not bypass that chain with a separate direct
-            // path-block repair; keep the damage record until real restoration.
-            if (settlement.autoRoads().routes.values().stream()
-                    .anyMatch(route -> !route.suppressed && route.containsCell(position))) continue;
-            if (claimed.add(position)) return citizen.startRepair(null, position);
+            if (!check.ready()) continue;
+            var action=check.action();
+            if (action.footprint().stream().anyMatch(claimed::contains) || !action.funded(level,town)) continue;
+            if (!worker.startRepair(building==null ? null : building.id(),at)) return false;
+            claimed.addAll(action.footprint());
+            return true;
         }
         return false;
     }
@@ -1344,10 +1590,7 @@ public final class CitizenWorkService {
             citizen.setActivity(CitizenActivity.BLOCKED, "FORESTRY_SAPLINGS_MISSING");
             return false;
         }
-        var plantingPositions=treeFarm.productionSite()!=null?treeFarm.productionSite().workCells().stream()
-                .filter(cell->cell.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.FOREST)
-                .map(cell->cell.ground().above()).toList():treeFarm.servicePositions();
-        for (BlockPos planting : plantingPositions) {
+        for (BlockPos planting : plantingGrid(treeFarm)) {
             if (!isTreeFarmPlantingGrid(treeFarm, planting) || claimed.contains(planting)
                     || forestryTargetDeferred(level, citizen, planting)
                     || treeFarmPlantingPlan(level, treeFarm, planting, null) == null) continue;
@@ -1364,7 +1607,17 @@ public final class CitizenWorkService {
         return false;
     }
 
-    private static List<BlockPos> forestryTargets(ServerLevel level, BuildingRecord treeFarm) {
+    static List<BlockPos> plantingGrid(BuildingRecord farm){
+        return farm.productionSite()!=null?farm.productionSite().workCells().stream()
+                .filter(cell->cell.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.FOREST)
+                .map(cell->cell.ground().above()).toList():farm.servicePositions();
+    }
+    static boolean canSowTree(ServerLevel level,BuildingRecord farm,BlockPos at,Item seed){
+        if(!(seed instanceof net.minecraft.world.item.BlockItem block))return false;
+        var plan=treeFarmPlantingPlan(level,farm,at,block.getBlock().defaultBlockState());
+        return plan!=null && plan.state().is(block.getBlock());
+    }
+    static List<BlockPos> forestryTargets(ServerLevel level, BuildingRecord treeFarm) {
         Map<UUID, ForestryTargets> cache = FORESTRY_TARGETS.computeIfAbsent(level, ignored -> new HashMap<>());
         long now = level.getGameTime();
         ForestryTargets cached = cache.get(treeFarm.id());
@@ -1372,10 +1625,10 @@ public final class CitizenWorkService {
         cache.entrySet().removeIf(entry -> entry.getValue().expiresAt() <= now);
         Set<BlockPos> trunks = new LinkedHashSet<>();
         Set<BlockPos> remainingRoots = new LinkedHashSet<>();
-        int minX = treeFarm.minCorner().getX() + 1;
-        int maxX = treeFarm.maxCorner().getX() - 1;
-        int minZ = treeFarm.minCorner().getZ() + 1;
-        int maxZ = treeFarm.maxCorner().getZ() - 1;
+        int minX = treeFarm.workingLand().min().getX() + 1;
+        int maxX = treeFarm.workingLand().max().getX() - 1;
+        int minZ = treeFarm.workingLand().min().getZ() + 1;
+        int maxZ = treeFarm.workingLand().max().getZ() - 1;
         var columns=new ArrayList<BlockPos>();
         if(treeFarm.productionSite()!=null) {
             for(var cell:treeFarm.productionSite().workCells())if(cell.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.FOREST)
@@ -1407,10 +1660,18 @@ public final class CitizenWorkService {
         return result;
     }
 
+    // Keep at least three cells between young trees and structural posts, without
+    // weakening the five-block spacing or counting the shelter as harvestable wood.
+    private static int plantingOrigin(BuildingRecord farm, int min, int max) {
+        if (!farm.primaryMaterials() || max-min < 6) return min+2;
+        return min + 3 + (max-min-6)%5/2;
+    }
+
     private static boolean isTreeFarmPlantingGrid(BuildingRecord treeFarm, BlockPos position) {
         if(treeFarm.productionSite()!=null)return treeFarm.productionSite().plantingGrid(position);
-        int originX = treeFarm.region()==null?treeFarm.minCorner().getX()+2:treeFarm.region().gridX;
-        int originZ = treeFarm.region()==null?treeFarm.minCorner().getZ()+2:treeFarm.region().gridZ;
+        var land = treeFarm.workingLand();
+        int originX = treeFarm.region()==null ? plantingOrigin(treeFarm,land.min().getX(),land.max().getX()) : treeFarm.region().gridX;
+        int originZ = treeFarm.region()==null ? plantingOrigin(treeFarm,land.min().getZ(),land.max().getZ()) : treeFarm.region().gridZ;
         return Math.floorMod(position.getX() - originX, 5) == 0
                 && Math.floorMod(position.getZ() - originZ, 5) == 0;
     }
@@ -1420,20 +1681,15 @@ public final class CitizenWorkService {
     ) {
         BuildingRecord hut = workplace(settlement, citizen, BuildingType.FISHING_HUT);
         if (hut == null) return false;
-        for (BlockPos water : BlockPos.betweenClosed(
-                hut.position().offset(-12, -4, -12), hut.position().offset(12, 4, 12))) {
-            if (!level.getFluidState(water).is(FluidTags.WATER)) continue;
-            for (Direction direction : Direction.Plane.HORIZONTAL) {
-                BlockPos shore = water.relative(direction);
-                BlockPos standing = shore.above();
-                if (level.getBlockState(shore).isFaceSturdy(level, shore, Direction.UP)
-                        && level.getBlockState(standing).getCollisionShape(level, standing).isEmpty()
-                        && claimed.add(standing.immutable())) {
-                    return citizen.startTask(CitizenWorkState.TO_FISH, standing, null, null);
-                }
-            }
-        }
-        return false;
+        var actor=CitizenProjectionService.findTickingProjection(level,citizen);
+        if(actor==null)return false;
+        var options=FishingGround.stations(level,settlement,hut.position(),48).stream()
+                .filter(p->!claimed.contains(p) && actor.canStandAtPosition(p))
+                .sorted(Comparator.comparingDouble(p->p.distSqr(actor.blockPosition()))).toList();
+        var station=actor.findReachableStation(options);
+        if(station==null || !citizen.startTask(CitizenWorkState.TO_FISH,station,null,null))return false;
+        claimed.add(station);
+        return true;
     }
 
     private static void collectOutput(
@@ -1446,8 +1702,10 @@ public final class CitizenWorkService {
         if(source!=null && source.type()==BuildingType.MINE && !mineRestCollection(level,settlement,citizen)) {
             clear(data,citizen,entity);return;
         }
-        if (!usable(source) || !usable(warehouse, BuildingType.WAREHOUSE)) {
-            clear(data, citizen, entity);
+        if (!usable(source) || !SettlementInventoryService.operationalStorage(warehouse)) {
+            if (citizen.profession() == CitizenProfession.WORKER && deliverableSlot(citizen) >= 0)
+                finishOutputCollection(data, citizen, entity);
+            else clear(data, citizen, entity);
             return;
         }
         boolean keeping = citizen.profession() == CitizenProfession.WAREHOUSE_KEEPER;
@@ -1467,9 +1725,24 @@ public final class CitizenWorkService {
             if (changed == 0) clear(data, citizen, entity);
             data.touch(); return;
         }
+        boolean ordinaryHaul = citizen.profession() == CitizenProfession.WORKER;
+        int room = ordinaryHaul ? remainingHaulRoom(level, warehouse, citizen) : Integer.MAX_VALUE;
+        int cargoSlot = ordinaryHaul ? deliverableSlot(citizen) : -1;
+        ItemStack aboard = cargoSlot < 0 ? ItemStack.EMPTY : citizen.inventoryItem(cargoSlot);
+        if (room == 0) {
+            finishOutputCollection(data, citizen, entity);
+            return;
+        }
         Set<Item> loadable = keeping && !consolidate
                 ? warehouseTransferItems(level, source, warehouse, citizen)
-                : loadableOutputItems(level, source, citizen);
+                : loadableOutputItems(level, source, citizen, warehouse);
+        if (!aboard.isEmpty()) {
+            var remaining = singleHaulLoad(level, citizen, source, warehouse);
+            if (remaining == null || !ItemStack.isSameItemSameComponents(remaining.stack(), aboard)) {
+                finishOutputCollection(data, citizen, entity);
+                return;
+            }
+        }
         if(source.type()==BuildingType.MINE)loadable.removeIf(item->!WarehouseInventoryService.canAccept(level,warehouse,new ItemStack(item)));
         if (loadable.isEmpty()) {
             finishOutputCollection(data, citizen, entity);
@@ -1477,6 +1750,10 @@ public final class CitizenWorkService {
         }
         BlockPos target = WarehouseInventoryService.reserveExtractionPosition(level, source, entity, loadable);
         if (target == null) {
+            if (citizen.profession() == CitizenProfession.WORKER && deliverableSlot(citizen) >= 0) {
+                finishOutputCollection(data, citizen, entity);
+                return;
+            }
             waitForWarehouseStation(level, data, citizen, entity, source, CitizenActivity.TO_OUTPUT_CONTAINER);
             return;
         }
@@ -1491,12 +1768,17 @@ public final class CitizenWorkService {
                 clear(data, citizen, entity);
                 return;
             }
+            boolean firstLoad = ordinaryHaul && aboard.isEmpty();
             int loaded = 0;
-            for (int attempt = 0; attempt < CitizenRecord.INVENTORY_SIZE && citizen.hasInventoryCapacity(); attempt++) {
+            for (int attempt = 0; attempt < CitizenRecord.INVENTORY_SIZE && loaded < room && citizen.hasInventoryCapacity(); attempt++) {
                 ItemStack extracted = ItemStack.EMPTY;
                 for (Item item : loadable) {
                     extracted = WarehouseInventoryService.extractItemForResident(level, source, entity, item,
-                            Math.min(TRANSFER_STACK_LIMIT, citizen.inventoryCapacityFor(new ItemStack(item))));
+                            Math.min(TRANSFER_STACK_LIMIT, room - loaded), stack -> {
+                                if (ordinaryHaul && (!WarehouseInventoryService.canAccept(level, warehouse, stack)
+                                        || !aboard.isEmpty() && !ItemStack.isSameItemSameComponents(aboard, stack))) return 0;
+                                return citizen.inventoryCapacityFor(stack);
+                            });
                     if (!extracted.isEmpty()) break;
                 }
                 if (extracted.isEmpty()) break;
@@ -1507,10 +1789,22 @@ public final class CitizenWorkService {
                 if (inserted <= 0) break;
                 loaded += inserted;
             }
-            if (loaded > 0 && !(keeping ? warehouseTransferItems(level, source, warehouse, citizen)
-                    : loadableOutputItems(level, source, citizen)).isEmpty()) {
+            if (loaded > 0 && loaded < room && !(keeping ? warehouseTransferItems(level, source, warehouse, citizen)
+                    : loadableOutputItems(level, source, citizen, warehouse)).isEmpty()) {
                 WarehouseInventoryService.releaseInteractionPosition(level, entity);
                 setActivity(data, citizen, entity, CitizenActivity.TO_OUTPUT_CONTAINER, "");
+                data.touch();
+                return;
+            }
+            if (firstLoad && loaded > 0 && collectOnReturn(level, settlement, citizen, source, warehouse)) {
+                WarehouseInventoryService.releaseInteractionPosition(level, entity);
+                entity.stopSettlementNavigation();
+                var next = settlement.building(citizen.sourceBuildingId());
+                var items = loadableOutputItems(level, next, citizen, warehouse);
+                var station = WarehouseInventoryService.reserveExtractionPosition(level, next, entity, items);
+                if (station != null && !nearWorkPosition(entity, station)) {
+                    moveToWarehouseStation(level, data, citizen, entity, station, CitizenActivity.TO_OUTPUT_CONTAINER);
+                }
                 data.touch();
                 return;
             }
@@ -1523,13 +1817,24 @@ public final class CitizenWorkService {
     private static Set<Item> loadableOutputItems(
             ServerLevel level, BuildingRecord source, CitizenRecord citizen
     ) {
+        return loadableOutputItems(level, source, citizen, null);
+    }
+
+    private static boolean canLoadOutput(@Nullable CitizenRecord citizen, ItemStack stack) {
+        return !stack.isEmpty() && !stack.is(com.hkin.exiledsettlement.registry.ModItems.CREATIVE_SUPPLY_CORE.get())
+                && (citizen==null || citizen.inventoryCapacityFor(stack)>0);
+    }
+
+    private static Set<Item> loadableOutputItems(
+            ServerLevel level, BuildingRecord source, @Nullable CitizenRecord citizen, @Nullable BuildingRecord destination
+    ) {
         Set<Item> items = new LinkedHashSet<>();
         for (var containerAt : WarehouseInventoryService.loadedContainers(level, source)) {
             Container container = containerAt.container();
             for (int slot = 0; slot < container.getContainerSize(); slot++) {
                 ItemStack stack = container.getItem(slot);
-                if (!stack.isEmpty() && !stack.is(com.hkin.exiledsettlement.registry.ModItems.CREATIVE_SUPPLY_CORE.get())
-                        && citizen.inventoryCapacityFor(stack) > 0) items.add(stack.getItem());
+                if (canLoadOutput(citizen, stack) && (destination == null || citizen==null || citizen.profession() != CitizenProfession.WORKER
+                        || WarehouseInventoryService.canAccept(level, destination, stack))) items.add(stack.getItem());
             }
         }
         return items;
@@ -1611,6 +1916,14 @@ public final class CitizenWorkService {
             return;
         }
         if (useWarehouse && !WarehouseInventoryService.canInteract(level, warehouse, entity)) {
+            if (CampStorageAccess.applies(warehouse) && entity.onGround()
+                    && entity.navigationFeetPosition().getY() == target.getY()
+                    && !entity.isCenteredOnConstructionBlock(target)
+                    && WarehouseInventoryService.canStand(level, target)
+                    && walkToLoadingPointCenter(level, entity, target)) {
+                setActivity(data, citizen, entity, CitizenActivity.FETCHING_EQUIPMENT, "");
+                return;
+            }
             abandonSupplyStation(level, entity);
             CitizenEquipmentService.deferOptionalTrip(level,citizen);
             finishEquipmentWork(level,data,settlement,citizen,entity);
@@ -1621,9 +1934,7 @@ public final class CitizenWorkService {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "CORE_SUPPLY_INACCESSIBLE");
             return;
         }
-        int carryLimit = Math.min(required==Items.DIRT && citizen.profession()==CitizenProfession.WORKER
-                        ? PitEscapeService.RESERVE-citizen.pitReserve().getCount()
-                        : CitizenEquipmentService.isForestrySeed(required) ? 16 : 1,
+        int carryLimit = Math.min(CitizenEquipmentService.isForestrySeed(required) ? 16 : 1,
                 citizen.equipmentCapacityFor(new ItemStack(required)));
         ItemStack extracted = useWarehouse
                 ? WarehouseInventoryService.extractItemForResident(
@@ -1663,7 +1974,8 @@ public final class CitizenWorkService {
             clear(data,citizen,entity);return; // Retain carried items for the next rest period or local mine storage.
         }
         BuildingRecord warehouse = settlement.building(citizen.targetBuildingId());
-        int allowed = personalDeliveryCount(settlement, citizen, citizen.activeSlot());
+        int allowed = Math.max(personalDeliveryCount(settlement, citizen, citizen.activeSlot()),
+                SpecialistToolSupply.returnCount(level, settlement, citizen, citizen.activeSlot()));
         if (allowed <= 0) {
             int next = deliverableSlot(settlement, citizen, true);
             if (next < 0) { clear(data, citizen, entity); syncHeldItem(citizen, entity); return; }
@@ -1687,9 +1999,33 @@ public final class CitizenWorkService {
         }
         BlockPos target = WarehouseInventoryService.reserveInsertionPosition(level, warehouse, entity, carried);
         if (target == null) {
+            if (SurfaceHaulRoute.deliveryWithoutStation(level,settlement,citizen,entity,warehouse)) {
+                setActivity(data,citizen,entity,CitizenActivity.TO_WAREHOUSE,"");
+                return;
+            }
+            // A station can be unreachable before navigation has a target. After a stationary
+            // wait allow the standard pit proof, protected placement and real inventory debit.
+            var feet = entity.navigationFeetPosition();
+            if (settlement.autonomous() && citizen.profession() == CitizenProfession.WORKER
+                    && warehouse.position().getY() - feet.getY() >= 2) {
+                var old = STRANDED.get(citizen);
+                long now = level.getGameTime();
+                if (old == null || !old.feet().equals(feet) || !old.warehouse().equals(warehouse.id())) {
+                    STRANDED.put(citizen,new StrandedHauler(feet.immutable(),warehouse.id(),now+60));
+                } else if (now >= old.retry()) {
+                    STRANDED.put(citizen,new StrandedHauler(feet.immutable(),warehouse.id(),now+200));
+                    var step = PitEscapeService.stepTowardOpening(level,settlement,citizen,entity);
+                    if (step != null && entity.beginAdjacentConstructionMovement(step,.65)) {
+                        setActivity(data,citizen,entity,CitizenActivity.TO_WAREHOUSE,"");
+                        return;
+                    }
+                    if (PitEscapeService.request(level,settlement,citizen,entity)) return;
+                }
+            }
             waitForWarehouseStation(level, data, citizen, entity, warehouse, CitizenActivity.TO_WAREHOUSE);
             return;
         }
+        STRANDED.remove(citizen);
         if (nearWorkPosition(entity, target)) {
             if (!WarehouseInventoryService.canInteract(level, warehouse, entity)) {
                 if (continueWarehouseEntry(level, warehouse, entity, target)) {
@@ -1706,6 +2042,7 @@ public final class CitizenWorkService {
                 return;
             }
             ItemStack remaining = WarehouseInventoryService.insertForResident(level, warehouse, entity, carried);
+            settlement.ledger().delivered(citizen,warehouse,carried,carried.getCount()-remaining.getCount());
             if (carried.getCount() > remaining.getCount()) com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(
                     level,citizen,"warehouse_deposit",warehouse.position(),
                     net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(carried.getItem()).toString(),carried.getCount()-remaining.getCount());
@@ -1739,6 +2076,10 @@ public final class CitizenWorkService {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "OUTPUT_FULL");
             return;
         }
+        if (SurfaceHaulRoute.stalledDelivery(level,settlement,citizen,entity,warehouse,target)) {
+            setActivity(data,citizen,entity,CitizenActivity.TO_WAREHOUSE,"");
+            return;
+        }
         moveToWarehouseStation(level, data, citizen, entity, target, CitizenActivity.TO_WAREHOUSE);
     }
 
@@ -1755,6 +2096,10 @@ public final class CitizenWorkService {
         var block = level.getBlockState(target).getBlock();
         if (block instanceof net.minecraft.world.level.block.DoorBlock
                 || block instanceof FenceGateBlock) return false;
+        return walkToLoadingPointCenter(level, entity, target);
+    }
+
+    private static boolean walkToLoadingPointCenter(ServerLevel level, SettlementCitizenEntity entity, BlockPos target) {
         double x = target.getX() + 0.5D, z = target.getZ() + 0.5D;
         if (!level.noCollision(entity, entity.getBoundingBox().expandTowards(x - entity.getX(), 0, z - entity.getZ()))) return false;
         // The navigator can already consider this node reached. MoveControl still
@@ -1767,13 +2112,17 @@ public final class CitizenWorkService {
     /** One bounded backpack pass; every insertion still requires physically reachable storage. */
     private static void depositRestCargo(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
             CitizenRecord citizen, SettlementCitizenEntity entity, BuildingRecord warehouse) {
+        int selected = citizen.activeSlot();
+        int requestedReturn = SpecialistToolSupply.returnCount(level, settlement, citizen, selected);
         for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
             int count = personalDeliveryCount(settlement, citizen, slot);
+            if (slot == selected) count = Math.max(count, requestedReturn);
             if (count <= 0) continue;
             ItemStack stack = citizen.inventoryItem(slot);
             ItemStack remaining = WarehouseInventoryService.insertForResident(level, warehouse, entity, stack.copyWithCount(count));
             int deposited = count - remaining.getCount();
             if (deposited > 0) {
+                settlement.ledger().delivered(citizen,warehouse,stack,deposited);
                 com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"warehouse_deposit",warehouse.position(),
                         net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(stack.getItem()).toString(),deposited);
                 citizen.selectActiveSlot(slot);
@@ -1828,7 +2177,7 @@ public final class CitizenWorkService {
         }
         BlockState targetState = level.getBlockState(target);
         BlockPos ground = targetState.getBlock() instanceof CropBlock ? target.below() : target;
-        if (!enterFarmWorkArea(level,data,citizen,entity,farm,target)) return;
+        if (!enterFarmWorkArea(level,data,settlement,citizen,entity,farm,target)) return;
         if (!farmActionReady(level, citizen)) return;
         int toolSlot = CitizenEquipmentService.toolSlotForWork(citizen);
 
@@ -1877,6 +2226,7 @@ public final class CitizenWorkService {
                 com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"farm_harvest",cropPosition,
                         net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(drop.getItem()).toString(),drop.getCount());
                 ItemStack remaining = citizen.insertIntoInventory(drop);
+                settlement.ledger().gathered(TownLedger.Flow.HARVEST,citizen,farm,drop,remaining);
                 if (!remaining.isEmpty()) {
                     inventoryFull = true;
                     Block.popResource(level, cropPosition, remaining);
@@ -1893,7 +2243,9 @@ public final class CitizenWorkService {
         if(seed==Items.WHEAT_SEEDS && com.hkin.exiledsettlement.settlement.WarehouseStewardService.pauseWheat(level,settlement)) {
             finishFarmTask(level,data,settlement,citizen,entity);return;
         }
-        ItemStack plantingSeed = citizen.extractInventoryItem(stack -> stack.is(seed), 1);
+        int seedSlot=citizen.findInventorySlot(stack -> stack.is(seed));
+        boolean freshSeed=seedSlot>=0 && citizen.cargo().fresh(citizen.inventoryItem(seedSlot),1)>0;
+        ItemStack plantingSeed = citizen.extractInventorySlot(seedSlot,1);
         if (plantingSeed.isEmpty()) {
             BuildingRecord warehouse = SettlementInventoryService.supplyWarehouse(
                     level, settlement, entity.blockPosition(), seed);
@@ -1914,6 +2266,7 @@ public final class CitizenWorkService {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "PROTECTED_AREA");
             return;
         }
+        settlement.ledger().sow(citizen,farm,plantingSeed,freshSeed);
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"farm_plant",cropPosition,
                 net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(seed).toString(),1);
         finishFarmTask(level, data, settlement, citizen, entity);
@@ -1926,7 +2279,7 @@ public final class CitizenWorkService {
         BlockPos target = citizen.targetPosition();
         BuildingRecord farm = workplace(settlement, citizen, BuildingType.MELON_FIELD);
         if (target == null || farm == null) { clear(data, citizen, entity); return; }
-        if (!enterFarmWorkArea(level,data,citizen,entity,farm,target)) return;
+        if (!enterFarmWorkArea(level,data,settlement,citizen,entity,farm,target)) return;
         if (!farmActionReady(level, citizen)) return;
         int toolSlot = CitizenEquipmentService.toolSlotForWork(citizen);
 
@@ -1944,6 +2297,7 @@ public final class CitizenWorkService {
             }
             for (ItemStack drop : drops) {
                 ItemStack remaining = citizen.insertIntoInventory(drop);
+                settlement.ledger().gathered(TownLedger.Flow.HARVEST,citizen,farm,drop,remaining);
                 if (!remaining.isEmpty()) Block.popResource(level, target, remaining);
             }
             citizen.damageInventoryItem(toolSlot, 1);
@@ -1997,7 +2351,7 @@ public final class CitizenWorkService {
         if(!cleared.failure().isEmpty()) {
             setActivity(data,citizen,entity,CitizenActivity.BLOCKED,cleared.failure());return true;
         }
-        for(var drop:cleared.drops()){var extra=citizen.insertIntoInventory(drop);if(!extra.isEmpty())Block.popResource(level,cover,extra);}
+        for(var drop:cleared.drops()){var extra=ResidentIntake.salvage(settlement,citizen,citizen.workBuildingId(),cover,drop);if(!extra.isEmpty())Block.popResource(level,cover,extra);}
         setActivity(data,citizen,entity,CitizenActivity.FARMING,"");
         entity.swing(net.minecraft.world.InteractionHand.MAIN_HAND);data.touch();return true;
     }
@@ -2014,8 +2368,8 @@ public final class CitizenWorkService {
             return;
         }
         Item seed = BuildingProductionService.plantingSeed(farm, citizen.targetPosition());
-        if (usable(warehouse,BuildingType.WAREHOUSE) && !WarehouseInventoryService.hasCreativeSupply(level,warehouse)
-                && WarehouseInventoryService.countItem(level,warehouse,seed)==0) {
+        if (citizen.targetBuildingId() != null && (!SettlementInventoryService.operationalStorage(warehouse)
+                || !WarehouseInventoryService.hasCreativeSupply(level,warehouse) && WarehouseInventoryService.countItem(level,warehouse,seed)==0)) {
             // A previous trip can outlive the stock it was routed to. Resolve the
             // current real supplier again, then use an installed creative core only
             // through its normal on-site collection path when no stocked supplier exists.
@@ -2027,7 +2381,7 @@ public final class CitizenWorkService {
             citizen.returnToFarm();citizen.fetchFarmInput(replacement==null?null:replacement.id());
             warehouse=replacement;
         }
-        boolean useWarehouse = usable(warehouse, BuildingType.WAREHOUSE);
+        boolean useWarehouse = SettlementInventoryService.operationalStorage(warehouse);
         boolean coreSupply = settlement.creativeCoreInstalled();
         boolean virtualSupply = useWarehouse
                 ? WarehouseInventoryService.hasCreativeSupply(level, warehouse) : coreSupply;
@@ -2060,9 +2414,10 @@ public final class CitizenWorkService {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "CORE_SUPPLY_INACCESSIBLE");
             return;
         }
-        int seedStackLimit = new ItemStack(seed).getMaxStackSize();
+        int seedStackLimit = Math.min(new ItemStack(seed).getMaxStackSize(),
+                FarmSowing.assess(level,settlement).fetch(farm,seed));
         ItemStack extracted = useWarehouse
-                ? WarehouseInventoryService.extractItemForResident(level, warehouse, entity, seed, seedStackLimit)
+                ? WarehouseInventoryService.extractItemForResident(level, warehouse, entity, seed, seedStackLimit, citizen::inventoryCapacityFor)
                 : ItemStack.EMPTY;
         if (extracted.isEmpty() && virtualSupply) extracted = new ItemStack(seed, seedStackLimit);
         if (extracted.isEmpty()) {
@@ -2071,6 +2426,7 @@ public final class CitizenWorkService {
             return;
         }
         ItemStack remaining = citizen.insertIntoInventory(extracted);
+        FarmSowing.assess(level,settlement);
         if (!remaining.isEmpty()) {
             if (useWarehouse) {
                 WarehouseInventoryService.insertForResident(level, warehouse, entity, remaining);
@@ -2079,7 +2435,7 @@ public final class CitizenWorkService {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "INVENTORY_FULL");
             return;
         }
-        if (usable(warehouse, BuildingType.WAREHOUSE)
+        if (useWarehouse
                 && countInventoryItem(citizen, seed) < seedStackLimit
                 && citizen.inventoryCapacityFor(new ItemStack(seed)) > 0
                 && WarehouseInventoryService.countItem(level, warehouse, seed) > 0) {
@@ -2125,23 +2481,16 @@ public final class CitizenWorkService {
         }
         BlockPos feet = constructionFeetPosition(entity);
         for (BlueprintRecord site : settlement.blueprints()) {
-            if (previousExit != null && !previousExit.siteId().equals(site.id())) continue;
-            boolean onSupport = occupiedTemporarySupport(level, site, feet) != null;
-            var template=BlueprintTemplates.create(site);
-            var roof=template.placementAt(feet.below());
-            boolean onNearbyRoof = !ConstructionSiteController.groundWork(site)
-                    && feet.getY() > template.minCorner().getY() + 2
-                    && roof!=null && roof.mode().isFinalStructure() && !roof.state().isAir()
-                    && BlueprintService.matchesPlacedState(level.getBlockState(feet.below()),roof.state())
-                    && site.temporaryFootings().entrySet().stream().anyMatch(e -> e.getKey().distSqr(feet)<=100
-                    && level.hasChunkAt(e.getKey()) && level.getBlockState(e.getKey()).is(Block.byItem(e.getValue())));
-            if (!onSupport && !onNearbyRoof && (previousExit == null || !previousExit.siteId().equals(site.id()))) continue;
-            if (previousExit == null || !previousExit.siteId().equals(site.id())) {
+            if (previousExit == null) {
+                if (!site.hasTemporaryFootings()) continue;
+                if (occupiedTemporarySupport(level, site, feet) == null && !onRoofNearScaffold(level, site, feet)) continue;
                 entity.finishConstructionMovement();
                 entity.getNavigation().stop();
                 CitizenNavigationReservationService.releaseStation(level, entity.getUUID());
                 previousExit = new ScaffoldLogisticsExit(site.id());
                 LOGISTICS_EXITS.put(entity, previousExit);
+            } else if (!previousExit.siteId().equals(site.id())) {
+                continue;
             }
             var exit = previousExit;
             if (exit.advance(level, site, entity, WALK_SPEED)) {
@@ -2159,359 +2508,16 @@ public final class CitizenWorkService {
         return false;
     }
 
-    private static void fetchConstructionMaterial(
-            ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-            CitizenRecord citizen, SettlementCitizenEntity entity
-    ) {
-        if (releaseUnauthorizedConstruction(level, data, settlement, citizen, entity)) return;
-        boolean footingRequest = citizen.workState() == CitizenWorkState.TO_FOOTING_SUPPLY;
-        BlueprintRecord blueprint = settlement.blueprint(citizen.targetBlueprintId());
-        BuildingRecord warehouse = settlement.building(citizen.targetBuildingId());
-        if (leaveScaffoldingBeforeLogistics(level, data, settlement, citizen, entity)) return;
-        if (blueprint != null && !builderWithinCap(settlement, citizen, blueprint.id())) {
-            clear(data, citizen, entity);
-            if (assignPersonalDelivery(level, settlement, citizen)) syncHeldItem(citizen, entity);
-            data.touch();
-            return;
-        }
-        BlueprintService.PendingPlacement pending = blueprint == null || citizen.targetPosition() == null
-                ? null : BlueprintService.pendingAt(level, blueprint, citizen.targetPosition());
-        // Recheck the current phase BEFORE requiring a supply source. An old structural
-        // fetch can become unnecessary when live obstacles reopen clearance; retaining
-        // it would occupy a building seat forever despite there being free excavation.
-        boolean obsoleteFooting = footingRequest && blueprint != null
-                && (ConstructionSiteController.groundWork(blueprint) || citizen.targetPosition() == null
-                    || !blueprint.hasTemporaryFooting(citizen.targetPosition()));
-        if (blueprint != null && (obsoleteFooting || !footingRequest && (pending == null || pending.placement().material() == null))) {
-            var claimed = settlement.citizens().stream().filter(other -> other != citizen
-                    && blueprint.id().equals(other.targetBlueprintId()))
-                    .map(CitizenRecord::targetPosition).filter(Objects::nonNull)
-                    .collect(java.util.stream.Collectors.toSet());
-            var next = BlueprintService.nextUnclaimedPending(level,data,blueprint,claimed,entity.blockPosition());
-            releaseSupplyStation(level,entity);
-            clear(data,citizen,entity);
-            if (next != null) citizen.startTask(CitizenWorkState.TO_BLUEPRINT,next.placement().position(),null,blueprint.id());
-            data.touch();return;
-        }
-        Item required = footingRequest ? Items.SCAFFOLDING : pending == null ? null : pending.placement().material();
-        if (!footingRequest && pending != null && blueprint.terrainProject() != null) {
-            var plan = blueprint.terrainProject();
-            var step = plan.steps.get(-pending.index() - 1);
-            if (com.hkin.exiledsettlement.terrain.BuriedFillMaterials.flexible(level, settlement, plan, step)) {
-                required = com.hkin.exiledsettlement.terrain.BuriedFillMaterials.choose(level, settlement, plan, step, citizen).getBlock().asItem();
-                // A carried ordinary filler already pays for this cell. A different
-                // warehouse palette must not force an unnecessary resupply trip.
-                if (selectInventoryItem(citizen, required)) {
-                    releaseSupplyStation(level, entity);
-                    citizen.returnToBlueprint();
-                    syncHeldItem(citizen, entity);
-                    data.touch();
-                    return;
-                }
-            }
-        }
-        if (blueprint == null) {
-            clear(data, citizen, entity);
-            return;
-        }
-        // Having one usable item is not evidence that this supply visit is done.
-        // A previous station may have yielded only one item; continue filling
-        // the batch at the next reachable container before returning to work.
-        if (!footingRequest && required != null && countInventoryItem(citizen, required) == 0
-                && shareSiteMaterial(level, settlement, citizen, required, 64) > 0) {
-            releaseSupplyStation(level, entity);
-            citizen.returnToBlueprint();
-            syncHeldItem(citizen, entity);
-            data.touch();
-            return;
-        }
-        if (required != null && (warehouse == null || !WarehouseConstructionSupply.available(level,settlement,warehouse,required,1))) {
-            var replacement=WarehouseConstructionSupply.warehouse(level,settlement,entity.blockPosition(),required);
-            if(replacement!=null && (blueprint.terrainProject()==null || blueprint.terrainProject().playerBridge==null
-                    || blueprint.terrainProject().playerBridge.supplyingBank(replacement.position()))) warehouse=replacement;
-        }
-        if (!footingRequest && required != null && DecorationService.owned(settlement, blueprint.id())
-                && (warehouse==null || !WarehouseConstructionSupply.available(level,settlement,warehouse,required,1))) {
-            DecorationCrafting.craft(level, settlement, citizen, Map.of(required, 1));
-            if (selectInventoryItem(citizen, required)) { citizen.returnToBlueprint(); data.touch(); return; }
-            warehouse = DecorationCrafting.warehouse(level, settlement, citizen, required);
-        }
-        if (blueprint != null && required != null && siteSupplyReservedByOther(level, settlement, blueprint, citizen, required,
-                footingRequest)) {
-            releaseSupplyStation(level, entity);
-            entity.stopSettlementNavigation();
-            setActivity(data, citizen, entity, CitizenActivity.FETCHING_BUILD_MATERIAL,
-                    "SITE_SUPPLY_RESERVED");
-            yieldUnreachableSite(level,data,settlement,blueprint,citizen,entity);
-            return;
-        }
-        boolean directCoreSupply = settlement.creativeCoreInstalled();
-        // An installed creative core is the authoritative infinite construction
-        // source. A warehouse that happened to become operational mid-build may
-        // contain a few returned stacks, but routing the next footing refill
-        // there can make a builder queue behind finished workers and then run
-        // out before the warehouse has the full requested batch. Keep creative
-        // construction collection at the core; ordinary settlements still use
-        // real stocked warehouses exactly as before.
-        boolean useWarehouse = !directCoreSupply && warehouse != null && warehouse.active()
-                && warehouse.operational() && warehouse.type().isStorage();
-        boolean creative = useWarehouse
-                ? WarehouseInventoryService.hasCreativeSupply(level, warehouse) : directCoreSupply;
-        if (!useWarehouse && !directCoreSupply) {
-            releaseSupplyStation(level, entity);
-            entity.stopSettlementNavigation();
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
-            return;
-        }
-        Set<BlockPos> claimed = settlement.citizens().stream()
-                .filter(other -> !other.id().equals(citizen.id()))
-                .filter(other -> blueprint.id().equals(other.targetBlueprintId()))
-                .map(CitizenRecord::targetPosition)
-                .filter(java.util.Objects::nonNull)
-                .collect(java.util.stream.Collectors.toSet());
-        Item footingMaterial = Items.SCAFFOLDING;
-        boolean temporaryCleanupSupply = footingRequest && blueprint != null
-                && citizen.targetPosition() != null
-                && blueprint.hasTemporaryFooting(citizen.targetPosition());
-        if (temporaryCleanupSupply) required = footingMaterial;
-        if (blueprint == null || required == null) {
-            clear(data, citizen, entity);
-            return;
-        }
-        Item requestedMaterial = required;
-        Map<Item, Integer> requirements = new LinkedHashMap<>();
-        requirements.put(requestedMaterial, ConstructionPlanService.relatedTerrainSupplyNeed(settlement,blueprint.terrainProject(),requestedMaterial));
-        boolean irrigationRequest=blueprint.region()!=null && requestedMaterial==Items.WATER_BUCKET;
-        if (pending != null && !irrigationRequest) {
-            var batch=blueprint.terrainProject()!=null
-                    ? com.hkin.exiledsettlement.terrain.BuriedFillMaterials.supplyNeeds(level,settlement,blueprint.terrainProject(),citizen)
-                    : ConstructionPlanService.createSupplyPlan(level, blueprint, claimed, entity.blockPosition(), pending.placement().position()).requirements();
-            batch.forEach((material, count) ->
-                    requirements.merge(material, count, Math::max));
-        }
-        for (CitizenRecord other : settlement.citizens()) {
-            if (other.id().equals(citizen.id()) || !blueprint.id().equals(other.targetBlueprintId())) continue;
-            // Remote or unloaded coworkers cannot supply this resident.
-            if (!canShareSiteMaterial(level, citizen, other)) continue;
-            for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
-                ItemStack stack = other.inventoryItem(slot);
-                if (stack.isEmpty() || CitizenEquipmentService.isReservedEquipment(other, slot)) continue;
-                requirements.computeIfPresent(stack.getItem(),
-                        (item, count) -> Math.max(0, count - stack.getCount()));
-            }
-        }
-        requirements.computeIfPresent(requestedMaterial, (item, count) -> Math.max(1, count));
-        if (blueprint.region()==null && blueprint.terrainProject()==null)
-            requirements.merge(footingMaterial, DecorationService.owned(settlement, blueprint.id()) ? 4 : CONSTRUCTION_FOOTING_RESERVE, Integer::sum);
-        boolean craftScaffolds = !creative && citizen.profession() == CitizenProfession.WORKER
-                && (warehouse==null || !WarehouseConstructionSupply.available(level,settlement,warehouse,Items.SCAFFOLDING,1))
-                && (useWarehouse ? WarehouseInventoryService.countItem(level, warehouse, Items.SCAFFOLDING) == 0
-                    : true);
-        if (craftScaffolds) {
-            int missing = Math.max(0, requirements.getOrDefault(Items.SCAFFOLDING, 0)
-                    - countInventoryItem(citizen, Items.SCAFFOLDING));
-            requirements.put(Items.STICK, Math.min(256, missing) * 6);
-        }
-        boolean decorationAssembly = !footingRequest && DecorationService.owned(settlement, blueprint.id())
-                && (warehouse==null || !WarehouseConstructionSupply.available(level,settlement,warehouse,requestedMaterial,1));
-        Map<Item, Integer> componentOutputs = decorationAssembly ? new LinkedHashMap<>(requirements) : Map.of();
-        if (decorationAssembly && !creative) {
-            var rawRequirements = DecorationCrafting.ingredients(level, settlement, citizen, componentOutputs);
-            requirements.clear(); requirements.putAll(rawRequirements);
-        }
-        Set<Item> desiredMaterials = requirements.entrySet().stream()
-                .filter(entry -> constructionMaterialNeed(citizen, entry.getKey(), entry.getValue()) > 0)
-                .map(Map.Entry::getKey)
-                .collect(java.util.stream.Collectors.toSet());
-        if (desiredMaterials.isEmpty()) {
-            int requiredSlot = citizen.findInventorySlot(stack -> stack.is(requestedMaterial));
-            if (requiredSlot < 0 || footingRequest && findFootingSlot(citizen) < 0) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED,
-                        requiredSlot < 0 ? "MATERIALS_MISSING" : "FOOTING_MATERIAL_MISSING");
-                return;
-            }
-            citizen.selectActiveSlot(requiredSlot);
-            citizen.returnToBlueprint();
-            syncHeldItem(citizen, entity);
-            data.touch();
-            return;
-        }
-        BlockPos target = useWarehouse
-                ? WarehouseInventoryService.reserveInteractionPosition(level, warehouse, entity)
-                : directCoreSupply
-                ? SettlementCoreInteractionService.reserveSupplyPosition(level, settlement, entity)
-                : null;
-        if (target == null) {
-            if (directCoreSupply) {
-                waitForSupplyStation(level, data, settlement, citizen, entity, null,
-                        false, CitizenActivity.FETCHING_BUILD_MATERIAL);
-            } else {
-                waitForWarehouseStation(level, data, citizen, entity, warehouse,
-                        CitizenActivity.FETCHING_BUILD_MATERIAL);
-            }
-            return;
-        }
-        if (!nearWorkPosition(entity, target)) {
-            moveToWarehouseStation(level, data, citizen, entity, target,
-                    CitizenActivity.FETCHING_BUILD_MATERIAL);
-            return;
-        }
-        if (useWarehouse && !WarehouseInventoryService.canInteract(level, warehouse, entity)) {
-            abandonSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "WAREHOUSE_INACCESSIBLE");
-            return;
-        }
-        if (directCoreSupply
-                && !SettlementCoreInteractionService.canReceiveSupply(level, settlement, entity)) {
-            abandonSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "CORE_SUPPLY_INACCESSIBLE");
-            return;
-        }
-        for (Map.Entry<Item, Integer> entry : requirements.entrySet()) {
-            if(entry.getKey()!=requestedMaterial && !citizen.hasInventoryItem(stack->stack.is(entry.getKey()))
-                    && citizen.inventory().stream().filter(ItemStack::isEmpty).count()<=6)continue;
-            int request = entry.getValue();
-            if (decorationAssembly && !creative) request = Math.min(request,
-                    countInventoryItem(citizen, entry.getKey()) + Math.max(0,
-                    SettlementInventoryService.countItem(level, settlement, entry.getKey()) - DecorationCrafting.reserve(settlement, entry.getKey())));
-            loadConstructionMaterial(level, warehouse, citizen, entity,
-                    entry.getKey(), request, useWarehouse, creative);
-        }
-        if (decorationAssembly && !creative) { DecorationCrafting.craft(level, settlement, citizen, componentOutputs); data.touch(); }
-        if (craftScaffolds) {
-            WorkerScaffoldCrafting.craft(citizen, Math.max(0,
-                    requirements.getOrDefault(Items.SCAFFOLDING, 0) - countInventoryItem(citizen, Items.SCAFFOLDING)));
-            requirements.remove(Items.STICK); // Consumed ingredients are not a refill target.
-            data.touch();
-        }
-        int requiredSlot = citizen.findInventorySlot(stack -> stack.is(requestedMaterial));
-        if (requiredSlot < 0) {
-            releaseSupplyStation(level, entity);
-            if(citizen.inventoryCapacityFor(new ItemStack(requestedMaterial))==0 && entity.onGround()
-                    && !entity.hasActiveConstructionMovement()){
-                entity.deferConstructionTarget(citizen.targetPosition(),CONSTRUCTION_TARGET_RETRY_DELAY_TICKS);
-                clear(data,citizen,entity);return;
-            }
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
-            return;
-        }
-        if (footingRequest && findFootingSlot(citizen) < 0) {
-            releaseSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "FOOTING_MATERIAL_MISSING");
-            return;
-        }
-        BuildingRecord stockedWarehouse = warehouse;
-        Set<Item> remainingStockedMaterials = requirements.entrySet().stream()
-                .filter(entry -> constructionMaterialNeed(citizen, entry.getKey(), entry.getValue()) > 0)
-                .map(Map.Entry::getKey)
-                .filter(item -> creative || useWarehouse
-                        && WarehouseInventoryService.countItem(level, stockedWarehouse, item) > 0)
-                .collect(java.util.stream.Collectors.toSet());
-        if (useWarehouse && citizen.hasInventoryCapacity() && !remainingStockedMaterials.isEmpty()) {
-            releaseSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.FETCHING_BUILD_MATERIAL, "");
-            data.touch();
-            return;
-        }
-        releaseSupplyStation(level, entity);
-        citizen.selectActiveSlot(requiredSlot);
-        citizen.returnToBlueprint();
-        syncHeldItem(citizen, entity);
-        data.touch();
-    }
-
-    /** One worker leads each in-flight site/material request; coworkers use the returned shared stock. */
-    private static boolean siteSupplyReservedByOther(
-            ServerLevel level, SettlementRecord settlement, BlueprintRecord blueprint,
-            CitizenRecord citizen, Item required, boolean footingRequest
-    ) {
-        SiteSupplyKey key = new SiteSupplyKey(blueprint.id(), required, footingRequest);
-        synchronized (SITE_SUPPLY_LEADERS) {
-            UUID ownerId = SITE_SUPPLY_LEADERS.get(key);
-            CitizenRecord owner = ownerId == null ? null : settlement.citizen(ownerId);
-            boolean valid = owner != null && owner.alive()
-                    && blueprint.id().equals(owner.targetBlueprintId())
-                    && owner.activity() != CitizenActivity.BLOCKED
-                    && !terminalNavigationFailure(owner.workFailure())
-                    && owner.workState() == (footingRequest
-                    ? CitizenWorkState.TO_FOOTING_SUPPLY : CitizenWorkState.TO_CONSTRUCTION_SUPPLY);
-            if (!valid) {
-                SITE_SUPPLY_LEADERS.put(key, citizen.id());
-                return false;
-            }
-            return !owner.id().equals(citizen.id());
-        }
-    }
-
-    private static int loadConstructionMaterial(
-            ServerLevel level, @Nullable BuildingRecord warehouse,
-            CitizenRecord citizen, SettlementCitizenEntity entity,
-            Item material, int requested, boolean useWarehouse, boolean creative
-    ) {
-        if(citizen.inventoryCapacityFor(new ItemStack(material))==0 && citizen.compactInventory()){
-            SettlementSavedData.get(level).touch();
-        }
-        int requestedPickup = constructionMaterialNeed(citizen, material, requested);
-        int insertedTotal = ConstructionMaterialBatch.load(citizen, material, requested,
-                count -> useWarehouse ? WarehouseConstructionSupply.extract(
-                        level, warehouse, entity, material, count)
-                        : creative ? new ItemStack(material, count)
-                        : ItemStack.EMPTY,
-                excess -> {
-                    if (useWarehouse) WarehouseInventoryService.insertForResident(level, warehouse, entity, excess);
-
-                });
-        if(insertedTotal>0) {
-            SITE_WAITS.remove(citizen);
-            SITE_SUCCESS_TICKS.put(entity, level.getGameTime());
-            var supplySettlement=SettlementSavedData.get(level).findContaining(entity.blockPosition()).orElse(null);
-            if(supplySettlement!=null)CitizenEquipmentService.topUpConstructionTools(level,supplySettlement,citizen,entity);
-            var supply=useWarehouse && warehouse!=null?warehouse.position()
-                    :SettlementSavedData.get(level).findContaining(entity.blockPosition()).map(SettlementRecord::corePosition).orElse(null);
-            if(supply!=null) {
-                com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,
-                        "construction_material_requested",supply,net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(material).toString(),requestedPickup);
-                com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,
-                        "construction_material_pickup",supply,net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(material).toString(),insertedTotal);
-            }
-        }
-        return insertedTotal;
-    }
-
-    private static int constructionMaterialNeed(CitizenRecord citizen, Item material, int requested) {
-        int carried = countInventoryItem(citizen, material);
-        return Math.min(Math.max(0, requested - carried),
-                citizen.inventoryCapacityFor(new ItemStack(material)));
-    }
-
-    /** Opposite-bank stock is not local supply, even for the same worksite. */
-    private static boolean canShareSiteMaterial(ServerLevel level, CitizenRecord recipient, CitizenRecord donor) {
-        var receiver = CitizenProjectionService.findProjection(level, recipient);
-        var source = CitizenProjectionService.findProjection(level, donor);
-        return receiver != null && source != null && source.isAlive()
-                && receiver.distanceToSqr(source) <= 16.0 && receiver.hasLineOfSight(source);
-    }
-
-    /** Same-site inventory sharing uses a real extract/insert, never duplicated stock. */
-    public static int shareSiteMaterial(ServerLevel level, SettlementRecord settlement, CitizenRecord recipient, Item material, int limit) {
-        UUID site = recipient.targetBlueprintId();
-        if (site == null || settlement.blueprint(site) == null || limit <= 0) return 0;
-        int moved = 0;
-        for (CitizenRecord donor : settlement.citizens()) {
-            if (donor == recipient || !donor.alive() || !site.equals(donor.targetBlueprintId())) continue;
-            if (!canShareSiteMaterial(level, recipient, donor)) continue;
-            // Leave one unit for the donor, so simultaneous targets do not ping-pong the last item.
-            int amount = Math.min(limit - moved, Math.max(0, countInventoryItem(donor, material) - 1));
-            amount = Math.min(amount, recipient.inventoryCapacityFor(new ItemStack(material)));
-            if (amount <= 0) continue;
-            ItemStack extracted = donor.extractInventoryItem(stack -> stack.is(material), amount);
-            int taken = extracted.getCount();
-            ItemStack remaining = recipient.insertIntoInventory(extracted);
-            moved += taken - remaining.getCount();
-            if (!remaining.isEmpty()) donor.insertIntoInventory(remaining);
-            if (moved >= limit) break;
-        }
-        return moved;
+    private static boolean onRoofNearScaffold(ServerLevel level, BlueprintRecord site, BlockPos feet) {
+        if (ConstructionSiteController.groundWork(site)) return false;
+        var template = BlueprintTemplates.create(site);
+        if (feet.getY() <= template.minCorner().getY() + 2) return false;
+        var below = feet.below();
+        var roof = template.placementAt(below);
+        return roof != null && roof.mode().isFinalStructure() && !roof.state().isAir()
+                && BlueprintService.matchesPlacedState(level.getBlockState(below), roof.state())
+                && site.temporaryFootings().entrySet().stream().anyMatch(e -> e.getKey().distSqr(feet) <= 100
+                && level.hasChunkAt(e.getKey()) && level.getBlockState(e.getKey()).is(Block.byItem(e.getValue())));
     }
 
     private static int countInventoryItem(CitizenRecord citizen, Item material) {
@@ -2526,14 +2532,6 @@ public final class CitizenWorkService {
         return carried;
     }
 
-    private static void build(
-            ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-            CitizenRecord citizen, SettlementCitizenEntity entity
-    ) {
-        // Actual actions have their own cadence, separate from the eight-tick scheduler.
-        prepareSiteStation(level, data, settlement, citizen, entity);
-    }
-
     private static final Map<SettlementCitizenEntity, SiteStation> SITE_STATIONS = new java.util.WeakHashMap<>();
     private static final Map<SettlementCitizenEntity, FarmEscape> FARM_ESCAPES = new java.util.WeakHashMap<>();
     private record FarmEscape(UUID site, BlockPos occupied, BlockPos destination) { }
@@ -2545,7 +2543,6 @@ public final class CitizenWorkService {
         var face=target==null?null:com.hkin.exiledsettlement.terrain.TerrainService.fillSurfaceWorkFace(level,site.terrainProject(),site.terrainProject().steps.get(-target.index()-1));
         return "stage="+SITE_DIAGNOSTICS.get(entity)+",cap="+(site!=null && builderWithinCap(s,c,site.id()))+",personal="+com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(c)+",station="+station+",escape="+escape+",inWater="+entity.isInWater()+",face="+face+",faceVisible="+(face!=null && CitizenInteractionRange.visible(entity,face));
     }
-    private static final Map<SettlementCitizenEntity, Double> SITE_ACTION_TICKS = new java.util.WeakHashMap<>();
     private static final Map<SettlementCitizenEntity, Long> SITE_SUCCESS_TICKS = new java.util.WeakHashMap<>();
     private static final Map<SettlementCitizenEntity, Map<BlockPos, Integer>> SITE_ROUTE_FAILURES = new java.util.WeakHashMap<>();
     private record SiteStation(UUID site, BlockPos position, long retryAt, BlockPos workTarget) {
@@ -2602,8 +2599,14 @@ public final class CitizenWorkService {
         // A real detour may visit new cells, but wandering without performing
         // any engineering action cannot reserve a worker for an entire day.
         // Allow two work minutes for travel/supply, then yield at a safe boundary.
+        // A swimmer wedged against a bank may not touch ground again for
+        // the rest of the shift. Let a colleague take the unstarted cell.
+        // No support, paid action or in-flight movement can be interrupted.
+        boolean stranded=s.autonomous() && e.isInWater() && !e.isPassenger()
+                && c.workState()==CitizenWorkState.TO_BLUEPRINT && site.materials().ordered()
+                && c.workerAccess.block==null && c.pitEscape.exit==null;
         if(now-p.progressAt<720 && now-p.actionAt<2400 || c.workerAccess.fillSite!=null || e.hasActiveConstructionMovement()
-                || e.isConstructionAccessRetreating() || !e.onGround()
+                || e.isConstructionAccessRetreating() || !e.onGround() && !stranded
                 || occupiedTemporarySupport(level,site,constructionFeetPosition(e))!=null)return false;
         // Let the finite local operation reach its tool-dependent duration.
         // Recreating it every job tick would reset its real cut progress forever.
@@ -2617,7 +2620,7 @@ public final class CitizenWorkService {
                 now-p.actionAt>=2400?"no_engineering_action":"no_real_progress",0);
         clear(data,c,e);return true;
     }
-    private static boolean siteDeferred(ServerLevel level,CitizenRecord citizen,UUID site){
+    static boolean siteDeferred(ServerLevel level,CitizenRecord citizen,UUID site){
         var deferred=DEFERRED_SITES.get(citizen);if(deferred==null)return false;
         deferred.values().removeIf(until->until<=level.getGameTime());return deferred.containsKey(site);
     }
@@ -2654,10 +2657,10 @@ public final class CitizenWorkService {
     }
     public static void tickSiteConstruction(ServerLevel level) {
         SettlementSavedData data = SettlementSavedData.get(level);
-        for (SettlementRecord settlement : List.copyOf(data.settlements())) {
+        for (SettlementRecord settlement : List.copyOf(data.simulation(level))) {
             if (!settlement.active() || !level.hasChunkAt(settlement.corePosition())
                     || ConstructionDebugService.workEnabled(level, settlement)) continue;
-            for(var exit:settlement.terrain().projects.values())if(!exit.cancelled && exit.escapeFor!=null && exit.escapingCitizen!=null) {
+            for(var exit:settlement.terrain().advisoryEscapes())if(!exit.cancelled && exit.escapeFor!=null && exit.escapingCitizen!=null) {
                 var record=settlement.citizen(exit.escapingCitizen);var trapped=record==null?null:CitizenProjectionService.findProjection(level,record);
                 if(trapped==null || !trapped.isAlive() || trapped.isDefending() || trapped.isSleeping() || CitizenInteractionService.held(trapped))continue;
                 // An old cut remains in the world after its resident is free.
@@ -2675,7 +2678,7 @@ public final class CitizenWorkService {
                 }
             }
             for (CitizenRecord citizen : settlement.citizens()) {
-                if(staggerConstruction && !com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),citizen.id(),CitizenToolSpeed.schedulerInterval(citizen,5),2))continue;
+                if(staggerConstruction && !constructionDue(level,citizen))continue;
                 if(citizen.workState()==CitizenWorkState.TO_ROAD && citizen.canWork() && isWorkTime(level,citizen)
                         && !com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(citizen) && !settlement.community().evacuation) {
                     var actor=CitizenProjectionService.findProjection(level,citizen);
@@ -2685,8 +2688,8 @@ public final class CitizenWorkService {
                 }
                 if (!citizen.canWork() || !isWorkTime(level, citizen) && !ResidentEgressService.active(settlement,citizen) || citizen.workState() != CitizenWorkState.TO_BLUEPRINT
                         || com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(citizen)
-                        || settlement.community().evacuation || !com.hkin.exiledsettlement.debug.ForceWorkDebugService.forced(citizen) && settlement.community().policy.equals("emergency") && settlement.blueprint(citizen.targetBlueprintId())!=null && settlement.blueprint(citizen.targetBlueprintId()).terrainProject()==null) continue;
-                SettlementCitizenEntity entity = CitizenProjectionService.findProjection(level, citizen);
+                        || settlement.community().evacuation || !com.hkin.exiledsettlement.debug.ForceWorkDebugService.forced(citizen) && settlement.community().emergencySupply() && settlement.blueprint(citizen.targetBlueprintId())!=null && settlement.blueprint(citizen.targetBlueprintId()).terrainProject()==null) continue;
+                SettlementCitizenEntity entity = CitizenProjectionService.findTickingProjection(level, citizen);
                 if (entity == null || !entity.isAlive() || entity.isDefending() || entity.isSleeping()) continue;
                 if (CitizenInteractionService.held(entity)) continue;
                 advanceSiteConstruction(level, data, settlement, citizen, entity);
@@ -2715,7 +2718,7 @@ public final class CitizenWorkService {
 
     private static boolean prepareSiteStation(ServerLevel level, SettlementSavedData data,
             SettlementRecord settlement, CitizenRecord citizen, SettlementCitizenEntity entity) {
-        try(var slice=ConstructionPlanningBudget.begin(entity,citizen.targetBlueprintId())) {
+        try(var slice=ConstructionPlanningBudget.beginWorkface(entity,citizen.targetBlueprintId())) {
             return prepareSiteStationSlice(level,data,settlement,citizen,entity);
         } catch(ConstructionPlanningBudget.Deferred waiting) {
             SITE_DIAGNOSTICS.put(entity,"workface search continues next slice");return false;
@@ -2726,11 +2729,32 @@ public final class CitizenWorkService {
         if (releaseUnauthorizedConstruction(level, data, settlement, citizen, entity)) return false;
         BlueprintRecord site=settlement.blueprint(citizen.targetBlueprintId());
         SITE_DIAGNOSTICS.put(entity,"start");
+        if(site!=null && DescentScaffold.building(site,citizen))return false;
         if (site==null || site.cancellationQueued() || !com.hkin.exiledsettlement.terrain.TerrainService.allowed(settlement,site) || !builderWithinCap(settlement,citizen,site.id())) {
             SITE_DIAGNOSTICS.put(entity,"invalid");
             SITE_STATIONS.remove(entity); FARM_ESCAPES.remove(entity); clear(data,citizen,entity); return false;
         }
+        if (!com.hkin.exiledsettlement.terrain.TerrainService.safePublicAssignment(level,settlement,site,citizen.targetPosition())) {
+            SITE_STATIONS.remove(entity);
+            entity.stopSettlementNavigation();
+            clear(data,citizen,entity);
+            return false;
+        }
         boolean bridgeSequence=site.terrainProject()!=null && site.terrainProject().playerBridge!=null;
+        var terrain=site.terrainProject();
+        if(terrain!=null && terrain.wetPit!=null && citizen.targetPosition()!=null
+                && terrain.wetPit.current(citizen.targetPosition())) {
+            // A shoulder across the mouth already excludes this gravel drop
+            // from the regular pending list. Resolve it before reselection.
+            var at=citizen.targetPosition();
+            var column=new AABB(at).expandTowards(0,Math.max(0,terrain.anchor.getY()+1-at.getY()),0);
+            if(column.intersects(entity.getBoundingBox()) && terrain.wetPit.arrived(level,entity.navigationFeetPosition(),at)) {
+                if(!stepClear(level,data,settlement,citizen,entity,new ConstructionOccupancy.Space(List.of(column)),
+                        p->terrain.wetPit.arrived(level,p,at),CitizenActivity.BUILDING))
+                    yieldOccupiedStructure(level,data,settlement,site,citizen,entity);
+                return false;
+            }
+        }
         if(PitFillAccessService.yieldOccupiedLayer(level,settlement,site,citizen,entity)) {
             SITE_STATIONS.remove(entity);
             setActivity(data,citizen,entity,CitizenActivity.BUILDING,"FARM_EARTHWORK_OCCUPIED");
@@ -2772,8 +2796,9 @@ public final class CitizenWorkService {
             citizen.updateTargetPosition(next.placement().position());
             SITE_STATIONS.remove(entity);data.touch();
         }
-        if(bridgeSequence && prepareGroundSupplies(level,data,settlement,site,citizen,entity))return false;
-        if(!bridgeSequence && treeClearanceTarget(level,site,citizen.targetPosition())) {
+        if(!WorksiteReturn.ready(level,data,settlement,site,citizen,entity))return false;
+        var stationRule=stationRule(level,site,citizen.targetPosition());
+        if(stationRule==StationRule.TREE_BASE) {
             if(treeGroundReady(level,settlement,entity,citizen.targetPosition(),entity.navigationFeetPosition())) {
                 entity.stopSettlementNavigation();SITE_STATIONS.remove(entity);
                 setActivity(data,citizen,entity,CitizenActivity.BUILDING,"");return true;
@@ -2791,9 +2816,13 @@ public final class CitizenWorkService {
             } else setActivity(data,citizen,entity,CitizenActivity.BUILDING,failure);
             return false;
         }
-        if(bridgeSequence || com.hkin.exiledsettlement.blueprint.TimedConstructionService.building(site)
-                || com.hkin.exiledsettlement.blueprint.TimedConstructionService.fill(level,site,citizen.targetPosition())) {
-            if(com.hkin.exiledsettlement.blueprint.TimedConstructionService.arrived(level,site,entity,citizen.targetPosition())) {
+        if(stationRule==StationRule.WORK_AREA) {
+            if(TimedConstructionService.arrived(level,site,entity,citizen.targetPosition())) {
+                var at=citizen.targetPosition();
+                if(at!=null && Math.abs(at.getX()-entity.getX())<3 && Math.abs(at.getZ()-entity.getZ())<3) {
+                    var pending=BlueprintService.pendingAt(level,site,at);
+                    if(pending!=null && leavePlacement(level,data,settlement,site,citizen,entity,pending,true))return false;
+                }
                 entity.stopSettlementNavigation();setActivity(data,citizen,entity,CitizenActivity.BUILDING,"");
                 SITE_DIAGNOSTICS.put(entity,"timed worksite arrived");return true;
             }
@@ -2825,8 +2854,7 @@ public final class CitizenWorkService {
         }
         if (leaveScaffoldingBeforeLogistics(level,data,settlement,citizen,entity)) {SITE_DIAGNOSTICS.put(entity,"scaffold exit");return false;}
         if(citizen.workerAccess.block!=null)return false;
-        collectSiteBatchAtCore(level,settlement,site,citizen,entity);
-        if(prepareGroundSupplies(level,data,settlement,site,citizen,entity))return false;
+
         if(site.terrainProject()!=null && citizen.targetPosition()!=null) {
             var pending=com.hkin.exiledsettlement.terrain.TerrainService.at(level,site,citizen.targetPosition());
             if(pending==null) {
@@ -2857,7 +2885,7 @@ public final class CitizenWorkService {
                     var field=settlement.building(dependency);
                     if(field==null || field.region()==null || !field.region().agricultural()
                             || field.region().cell(surface)==null || field.region().contains(entity.navigationFeetPosition()))continue;
-                    var entrance=BlueprintTemplates.createForBuilding(field).entrances().stream()
+                    var entrance=BlueprintTemplates.entrancesForBuilding(field).stream()
                             .filter(e->level.getBlockState(e.position()).getBlock() instanceof FenceGateBlock)
                             .min(Comparator.comparingDouble(e->e.position().distSqr(entity.blockPosition()))).orElse(null);
                     if(entrance==null)continue;
@@ -2912,6 +2940,40 @@ public final class CitizenWorkService {
             }
         }
         var feet=entity.navigationFeetPosition();
+        if(PublicWorkPassage.excavation(settlement,site,citizen.targetPosition())){
+            var cut=citizen.targetPosition();
+            var current=SITE_STATIONS.get(entity);
+            var station=current!=null && current.site().equals(site.id()) && cut.equals(current.workTarget())
+                    && current.retryAt()>level.getGameTime() && current.position()!=null
+                    && entity.canStandAtPosition(current.position()) ? current.position() : null;
+            // The walk can enter a usable position before its destination, or
+            // another resident may have displaced us since dispatch. Prove both
+            // legs again for that actual stand with this cut removed.
+            if(!feet.equals(station) && TerrainLayerService.automaticGround(settlement,site,cut)
+                    && groundFromHere(level,settlement,entity,new GroundCell(site,cut,false))){
+                station=feet;
+                SITE_STATIONS.put(entity,new SiteStation(site.id(),feet,level.getGameTime()+80,cut));
+            }
+            if(station==null){
+                var choices=localWorkStations(level,settlement,site,entity,cut);
+                station=PublicWorkPassage.station(level,settlement,entity,site,cut,choices);
+                if(station!=null)SITE_STATIONS.put(entity,new SiteStation(site.id(),station,level.getGameTime()+80,cut));
+            }
+            if(station!=null && feet.equals(station) && earthworkFooting(level,entity)
+                    && stableFarmFooting(level,feet) && safeTerrainStanding(level,settlement,site,entity,feet)
+                    && localWorkRange(entity,cut) && terrainWorkInRange(site,entity,cut)){
+                entity.stopSettlementNavigation();
+                setActivity(data,citizen,entity,CitizenActivity.BUILDING,"");
+                return true;
+            }
+            String failure=station==null?"CONSTRUCTION_SITE_NO_ROUTE":entity.navigateTo(station,WALK_SPEED);
+            if(station==null || terminalNavigationFailure(failure)){
+                SITE_STATIONS.remove(entity);
+                yieldUnreachableSite(level,data,settlement,site,citizen,entity);
+                setActivity(data,citizen,entity,CitizenActivity.BLOCKED,failure);
+            }else setActivity(data,citizen,entity,CitizenActivity.BUILDING,failure);
+            return false;
+        }
         boolean localTarget=site.region()!=null || site.terrainProject()!=null || site.hasClearanceTarget(citizen.targetPosition())
                 || groundStructureTarget(site,citizen.targetPosition());
         if ((siteGround(level,template,entity,feet) && entity.onGround()
@@ -2967,7 +3029,12 @@ public final class CitizenWorkService {
             boolean aboveBuriedClearance=(site.hasClearanceTarget(target) || groundStructureTarget(site,target))
                     && Math.abs(feet.getX()-target.getX())<=4 && Math.abs(feet.getZ()-target.getZ())<=4
                     && feet.getY()>target.getY();
-            if((aboveBuriedClearance || cached.position()!=null && entity.blockPosition().distSqr(cached.position())<=2)
+            // An adjacent legal cut station is still a destination. Let navigation
+            // reach it before treating this bank as a request to excavate a step.
+            boolean approachCut=cached.position()!=null && !feet.equals(cached.position())
+                    && TerrainLayerService.automaticGround(settlement,site,target)
+                    && CitizenInteractionRange.containsAt(cached.position(),target);
+            if(!approachCut && (aboveBuriedClearance || cached.position()!=null && entity.blockPosition().distSqr(cached.position())<=2)
                     && !localWorkRange(entity,citizen.targetPosition())) {
                 if(WorkerAccessService.request(level,entity,citizen.targetPosition(),3)) {
                     SITE_DIAGNOSTICS.put(entity,"paid bank step before deep foundation");return false;
@@ -3056,7 +3123,7 @@ public final class CitizenWorkService {
         var tree=TreeSurvey.inspect(level,target);if(tree.tree())target=tree.root();
         if(feet==null || Math.abs(feet.getX()-target.getX())>6 || Math.abs(feet.getZ()-target.getZ())>6
                 || !level.hasChunkAt(feet) || !entity.canStandAtPosition(feet) || !level.getFluidState(feet).isEmpty()
-                || !level.getFluidState(feet.below()).isEmpty())return false;
+                || !level.getFluidState(feet.below()).isEmpty() || !TerrainWorkSafety.safeStation(level,feet))return false;
         var floor=level.getBlockState(feet.below());
         return !ResidentTreeFelling.vegetation(floor) && !floor.is(Blocks.SCAFFOLDING)
                 && settlement.buildings().stream().noneMatch(b->b.active() && !b.type().isDynamicArea() && b.contains(feet.below()));
@@ -3086,17 +3153,34 @@ public final class CitizenWorkService {
         // Work on a low floor from its ground level or above, never in the gap under it.
         return feet.getY()>=target.getY() && ConstructionOccupancy.safeStanding(level,template,placement,entity,feet);
     }
-    private static boolean terrainWorkInRange(BlueprintRecord site,SettlementCitizenEntity entity,BlockPos target) {
-        if(site.terrainProject()!=null && site.terrainProject().playerBridge!=null)
-            return com.hkin.exiledsettlement.road.PlayerBridgeWork.arrived((ServerLevel)entity.level(),site.terrainProject(),entity.navigationFeetPosition(),target);
-        if(entity.level() instanceof ServerLevel level && treeClearanceTarget(level,site,target)) {
-            var settlement=SettlementSavedData.get(level).findById(CitizenProjectionService.settlementId(entity)).orElse(null);
-            if(settlement!=null)return treeGroundReady(level,settlement,entity,target,entity.navigationFeetPosition());
-        }
-        return CitizenInteractionRange.contains(entity,target);
+    private enum StationRule { TREE_BASE, WORK_AREA, DIRECT }
+    /** The path planner and the action must agree about where the worker
+     * stands. An overhanging crown belongs to the tree's ground operation,
+     * even if the next step in the same column is road construction. */
+    private static StationRule stationRule(ServerLevel level,BlueprintRecord site,BlockPos target){
+        if(site.terrainProject()!=null && site.terrainProject().playerBridge!=null)return StationRule.WORK_AREA;
+        if(treeClearanceTarget(level,site,target))return StationRule.TREE_BASE;
+        if(com.hkin.exiledsettlement.blueprint.TimedConstructionService.building(site)
+                || com.hkin.exiledsettlement.blueprint.TimedConstructionService.bridgeWork(level,site,target)
+                || com.hkin.exiledsettlement.blueprint.TimedConstructionService.fill(level,site,target))
+            return StationRule.WORK_AREA;
+        return StationRule.DIRECT;
     }
-    private static BlockPos localWorkApproach(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,SettlementCitizenEntity entity,BlockPos target,boolean bridge) {
-        if(target==null)return null;var candidates=new ArrayList<BlockPos>();
+    private static boolean terrainWorkInRange(BlueprintRecord site,SettlementCitizenEntity entity,BlockPos target) {
+        if(!(entity.level() instanceof ServerLevel level))return false;
+        return switch(stationRule(level,site,target)){
+            case TREE_BASE -> {
+                var settlement=SettlementSavedData.get(level).findById(CitizenProjectionService.settlementId(entity)).orElse(null);
+                yield settlement!=null && treeGroundReady(level,settlement,entity,target,entity.navigationFeetPosition());
+            }
+            case WORK_AREA -> com.hkin.exiledsettlement.blueprint.TimedConstructionService.arrived(level,site,entity,target);
+            case DIRECT -> CitizenInteractionRange.contains(entity,target);
+        };
+    }
+    private static List<BlockPos> localWorkStations(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,
+                                                     SettlementCitizenEntity entity,BlockPos target) {
+        if(target==null)return List.of();
+        var candidates=new ArrayList<BlockPos>();
         for(int dx=-4;dx<=4;dx++)for(int dz=-4;dz<=4;dz++) {
             int x=target.getX()+dx,z=target.getZ()+dz;var seed=new BlockPos(x,target.getY(),z);if(!level.hasChunkAt(seed))continue;
             int top=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,x,z);
@@ -3107,7 +3191,10 @@ public final class CitizenWorkService {
                         && CitizenInteractionRange.containsAt(at,target))candidates.add(at);
             }
         }
-        var ordered=candidates.stream().distinct().sorted(Comparator.comparingDouble(p->p.distSqr(entity.blockPosition()))).toList();
+        return candidates.stream().distinct().sorted(Comparator.comparingDouble(p->p.distSqr(entity.blockPosition()))).toList();
+    }
+    private static BlockPos localWorkApproach(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,SettlementCitizenEntity entity,BlockPos target,boolean bridge) {
+        var ordered=localWorkStations(level,settlement,site,entity,target);
         // Retain a physically legal workface as navigation intent after a failed
         // preview, so normal detours and the paid local access fallback can run.
         var reachable=entity.findReachableBedStation(ordered);
@@ -3122,8 +3209,9 @@ public final class CitizenWorkService {
             var site=s.blueprint(project.id);if(site==null || site.cancellationQueued()
                     || !com.hkin.exiledsettlement.terrain.TerrainService.allowed(s,site))continue;
             var parent=project.dependencies.stream().map(s::blueprint).filter(b->WorkTaskService.building(s,b)).findFirst().orElse(null);
-            if(parent==null)continue;
-            Integer surface=parent.region()!=null && parent.region().levelled() && parent.region().flatY!=null
+            Integer surface;
+            if (parent==null) surface=PitEscapeService.publicBank(level,s,c,e,site,feet);
+            else surface=parent.region()!=null && parent.region().levelled() && parent.region().flatY!=null
                     ?parent.region().flatY:WorkerAccessService.foundationColumnSurface(site,feet);
             if(surface==null)continue;
             if(feet.getY()>surface || !WorkerAccessService.canRaiseFoundation(level,s,c,e,site,feet,surface))continue;
@@ -3184,6 +3272,10 @@ public final class CitizenWorkService {
         var parent=s.blueprint(WorkTaskService.mother(s,site,at));
         if(parent==site || parent==null)parent=site.terrainProject().dependencies.stream().map(s::blueprint).filter(b->WorkTaskService.building(s,b)).findFirst().orElse(null);
         int landing=parent==null?e.blockPosition().getY()-1:parent.anchor().getY()-1;
+        if (parent==null && s.autonomous() && site.terrainProject().publicGround) {
+            var surface=com.hkin.exiledsettlement.terrain.PublicGroundService.targetAt(s,at);
+            if (surface!=null) landing=Math.max(landing,Math.min(s.corePosition().getY()-1,surface));
+        }
         if(at.getY()>=landing)return true;
         Integer surface=parent!=null && parent.region()!=null && parent.region().flatY!=null
                 ?parent.region().flatY:WorkerAccessService.foundationColumnSurface(site,at);
@@ -3209,46 +3301,6 @@ public final class CitizenWorkService {
                     && worker!=null && WorkerAccessService.previewCut(level,s,worker,p,target)!=null)choices.add(p);
         }
         return choices.stream().sorted(Comparator.comparingDouble((BlockPos p)->p.distSqr(e.blockPosition())).thenComparingDouble(p->p.distSqr(target))).filter(e::hasReachablePathTo).findFirst().orElse(null);
-    }
-    /** Take a bounded real batch before departing a physically reached creative core. */
-    private static void collectSiteBatchAtCore(ServerLevel level,SettlementRecord s,BlueprintRecord site,
-            CitizenRecord c,SettlementCitizenEntity e){
-        if(!s.creativeCoreInstalled() || site.terrainProject()!=null || site.region()!=null
-                || !SettlementCoreInteractionService.canReceiveSupply(level,s,e))return;
-        var requirements=new LinkedHashMap<Item,Integer>();
-        var preferred=BlueprintService.pendingAt(level,site,c.targetPosition());
-        if(preferred!=null && preferred.placement().material()!=null)requirements.put(preferred.placement().material(),0);
-        ConstructionPlanService.createSupplyPlan(level,site,Set.of(),e.blockPosition(),c.targetPosition()).requirements()
-                .forEach((item,count)->requirements.put(item,Math.min(item.getDefaultMaxStackSize(),count)));
-        requirements.put(Items.SCAFFOLDING,Math.min(64,CONSTRUCTION_FOOTING_RESERVE));
-        for(var entry:requirements.entrySet()){
-            if(!c.hasInventoryItem(stack->stack.is(entry.getKey()))
-                    && c.inventory().stream().filter(ItemStack::isEmpty).count()<=6)continue;
-            loadConstructionMaterial(level,null,c,e,entry.getKey(),entry.getValue(),false,true);
-        }
-    }
-
-    private static boolean prepareGroundSupplies(ServerLevel level,SettlementSavedData data,SettlementRecord s,BlueprintRecord site,CitizenRecord c,SettlementCitizenEntity e){
-        if(site.terrainProject()==null){
-            var next=BlueprintService.pendingAt(level,site,c.targetPosition());
-            if(next==null || next.placement().state().isAir() || site.hasClearanceTarget(c.targetPosition()))return false;
-            var material=next.placement().material();
-            if(material!=null && siteMaterialHolder(level,s,c,material)==null){requestSiteMaterial(level,data,s,site,c,e,material);return true;}
-            return false;
-        }
-        var pending=BlueprintService.pendingAt(level,site,c.targetPosition());if(pending==null)return false;
-        var state=level.getBlockState(c.targetPosition());
-        boolean direct=FoundationPlacement.replaces(level,site.terrainProject(),site.terrainProject().steps.get(-pending.index()-1));
-        boolean replacing=direct && !state.isAir();
-        boolean fill=!pending.placement().state().isAir() && !replacing;
-        var tag=fill?net.minecraft.tags.ItemTags.SHOVELS:state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_PICKAXE)?net.minecraft.tags.ItemTags.PICKAXES
-                :state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_AXE)?net.minecraft.tags.ItemTags.AXES:state.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL)?net.minecraft.tags.ItemTags.SHOVELS:null;
-
-        var item=pending.placement().material();
-        var plan=site.terrainProject();var step=plan.steps.get(-pending.index()-1);
-        if(step.fill())item=com.hkin.exiledsettlement.terrain.BuriedFillMaterials.choose(level,s,plan,step,c).getBlock().asItem();
-        if(item!=null && (direct || !com.hkin.exiledsettlement.terrain.TerrainService.soft(state)) && siteMaterialHolder(level,s,c,item)==null){requestSiteMaterial(level,data,s,site,c,e,item);return true;}
-        return false;
     }
     private static BlockPos serviceAreaApproach(ServerLevel level,BuildingBlueprintTemplate template,SettlementCitizenEntity entity) {
         BlockPos min=template.minCorner(),max=template.maxCorner();
@@ -3276,42 +3328,47 @@ public final class CitizenWorkService {
         return ordered.stream().filter(entity::hasReachablePathTo).findFirst().orElse(ordered.isEmpty()?null:ordered.getFirst());
     }
 
-    private static CitizenRecord siteMaterialHolder(ServerLevel level, SettlementRecord settlement, CitizenRecord worker, Item material) {
-        if (countInventoryItem(worker, material) > 0) return worker;
-        for (CitizenRecord other : settlement.citizens()) {
-            if (other.alive() && worker.targetBlueprintId().equals(other.targetBlueprintId())
-                    && canShareSiteMaterial(level, worker, other) && countInventoryItem(other, material) > 0) return other;
+    private static com.hkin.exiledsettlement.settlement.OperationResult<BuildingRecord> placePaid(
+            ServerLevel level, SettlementSavedData data, SettlementRecord town, BlueprintRecord site,
+            BlueprintPlacement p, SettlementCitizenEntity actor, boolean timed) {
+        if (site.cancellationQueued() || town.blueprint(site.id())!=site)
+            return com.hkin.exiledsettlement.settlement.OperationResult.failure("CONSTRUCTION_CANCELLED");
+        if(!WorksiteReturn.permits(level,data,town,site,p))
+            return com.hkin.exiledsettlement.settlement.OperationResult.failure("EXIT_ROUTE_BLOCKED");
+        Item key=p.material();
+        int price=p.materialCount();
+        if (key!=null && !ConstructionOrder.fund(level,town,site,key,price))
+            return com.hkin.exiledsettlement.settlement.OperationResult.failure("MATERIALS_MISSING");
+        try (var intent=town.construction.start(level,town,site.id(),"building",p);
+             var payment=new ConstructionPayment(level,town,site,CitizenProjectionService.citizenId(actor),key,price)) {
+            if (!intent.ready())return com.hkin.exiledsettlement.settlement.OperationResult.failure("CONSTRUCTION_RECORD_MISMATCH");
+            if (!payment.ready())return com.hkin.exiledsettlement.settlement.OperationResult.failure("MATERIALS_MISSING");
+            var result=timed ? BlueprintService.placeTimedAt(level,data,town,site,p.position(),payment.stack(),actor)
+                    : BlueprintService.placeAt(level,data,town,site,p.position(),payment.stack(),actor);
+            site.permission.observe(level,p.position(),result.success()?"":result.reason());
+            // The final installed part can still require another pass to
+            // commission the building. Its real spent material is decisive.
+            if (result.success() || key!=null && price>0 && payment.stack().isEmpty()) intent.commit();
+            return result;
         }
-        return null;
     }
 
-    private static void requestSiteMaterial(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-            BlueprintRecord site, CitizenRecord citizen, SettlementCitizenEntity entity, Item material) {
-        BuildingRecord warehouse = WarehouseConstructionSupply.warehouse(level,settlement,entity.blockPosition(),material);
-        if(warehouse==null && DecorationService.owned(settlement,site.id()))
-            warehouse=DecorationCrafting.warehouse(level,settlement,citizen,material);
-        if(site.terrainProject()!=null && site.terrainProject().playerBridge!=null) {
-            warehouse=com.hkin.exiledsettlement.road.PlayerBridgeWork.supplier(level,settlement,citizen,entity.blockPosition(),material);
-        } else if(site.terrainProject()!=null && site.terrainProject().bridge && !settlement.creativeCoreInstalled()) {
-            warehouse=SettlementInventoryService.warehouses(settlement).stream()
-                    .filter(w->WarehouseConstructionSupply.available(level,settlement,w,material,1))
-                    .sorted(Comparator.comparingDouble(w->w.position().distSqr(entity.blockPosition())))
-                    .filter(w->entity.hasReachablePathTo(WarehouseInventoryService.nearestContainerPosition(level,w,entity.blockPosition())))
-                    .findFirst().orElse(null);
+    /** Accepted farm actions consume one member of a previously funded order. */
+    private static boolean spendSiteUnit(ServerLevel level,SettlementRecord town,BlueprintRecord site,CitizenRecord worker,Item item) {
+        try(var paid=new ConstructionPayment(level,town,site,worker.id(),item,1)){
+            if(!paid.ready())return false;
+            paid.commit();
+            return true;
         }
-        if (warehouse == null && material == Items.SCAFFOLDING) {
-            warehouse = WarehouseConstructionSupply.warehouse(level, settlement, entity.blockPosition(), Items.STICK);
-        }
-        if (warehouse == null && !settlement.creativeCoreInstalled()) {
-            releaseSupplyStation(level,entity);
-            entity.stopSettlementNavigation();
-            setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"MATERIALS_MISSING");
-            return;
-        }
-        SITE_STATIONS.remove(entity);
-        if (material == Items.SCAFFOLDING) citizen.fetchFootingMaterial(warehouse == null ? null : warehouse.id());
-        else citizen.fetchConstructionMaterial(warehouse == null ? null : warehouse.id());
-        data.touch();
+    }
+
+
+    private static boolean cancelInvalidEgress(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
+            BlueprintRecord site, CitizenRecord citizen, SettlementCitizenEntity entity) {
+        var plan=site.terrainProject();
+        if(!BedEgressRoutes.owns(plan) || BedEgressRoutes.validOrder(level,settlement,plan,true))return false;
+        plan.cancelled=true;site.queueCancellation();clear(data,citizen,entity);data.touch();
+        return true;
     }
 
     private static void advanceTimedConstruction(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
@@ -3341,8 +3398,9 @@ public final class CitizenWorkService {
             SITE_STATIONS.remove(entity);
             setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"CONSTRUCTION_TARGET_OUT_OF_REACH");return;
         }
-        var placement=pending.placement();
         var plan=site.terrainProject();
+        var placement=pending.placement();
+        if(leavePlacement(level,data,settlement,site,citizen,entity,pending,true))return;
         var current=level.getBlockState(citizen.targetPosition());
         // Clear both grass halves through the real, protected drop path before timed filling.
         if(plan!=null && plan.pitFill && com.hkin.exiledsettlement.terrain.PitFillSurface.vegetation(current)) {
@@ -3361,23 +3419,24 @@ public final class CitizenWorkService {
         if(toolSlot>=0){citizen.selectActiveSlot(toolSlot);syncHeldItem(citizen,entity);}
         int index=plan==null?-1:-pending.index()-1;
         var target=plan==null?placement.state():com.hkin.exiledsettlement.terrain.BuriedFillMaterials.choose(level,settlement,plan,plan.steps.get(index),citizen);
-        var material=plan==null?placement.material():target.getBlock().asItem();
-        var holder=material==null?citizen:siteMaterialHolder(level,settlement,citizen,material);
-        if(holder==null){requestSiteMaterial(level,data,settlement,site,citizen,entity,material);return;}
-        var supplied=material==null?ItemStack.EMPTY:holder.extractInventoryItem(stack->stack.is(material),1);
+        if(plan!=null && cancelInvalidEgress(level,data,settlement,site,citizen,entity))return;
+        var action=plan!=null?ConstructionEffort.Action.FILL:placement.mode()==BlueprintPlacementMode.CLEARANCE
+                ?ConstructionEffort.Action.DIG:ConstructionEffort.Action.INSTALL;
+        if(!site.effort.ready(level,citizen,site.id(),citizen.targetPosition(),action,target,
+                com.hkin.exiledsettlement.blueprint.TimedConstructionService.INTERVAL,
+                CitizenToolSpeed.multiplier(citizen,toolSlot<0?ItemStack.EMPTY:citizen.inventoryItem(toolSlot))))return;
         String failure="";
         boolean completed=false;
         if(plan==null) {
-            var result=BlueprintService.placeTimedAt(level,data,settlement,site,citizen.targetPosition(),supplied,entity);
+            var result=placePaid(level,data,settlement,site,placement,entity,true);
             if(!result.success())failure=result.reason();
             completed=result.success() && settlement.blueprint(site.id())==null;
         } else {
             var step=plan.steps.get(index);
-            failure=com.hkin.exiledsettlement.terrain.TerrainService.guard(level,settlement,site,step);
-            if(failure.isEmpty() && supplied.isEmpty())failure="MATERIALS_MISSING";
-            if(failure.isEmpty() && !com.hkin.exiledsettlement.blueprint.TimedConstructionService.put(level,step.position(),target,entity))failure="PROTECTED_AREA";
-            if(failure.isEmpty()) {
-                supplied.shrink(1);plan.recordFill(index,target);plan.mark(index);
+            failure=TerrainFill.apply(level,settlement,site,index,citizen,entity,target,entity.getMainHandItem(),true);
+            site.permission.observe(level,citizen.targetPosition(),failure);
+            if(failure.isEmpty() && (plan.wetPit==null || !plan.wetPit.issued(index))) {
+                plan.mark(index);
                 // Direct replacement performs the paired excavation as well; it must not be dug back out afterwards.
                 for(int paired:plan.indices(step.position()))if(!plan.steps.get(paired).fill() && !plan.finished.get(paired))plan.mark(paired);
                 if(com.hkin.exiledsettlement.terrain.TerrainService.constructionComplete(level,plan)) {
@@ -3385,19 +3444,113 @@ public final class CitizenWorkService {
                 }
             }
         }
-        if(!supplied.isEmpty())holder.insertIntoInventory(supplied);
         if(!failure.isEmpty()) {
+            if (ConstructionOccupancy.FAILURE.equals(failure)
+                    && com.hkin.exiledsettlement.blueprint.ConstructionAnimalSafety.makePassage(
+                            level,settlement,site,placement,citizen,entity)) {
+                SITE_SUCCESS_TICKS.put(entity,now);
+                entity.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
+                setActivity(data,citizen,entity,CitizenActivity.BUILDING,"");
+                data.touch();
+                return;
+            }
             entity.deferConstructionTarget(citizen.targetPosition(),CONSTRUCTION_TARGET_RETRY_DELAY_TICKS);
-            clear(data,citizen,entity);setActivity(data,citizen,entity,CitizenActivity.BLOCKED,failure);return;
+            clear(data,citizen,entity);
+            setActivity(data,citizen,entity,CitizenActivity.BLOCKED,failure);
+            if (ConstructionOccupancy.FAILURE.equals(failure))
+                makeRoomOnSite(level,data,settlement,site,placement);
+            return;
         }
         if(toolSlot>=0)citizen.damageInventoryItem(toolSlot,1);
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,plan==null?"timed_building":"timed_fill",
-                citizen.targetPosition(),net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(target.getBlock()).toString(),1);
+                citizen.targetPosition(),net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(target.getBlock()).toString(),plan==null?Math.max(1,placement.materialCount()):1);
         entity.swing(net.minecraft.world.InteractionHand.MAIN_HAND);SITE_SUCCESS_TICKS.put(entity,now);
-        if(!completed && plan!=null && plan.playerBridge==null)continueTerrainFill(level,data,settlement,site,citizen,entity);
+        if(continuePublicGround(level,data,settlement,site,citizen,entity))return;
+        if(!completed && plan!=null && plan.playerBridge==null){
+            continueTerrainFill(level,data,settlement,site,citizen,entity);
+            if(plan.wetPit!=null && plan.wetPit.owns(placement.position()) && placement.position().equals(citizen.targetPosition())){
+                SITE_STATIONS.remove(entity);clear(data,citizen,entity);data.touch();return;
+            }
+        }
         if(completed)clear(data,citizen,entity);else setActivity(data,citizen,entity,
                 placement.mode()==BlueprintPlacementMode.CLEARANCE ? CitizenActivity.CLEARING_SITE : CitizenActivity.BUILDING,"");
         data.touch();
+    }
+
+    private static boolean groundFromHere(ServerLevel level,SettlementRecord town,SettlementCitizenEntity actor,
+                                          GroundCell cell) {
+        var feet=actor.navigationFeetPosition();
+        var site=cell.site();var at=cell.at();
+        // Timed fills use the original column or the surveyed dry bank, exactly as on arrival.
+        if(cell.fill())return com.hkin.exiledsettlement.blueprint.TimedConstructionService.arrived(level,site,actor,at);
+        if(!earthworkFooting(level,actor) || !stableFarmFooting(level,feet))return false;
+        if(!localWorkRange(actor,at) || !terrainWorkInRange(site,actor,at)
+                || !safeTerrainStanding(level,town,site,actor,feet) || !safeStructureStanding(level,site,actor,feet,at))return false;
+        if(!PublicWorkPassage.excavation(town,site,at))return true;
+        return actor.canStandAtPosition(feet) && CitizenInteractionRange.containsAt(feet,at)
+                && !level.getBlockState(feet.below()).is(Blocks.SCAFFOLDING)
+                && PublicWorkPassage.preferHere(level,town,actor,site,at,feet);
+    }
+
+    private static GroundCell groundTarget(ServerLevel level,SettlementRecord town,CitizenRecord citizen,
+            SettlementCitizenEntity actor,BlockPos origin,Set<BlockPos> claimed,TerrainService.Selection selection,
+            Map<UUID,Integer> counts) {
+        var layer=TerrainLayerService.groundLayer(level,town,origin);
+        if(layer.isEmpty())return null;
+        var feet=actor.navigationFeetPosition();
+        layer.sort(Comparator.comparingDouble((GroundCell c)->c.at().distSqr(feet))
+                .thenComparingDouble(c->c.at().distSqr(origin)).thenComparing(GroundCell::at));
+        var taken=TreeSurvey.claimed(level,claimed);
+        GroundCell walk=null;
+        for(var cell:layer){
+            var site=cell.site();var at=cell.at();
+            if(walk!=null && !cell.fill() && !localWorkRange(actor,at))continue;
+            if(taken.contains(at) || actor.constructionTargetDeferred(at) || siteDeferred(level,citizen,site.id())
+                    || !TerrainLayerService.automaticGround(town,site,at) || !TerrainService.allowed(town,site)
+                    || !TerrainService.safePublicAssignment(level,town,site,at) || !blueprintWorkAllowed(town,citizen,site,at)
+                    || !WorkTaskService.automaticSlotAvailable(town,site,at,counts)
+                    || com.hkin.exiledsettlement.debug.TerrainEvolveDebugService.handles(level,town,site)
+                    || !level.hasChunkAt(at) || !BlueprintRecord.supportsStructureVersion(site.structureVersion()))continue;
+            // Keep the same physical filters as dispatch, then recheck the exact action.
+            if(selection.pending(site,claimed).stream().noneMatch(p->p.placement().position().equals(at)))continue;
+            var work=selection.at(site,at);
+            if(work==null || site.terrainProject().steps.get(-work.index()-1).fill()!=cell.fill())continue;
+            if(!cell.fill() && !level.getBlockState(at).getCollisionShape(level,at).isEmpty()
+                    && FoundationPlacement.occupied(level,at.above(),false))continue;
+            // Beyond the first funded walking destination only a stationary action
+            // can win. Do not quote every distant fill against all public stores.
+            boolean here=cell.fill() && groundFromHere(level,town,actor,cell);
+            if(cell.fill() && walk!=null && !here)continue;
+            if(!constructionSupplyAvailable(level,town,citizen,site,work.placement(),selection))continue;
+            if(here || !cell.fill() && groundFromHere(level,town,actor,cell))return cell;
+            if(walk==null)walk=cell;
+        }
+        return walk;
+    }
+
+    /** Continue after either action, even if it just closed the one-column carrier.
+     * Only claim the next task here. Station, time, tools and payment run on arrival. */
+    private static boolean continuePublicGround(ServerLevel level,SettlementSavedData data,SettlementRecord town,
+            BlueprintRecord site,CitizenRecord citizen,SettlementCitizenEntity actor) {
+        var old=citizen.targetPosition();
+        if(!TerrainLayerService.automaticGround(town,site,old) || citizen.preferredWorksiteId()!=null
+                || citizen.workerAccess.block!=null || RescueAccess.assisting(level,town,site))return false;
+        var claimed=new HashSet<BlockPos>();
+        for(var other:town.citizens())if(other!=citizen && other.alive()){
+            if(other.targetPosition()!=null)claimed.add(other.targetPosition());
+            if(other.constructionResumePosition()!=null)claimed.add(other.constructionResumePosition());
+            if(other.workerAccess.block!=null)claimed.add(other.workerAccess.block);
+        }
+        var next=groundTarget(level,town,citizen,actor,old,TreeSurvey.claimsForPlanningPass(level,claimed),
+                new TerrainService.Selection(level,town),WorkTaskService.counts(town));
+        SITE_STATIONS.remove(actor);
+        clear(data,citizen,actor);
+        if(next!=null && citizen.startTask(CitizenWorkState.TO_BLUEPRINT,next.at(),null,next.site().id())){
+            WorkTaskService.reserve(town,citizen);
+            setActivity(data,citizen,actor,CitizenActivity.BUILDING,"");
+        }
+        data.touch();
+        return true;
     }
 
     /** Prefer a real ready neighbour; no new task, stock, movement or placement is fabricated. */
@@ -3429,16 +3582,24 @@ public final class CitizenWorkService {
         var cadenceSite=settlement.blueprint(citizen.targetBlueprintId());
         if(citizen.workerAccess.block!=null)return;
         boolean timed=com.hkin.exiledsettlement.blueprint.TimedConstructionService.building(cadenceSite)
-                || cadenceSite!=null && cadenceSite.terrainProject()!=null && cadenceSite.terrainProject().playerBridge!=null
+                || com.hkin.exiledsettlement.blueprint.TimedConstructionService.bridgeWork(level,cadenceSite,citizen.targetPosition())
                 || com.hkin.exiledsettlement.blueprint.TimedConstructionService.fill(level,cadenceSite,citizen.targetPosition());
-        int cadence=timed?com.hkin.exiledsettlement.blueprint.TimedConstructionService.INTERVAL
-                :cadenceSite!=null && (cadenceSite.terrainProject()!=null || cadenceSite.earthworkPlan()!=null)?5:10;
-        double due=SITE_ACTION_TICKS.getOrDefault(entity,(double)now);
-        if(now<due)return;
-        // Retain sub-tick fractions so stone and higher tiers keep their advertised average rate.
-        SITE_ACTION_TICKS.put(entity,Math.max(due,now-WORK_INTERVAL_TICKS)+cadence/CitizenToolSpeed.multiplier(citizen));
         if (!prepareSiteStation(level, data, settlement, citizen, entity)) return;
         BlueprintRecord site = settlement.blueprint(citizen.targetBlueprintId());
+        // Access is an action before labour, shared by timed installation,
+        // open excavation and terrain fill. Never advance the effort clock or
+        // enter a payment transaction on an occupied work face.
+        var space=ConstructionAnimalSafety.prepare(level,settlement,site,citizen.targetPosition());
+        if(space!=ConstructionAnimalSafety.Space.OPEN){
+            if(space==ConstructionAnimalSafety.Space.WALKING){
+                setActivity(data,citizen,entity,CitizenActivity.BUILDING,
+                        com.hkin.exiledsettlement.terrain.TerrainService.detail(level,citizen.targetPosition(),ConstructionAnimalSafety.YIELD));
+            }else{
+                entity.deferConstructionTarget(citizen.targetPosition(),CONSTRUCTION_TARGET_RETRY_DELAY_TICKS);
+                clear(data,citizen,entity);
+            }
+            return;
+        }
         // Station preparation may have advanced a saved, already completed fill target.
         timed=timed || com.hkin.exiledsettlement.blueprint.TimedConstructionService.fill(level,site,citizen.targetPosition());
         if(timed) {advanceTimedConstruction(level,data,settlement,site,citizen,entity,now);return;}
@@ -3476,7 +3637,7 @@ public final class CitizenWorkService {
                         : current.is(net.minecraft.tags.BlockTags.MINEABLE_WITH_SHOVEL) ? net.minecraft.tags.ItemTags.SHOVELS : null;
                 clearanceTool=tag==null ? -1 : citizen.findInventorySlot(stack -> stack.is(tag));
 
-                if(!clearanceActionReady(level,citizen,citizen.targetPosition(),current,
+                if(!clearanceActionReady(level,site,citizen,citizen.targetPosition(),current,
                         clearanceTool<0?ItemStack.EMPTY:citizen.inventoryItem(clearanceTool))) return;
                 if(clearanceTool>=0) citizen.selectActiveSlot(clearanceTool);
             }
@@ -3487,7 +3648,7 @@ public final class CitizenWorkService {
             // engineering watchdog or count as a physical construction action.
             if(level.getBlockState(citizen.targetPosition()).equals(beforeClear))return;
             for (ItemStack drop : result.value()) {
-                ItemStack excess = citizen.insertIntoInventory(drop);
+                ItemStack excess = ResidentIntake.salvage(settlement,citizen,site.id(),citizen.targetPosition(),drop);
                 if (!excess.isEmpty()) Block.popResource(level, entity.blockPosition(), excess);
             }
             if(clearanceTool>=0) citizen.damageInventoryItem(clearanceTool,1);
@@ -3526,20 +3687,20 @@ public final class CitizenWorkService {
                 if (dependency.target() != null) pending = BlueprintService.pendingAt(level, site, dependency.target());
                 if (pending == null) return;
                 citizen.updateTargetPosition(pending.placement().position());
+                if(leavePlacement(level,data,settlement,site,citizen,entity,pending,false))return;
                 Item material = pending.placement().material();
-                CitizenRecord holder = material == null ? citizen : siteMaterialHolder(level, settlement, citizen, material);
-                if (holder == null) { requestSiteMaterial(level, data, settlement, site, citizen, entity, material); return; }
-                ItemStack supplied = material == null ? ItemStack.EMPTY : holder.extractInventoryItem(s -> s.is(material), 1);
-                var result = BlueprintService.placeAt(level, data, settlement, site, citizen.targetPosition(), supplied, entity);
-                if (!supplied.isEmpty()) holder.insertIntoInventory(supplied);
+                if(!site.effort.ready(level,citizen,site.id(),pending.placement().position(),ConstructionEffort.Action.INSTALL,
+                        pending.placement().state(),com.hkin.exiledsettlement.blueprint.TimedConstructionService.INTERVAL,
+                        CitizenToolSpeed.multiplier(citizen)))return;
+                var result = placePaid(level, data, settlement, site, pending.placement(),entity,false);
                 if (!result.success()) {
                     setActivity(data, citizen, entity, CitizenActivity.BLOCKED, result.reason());
                     if(ConstructionOccupancy.FAILURE.equals(result.reason()))yieldOccupiedStructure(level,data,settlement,site,citizen,entity);
                     return;
                 }
-                if(site.region()==null && site.terrainProject()==null && material!=null && supplied.isEmpty())
+                if(site.region()==null && site.terrainProject()==null && material!=null)
                     com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"building_structure",
-                            citizen.targetPosition(),net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(material).toString(),1);
+                            citizen.targetPosition(),net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(material).toString(),pending.placement().materialCount());
                 if(pending.placement().mode()==BlueprintPlacementMode.FARM_TILL || pending.placement().state().is(Blocks.DIRT_PATH)) citizen.damageInventoryItem(citizen.activeSlot(),1);
                 site.constructionController().recordGroundAction(now, "GROUND_STRUCTURE", citizen.targetPosition());
                 if (result.value() != null) clear(data, citizen, entity);
@@ -3601,7 +3762,6 @@ public final class CitizenWorkService {
         if(selected==null){clear(data,citizen,entity);return true;}
         int stepIndex=-selected.index()-1;var step=plan.steps.get(stepIndex);BlockPos p=step.position();
         var fillTarget=com.hkin.exiledsettlement.terrain.BuriedFillMaterials.choose(level,settlement,plan,step,citizen);
-        var fillStep=new com.hkin.exiledsettlement.terrain.TerrainProject.Step(p,fillTarget,step.original());
         var workFace=p.equals(entity.navigationFeetPosition())?null:com.hkin.exiledsettlement.terrain.TerrainService.fillSurfaceWorkFace(level,plan,step);
         var workTarget=workFace==null?p:workFace;
         boolean drySurface=workFace!=null && com.hkin.exiledsettlement.terrain.TerrainService.groundFillSurface(level,plan,step)!=null;
@@ -3621,37 +3781,50 @@ public final class CitizenWorkService {
         if(com.hkin.exiledsettlement.terrain.TerrainService.irrigationRetirement(settlement,site,step)
                 && !state.getFluidState().isEmpty() && state.getBlock() instanceof net.minecraft.world.level.block.BucketPickup pickup) {
             if(!failure.isEmpty()){setActivity(data,citizen,entity,CitizenActivity.BLOCKED,failure);return true;}
-            var holder=siteMaterialHolder(level, settlement,citizen,Items.BUCKET);
-            if(holder==null){requestSiteMaterial(level,data,settlement,site,citizen,entity,Items.BUCKET);return true;}
+            if (!ConstructionOrder.fund(level,settlement,site,Items.BUCKET,1)) {
+                missingSiteMaterial(data,citizen,entity,Items.BUCKET,1);return true;
+            }
             if(citizen.inventoryCapacityFor(new ItemStack(Items.WATER_BUCKET))<1){clear(data,citizen,entity);assignPersonalDelivery(level,settlement,citizen);return true;}
             if(!net.neoforged.neoforge.common.CommonHooks.canEntityDestroy(level,p,entity)){setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"PROTECTED_AREA");return true;}
             var snapshot=net.neoforged.neoforge.common.util.BlockSnapshot.create(level.dimension(),level,p,Block.UPDATE_CLIENTS);
-            var collected=pickup.pickupBlock(null,level,p,state);
-            if(collected.isEmpty() || net.neoforged.neoforge.event.EventHooks.onBlockPlace(entity,snapshot,Direction.UP)) {
-                snapshot.restore(Block.UPDATE_CLIENTS);setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"PROTECTED_AREA");return true;
+            try(var intent=settlement.construction.start(level,settlement,site.id(),"recover_water",p,Blocks.AIR.defaultBlockState(),Items.BUCKET,1)){
+                if(!intent.ready()){clear(data,citizen,entity);return true;}
+                var collected=pickup.pickupBlock(null,level,p,state);
+                if(collected.isEmpty() || net.neoforged.neoforge.event.EventHooks.onBlockPlace(entity,snapshot,Direction.UP)) {
+                    snapshot.restore(Block.UPDATE_CLIENTS);setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"PROTECTED_AREA");return true;
+                }
+                if (!spendSiteUnit(level,settlement,site,citizen,Items.BUCKET)) {
+                    snapshot.restore(Block.UPDATE_CLIENTS);
+                    setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"MATERIALS_MISSING");
+                    return true;
+                }
+                citizen.insertIntoInventory(collected);
+                intent.commit();
             }
-            holder.extractInventoryItem(stack->stack.is(Items.BUCKET),1);citizen.insertIntoInventory(collected);
             com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"farm_irrigation_recover",p,"minecraft:water_bucket",1);
             SITE_SUCCESS_TICKS.put(entity,now);data.touch();return true;
         }
         boolean directFoundation=FoundationPlacement.applies(plan,step);
         boolean directReplacement=FoundationPlacement.replaces(level,plan,step);
-        boolean preparation=step.fill() && !directReplacement && com.hkin.exiledsettlement.terrain.TerrainService.soft(state);
+        int layer=com.hkin.exiledsettlement.road.BridgeExcavation.layer(level,plan,step,state);
+        boolean preparation=step.fill() && !directReplacement
+                && com.hkin.exiledsettlement.terrain.TerrainService.soft(state);
         boolean filling=step.fill() && !preparation;
         if(!level.hasChunkAt(p) || level.isOutsideBuildHeight(p)) failure="BLUEPRINT_AREA_NOT_LOADED";
         
         else if(!state.getFluidState().isEmpty() && !com.hkin.exiledsettlement.terrain.TerrainService.canFillWater(plan,step,state)
                 && !com.hkin.exiledsettlement.terrain.TerrainService.canClearWetNatural(step,state)) failure="FARM_EARTHWORK_FLUID";
-        else if(filling && (!directReplacement && !state.isAir() && !com.hkin.exiledsettlement.terrain.TerrainService.canFillWater(plan,step,state) || !com.hkin.exiledsettlement.road.BridgeService.supported(level,plan,step))) failure="FARM_EARTHWORK_NO_SUPPORT";
+        else if(filling && (!directReplacement && layer<0 && !state.isAir() && !com.hkin.exiledsettlement.terrain.TerrainService.canFillWater(plan,step,state) || !com.hkin.exiledsettlement.road.BridgeService.supported(level,plan,step))) failure="FARM_EARTHWORK_NO_SUPPORT";
         else if(!filling && state.getDestroySpeed(level,p)<0) failure="BLUEPRINT_BLOCKED";
         if(!failure.isEmpty()) {
             setActivity(data,citizen,entity,CitizenActivity.BLOCKED,
                     com.hkin.exiledsettlement.terrain.TerrainService.detail(level,p,failure)); return true;
         }
         BlockPos occupied=filling?p:p.above();
+        boolean publicLift=filling && FoundationPlacement.publicLift(settlement,plan,step);
         var space=new net.minecraft.world.phys.AABB(occupied);
         if((filling || !state.getCollisionShape(level,p).isEmpty())
-                && FoundationPlacement.occupied(level,occupied,filling && directFoundation)) {
+                && FoundationPlacement.occupied(level,occupied,filling && directFoundation,publicLift)) {
             if(entity.getBoundingBox().intersects(space)) {
                 BlockPos destination=terrainEscape(level,entity,occupied);
                 if(destination!=null && !new net.minecraft.world.phys.AABB(destination).intersects(space)) {
@@ -3686,49 +3859,32 @@ public final class CitizenWorkService {
         int toolSlot=toolTag==null ? -1 : citizen.findInventorySlot(stack -> stack.is(toolTag));
 
         ItemStack tool=toolSlot<0 ? ItemStack.EMPTY : citizen.inventoryItem(toolSlot);
-        if(!filling && !clearanceActionReady(level,citizen,p,state,tool)) return true;
+        if(filling ? !site.effort.ready(level,citizen,site.id(),p,ConstructionEffort.Action.FILL,fillTarget,
+                5,CitizenToolSpeed.multiplier(citizen,tool)) : !clearanceActionReady(level,site,citizen,p,state,tool)) return true;
+        if(cancelInvalidEgress(level,data,settlement,site,citizen,entity))return true;
         if(toolSlot>=0) citizen.selectActiveSlot(toolSlot);
         if(filling) {
-            if(FoundationPlacement.occupied(level,p,directFoundation)) failure="FARM_EARTHWORK_OCCUPIED";
-            else {
-                CitizenRecord holder=siteMaterialHolder(level, settlement,citizen,fillTarget.getBlock().asItem());
-                if(holder==null) {
-                    requestSiteMaterial(level,data,settlement,site,citizen,entity,fillTarget.getBlock().asItem());
-                    if(citizen.workState()==CitizenWorkState.TO_BLUEPRINT) setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"MATERIALS_MISSING");
-                    return true;
-                }
-                var wetDrops=replacingSolid || com.hkin.exiledsettlement.terrain.TerrainService.replaceableWater(state)
-                        ? Block.getDrops(state,level,p,level.getBlockEntity(p),entity,tool):java.util.List.<ItemStack>of();
-                if(!state.isAir() && !state.is(Blocks.WATER) && !net.neoforged.neoforge.common.CommonHooks.canEntityDestroy(level,p,entity)) {
-                    setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"PROTECTED_AREA");return true;
-                }
-                var snapshot=net.neoforged.neoforge.common.util.BlockSnapshot.create(level.dimension(),level,p,Block.UPDATE_CLIENTS);
-                if(!level.setBlock(p,com.hkin.exiledsettlement.terrain.TerrainService.resolve(level,fillStep),Block.UPDATE_ALL)
-                        || net.neoforged.neoforge.event.EventHooks.onBlockPlace(entity,snapshot,Direction.UP)
-                        || !com.hkin.exiledsettlement.terrain.TerrainService.satisfied(level.getBlockState(p),fillTarget)) {
-                    snapshot.restore(Block.UPDATE_CLIENTS);failure="PROTECTED_AREA";
-                } else {
-                    holder.extractInventoryItem(s -> s.is(fillTarget.getBlock().asItem()),1);
-                    plan.recordFill(stepIndex,level.getBlockState(p));settlement.terrain().index(plan);
-                    if(directFoundation)Block.pushEntitiesUp(state,level.getBlockState(p),level,p);
-                    if(com.hkin.exiledsettlement.terrain.TerrainService.canFillWater(plan,step,state))
-                        com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"water_fill",p,fillTarget.getBlock().asItem().toString(),1);
-                    else if(drySurface)com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"surface_void_fill",p,fillTarget.getBlock().asItem().toString(),1);
-                    else com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,plan.bridge
-                            ?plan.bridgeAnchors.contains(p)?"bridge_abutment":plan.bridgeBeams.contains(p)?"bridge_beam":plan.bridgeDeck.contains(p)?"bridge_deck":"bridge_rail"
-                            :"terrain_fill",p,fillTarget.getBlock().asItem().toString(),1);
-                    for(var drop:wetDrops){var extra=citizen.insertIntoInventory(drop);if(!extra.isEmpty())Block.popResource(level,p,extra);}
-                }
+            var material=fillTarget.getBlock().asItem();
+            failure=TerrainFill.apply(level,settlement,site,stepIndex,citizen,entity,fillTarget,tool,false);
+            if(failure.isEmpty()) {
+                var action=com.hkin.exiledsettlement.terrain.TerrainService.canFillWater(plan,step,state)?"water_fill"
+                        :drySurface?"surface_void_fill":!plan.bridge?"terrain_fill"
+                        :plan.bridgeAnchors.contains(p)?"bridge_abutment":plan.bridgeBeams.contains(p)?"bridge_beam"
+                        :plan.bridgeDeck.contains(p)?"bridge_deck":"bridge_rail";
+                com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,action,p,material.toString(),1);
             }
         } else {
-            failure=destroyTerrainObstacle(level,settlement,site,citizen,entity,p,state,tool);
+            failure=destroyTerrainObstacle(level,settlement,site,citizen,entity,step,tool);
             if(failure.isEmpty())com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"terrain_dig",p,state.getBlock().asItem().toString(),1);
         }
+        site.permission.observe(level,p,failure);
         if(!failure.isEmpty()) {
             setActivity(data,citizen,entity,CitizenActivity.BLOCKED,
                     com.hkin.exiledsettlement.terrain.TerrainService.detail(level,p,failure));return true;
         }
-        if(!preparation)plan.mark(stepIndex);site.removeClearanceTarget(p);
+        if(!filling && layer>=0)plan.playerBridge.excavation.cleared(layer);
+        if(!preparation)plan.mark(stepIndex);
+        site.removeClearanceTarget(p);
         var roadSpace=com.hkin.exiledsettlement.road.RoadSpaceData.get(level);
         if(!filling && roadSpace.contains(p) && !roadSpace.manual(p))roadSpace.remove(p);
         if(filling && plan.road && !plan.roadReclaim && step.target().getBlock() instanceof net.minecraft.world.level.block.StairBlock){
@@ -3738,12 +3894,20 @@ public final class CitizenWorkService {
         site.constructionController().recordGroundAction(now,filling?"TERRAIN_FILL":"TERRAIN_DIG",p);
         entity.swing(net.minecraft.world.InteractionHand.MAIN_HAND);SITE_SUCCESS_TICKS.put(entity,now);
         syncHeldItem(citizen,entity);
+        if(!preparation && TerrainLayerService.automaticGround(settlement,site,p)){
+            if(plan.done() && !BlueprintService.completeAfterFootingCleanup(level,data,settlement,site).success()){
+                data.touch();
+                return true;
+            }
+            if(continuePublicGround(level,data,settlement,site,citizen,entity))return true;
+            if(plan.completed){clear(data,citizen,entity);return true;}
+        }
         var claimed=new HashSet<BlockPos>();for(var other:settlement.citizens())if(other!=citizen && other.targetPosition()!=null)claimed.add(other.targetPosition());
         var next=com.hkin.exiledsettlement.terrain.TerrainService.pending(level,site,claimed).stream()
                 .filter(candidate->{
                     var face=com.hkin.exiledsettlement.terrain.TerrainService.fillSurfaceWorkFace(level,plan,plan.steps.get(-candidate.index()-1));
                     var work=face==null?candidate.placement().position():face;
-                    return (plan.playerBridge!=null || localWorkRange(entity,work)) && terrainWorkInRange(site,entity,work);
+                    return terrainWorkInRange(site,entity,work);
                 })
                 .min(Comparator.comparingDouble(candidate->{
                     var face=com.hkin.exiledsettlement.terrain.TerrainService.fillSurfaceWorkFace(level,plan,plan.steps.get(-candidate.index()-1));
@@ -3772,6 +3936,7 @@ public final class CitizenWorkService {
                 var exit=com.hkin.exiledsettlement.region.ProductionRegionService.publish(level,settlement,field.id(),"施工水坑临时土阶出口",bank,steps);
                 if(exit==null)continue;
                 exit.dependencies.add(site.id());exit.escapeFor=hole.immutable();exit.escapingCitizen=trapped.id();
+                settlement.terrain().indexQueryPurpose(exit);
                 SettlementSavedData.get(level).touch();return true;
             }
         }
@@ -3779,20 +3944,15 @@ public final class CitizenWorkService {
     }
 
     private static String destroyTerrainObstacle(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,
-            CitizenRecord citizen,SettlementCitizenEntity entity,BlockPos p,BlockState state,ItemStack tool) {
-        var cleared=com.hkin.exiledsettlement.blueprint.SiteClearance.clear(level,p,entity,tool,part -> {
-            // The authorised obstruction is one tree; its branches may overhang the engineering footprint.
-            // ResidentTreeFelling still checks territory, real buildings and production trees for every part.
-            if(!part.equals(p) && ResidentTreeFelling.vegetation(level.getBlockState(part))
-                    && site.terrainProject().indices(part).isEmpty())return true;
-            var original=level.getBlockState(part);
-            return com.hkin.exiledsettlement.terrain.TerrainService.guard(level,settlement,site,
-                    new com.hkin.exiledsettlement.terrain.TerrainProject.Step(part,Blocks.AIR.defaultBlockState(),original)).isEmpty();
-        },com.hkin.exiledsettlement.terrain.TerrainService::clearableWetNatural);
+            CitizenRecord citizen,SettlementCitizenEntity entity,com.hkin.exiledsettlement.terrain.TerrainProject.Step step,ItemStack tool) {
+        var p=step.position();
+        var cleared=com.hkin.exiledsettlement.blueprint.SiteClearance.clear(level,p,entity,tool,
+                com.hkin.exiledsettlement.terrain.TerrainService.clearancePermit(level,settlement,site,step),
+                com.hkin.exiledsettlement.terrain.TerrainService::clearableWetNatural);
         if(!cleared.failure().isEmpty())return cleared.failure();
         for(var removed:cleared.removed())for(var parent:settlement.blueprints())
             if(parent.hasTemporaryFooting(removed))parent.removeTemporaryFooting(removed);
-        for(var drop:cleared.drops()){var extra=citizen.insertIntoInventory(drop);if(!extra.isEmpty())Block.popResource(level,p,extra);}
+        for(var drop:cleared.drops()){var extra=ResidentIntake.salvage(settlement,citizen,site.id(),p,drop);if(!extra.isEmpty())Block.popResource(level,p,extra);}
         return "";
     }
 
@@ -3839,24 +3999,30 @@ public final class CitizenWorkService {
         int toolSlot=toolTag==null ? -1 : citizen.findInventorySlot(stack -> stack.is(toolTag));
 
         ItemStack tool=toolSlot<0 ? ItemStack.EMPTY : citizen.inventoryItem(toolSlot);
-        if(!step.fill() && !clearanceActionReady(level,citizen,p,state,tool)) return true;
+        if(step.fill() ? !site.effort.ready(level,citizen,site.id(),p,ConstructionEffort.Action.FILL,Blocks.DIRT.defaultBlockState(),
+                5,CitizenToolSpeed.multiplier(citizen,tool)) : !clearanceActionReady(level,site,citizen,p,state,tool)) return true;
         if(toolSlot>=0) citizen.selectActiveSlot(toolSlot);
         if(step.fill()) {
             if(!level.getEntities((Entity)null,new net.minecraft.world.phys.AABB(p),e -> e.isAlive() && !e.isSpectator()
                     && e instanceof net.minecraft.world.entity.LivingEntity).isEmpty()) failure="FARM_EARTHWORK_OCCUPIED";
             else {
-                CitizenRecord holder=siteMaterialHolder(level, settlement,citizen,Items.DIRT);
-                if(holder==null) {
-                    requestSiteMaterial(level,data,settlement,site,citizen,entity,Items.DIRT);
+                if (!ConstructionOrder.fund(level,settlement,site,Items.DIRT,1)) {
+                    missingSiteMaterial(data,citizen,entity,Items.DIRT,1);
                     if(citizen.workState()==CitizenWorkState.TO_BLUEPRINT) setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"FARM_EARTHWORK_DIRT_MISSING");
                     return true;
                 }
-                var snapshot=net.neoforged.neoforge.common.util.BlockSnapshot.create(level.dimension(),level,p,Block.UPDATE_CLIENTS);
-                if(!level.setBlock(p,Blocks.DIRT.defaultBlockState(),Block.UPDATE_ALL)
-                        || net.neoforged.neoforge.event.EventHooks.onBlockPlace(entity,snapshot,Direction.UP)
-                        || !level.getBlockState(p).is(Blocks.DIRT)) {
-                    snapshot.restore(Block.UPDATE_CLIENTS);failure="PROTECTED_AREA";
-                } else holder.extractInventoryItem(s -> s.is(Items.DIRT),1);
+                try(var intent=settlement.construction.start(level,settlement,site.id(),"farm_floor",p,Blocks.DIRT.defaultBlockState(),Items.DIRT,1)){
+                    if(!intent.ready()){clear(data,citizen,entity);return true;}
+                    var snapshot=net.neoforged.neoforge.common.util.BlockSnapshot.create(level.dimension(),level,p,Block.UPDATE_CLIENTS);
+                    if(!level.setBlock(p,Blocks.DIRT.defaultBlockState(),Block.UPDATE_ALL)
+                            || net.neoforged.neoforge.event.EventHooks.onBlockPlace(entity,snapshot,Direction.UP)
+                            || !level.getBlockState(p).is(Blocks.DIRT)) {
+                        snapshot.restore(Block.UPDATE_CLIENTS);failure="PROTECTED_AREA";
+                    } else if (!spendSiteUnit(level,settlement,site,citizen,Items.DIRT)) {
+                        snapshot.restore(Block.UPDATE_CLIENTS);
+                        failure="FARM_EARTHWORK_DIRT_MISSING";
+                    } else intent.commit();
+                }
             }
         } else {
             failure=destroyFarmObstacle(level,settlement,site,citizen,entity,p,state,tool);
@@ -3879,7 +4045,7 @@ public final class CitizenWorkService {
                 :true,state.getFluidState().createLegacyBlock());
         if(tree!=null) {
             if(!tree.failure().isEmpty())return tree.failure();
-            for(var drop:tree.drops()){var extra=citizen.insertIntoInventory(drop);if(!extra.isEmpty())Block.popResource(level,p,extra);}
+            for(var drop:tree.drops()){var extra=ResidentIntake.salvage(settlement,citizen,site.id(),p,drop);if(!extra.isEmpty())Block.popResource(level,p,extra);}
             return "";
         }
         if(state.getBlock() instanceof net.minecraft.world.level.block.DoublePlantBlock
@@ -3902,7 +4068,7 @@ public final class CitizenWorkService {
                     b.restore(flags);a.restore(flags);return "CONSTRUCTION_TARGET_CHANGED";
                 }
                 level.updateNeighborsAt(p,state.getBlock());level.updateNeighborsAt(partner,paired.getBlock());
-                for(var drop:drops) {var excess=citizen.insertIntoInventory(drop);if(!excess.isEmpty()) Block.popResource(level,p,excess);}
+                for(var drop:drops) {var excess=ResidentIntake.salvage(settlement,citizen,site.id(),p,drop);if(!excess.isEmpty()) Block.popResource(level,p,excess);}
                 return "";
             }
         }
@@ -3910,7 +4076,7 @@ public final class CitizenWorkService {
         if(!level.getBlockState(p).equals(state)) return "CONSTRUCTION_TARGET_CHANGED";
         var drops=Block.getDrops(state,level,p,level.getBlockEntity(p),entity,tool);
         if(!level.destroyBlock(p,false,entity)) return "PROTECTED_AREA";
-        for(var drop:drops) {var excess=citizen.insertIntoInventory(drop);if(!excess.isEmpty()) Block.popResource(level,p,excess);}
+        for(var drop:drops) {var excess=ResidentIntake.salvage(settlement,citizen,site.id(),p,drop);if(!excess.isEmpty()) Block.popResource(level,p,excess);}
         return "";
     }
 
@@ -3933,11 +4099,9 @@ public final class CitizenWorkService {
             cell = p; break;
         }
         if (cell == null) return false; // Occupied or unsupported optional cells are not unfinished structure.
-        CitizenRecord holder = siteMaterialHolder(level, settlement, citizen, Items.SCAFFOLDING);
-        if (holder == null && WorkerScaffoldCrafting.craft(citizen, 6) > 0) {
-            holder = citizen; data.touch();
-        }
-        if (holder == null) return false;
+        if(!site.effort.ready(level,citizen,site.id(),cell,ConstructionEffort.Action.SCAFFOLD,
+                Blocks.SCAFFOLDING.defaultBlockState(),10,CitizenToolSpeed.multiplier(citizen)))return true;
+        if (!ConstructionOrder.ensureAccess(level,settlement,site,Items.SCAFFOLDING)) return false;
         var preparation = ScaffoldSitePreparation.prepare(level, data, settlement, site, citizen, entity, cell);
         if (!preparation.failure().isEmpty()) {
             controller.postponeAccess(cell, now, preparation.failure());
@@ -3947,11 +4111,6 @@ public final class CitizenWorkService {
         if (preparation.changed()) {
             controller.recordGroundAction(now, "GROUND_CLEAR_ACCESS", cell);
             return true;
-        }
-        if (holder != citizen) {
-            ItemStack unit = holder.extractInventoryItem(s -> s.is(Items.SCAFFOLDING), 1);
-            ItemStack remainder = citizen.insertIntoInventory(unit);
-            if (!remainder.isEmpty()) { holder.insertIntoInventory(remainder); return false; }
         }
         BlockPos parent = site.hasTemporaryFooting(cell.below()) ? cell.below() : null;
         if (parent == null) for (Direction direction : Direction.Plane.HORIZONTAL) {
@@ -3966,319 +4125,6 @@ public final class CitizenWorkService {
         }
         controller.recordGroundAction(now, "GROUND_SCAFFOLD", cell);
         return true;
-    }
-
-    /** Historical physical per-block builder retained, no longer the default. */
-    private static void buildWithinPlanningSlice(
-            ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-            CitizenRecord citizen, SettlementCitizenEntity entity
-    ) {
-        BlueprintRecord blueprint = settlement.blueprint(citizen.targetBlueprintId());
-        if (blueprint == null || blueprint.cancellationQueued()) {
-            if (blueprint != null) blueprint.setScaffoldWorker(null);
-            clear(data, citizen, entity);
-            return;
-        }
-        if (!builderWithinCap(settlement, citizen, blueprint.id())) {
-            clear(data, citizen, entity);
-            if (assignPersonalDelivery(level, settlement, citizen)) syncHeldItem(citizen, entity);
-            data.touch();
-            return;
-        }
-        BlockPos assignedPosition = citizen.targetPosition();
-        BlockPos currentFeet = constructionFeetPosition(entity);
-        boolean onAnotherSite = settlement.blueprints().stream().anyMatch(site -> !site.id().equals(blueprint.id())
-                && occupiedTemporarySupport(level, site, currentFeet) != null);
-        if (onAnotherSite && leaveScaffoldingBeforeLogistics(level, data, settlement, citizen, entity)) return;
-        BlueprintService.PendingPlacement pending = assignedPosition == null
-                ? null : BlueprintService.pendingAt(level, blueprint, assignedPosition);
-        if (pending == null) {
-            if (continueBlueprintClosure(level, data, settlement, blueprint, citizen, entity)) return;
-            clear(data, citizen, entity);
-            return;
-        }
-        BlockPos target = pending.placement().position();
-        BlockPos frameTarget = blueprint.constructionController().activeFrameTarget(level, entity);
-        if (frameTarget != null && !blueprint.hasClearanceTarget(target)) {
-            advanceFrameCell(level, data, settlement, blueprint, citizen, entity, BlueprintTemplates.create(blueprint), frameTarget);
-            return;
-        }
-        if (!blueprint.hasClearanceTarget(target) && !canConstructFromCurrentPosition(entity, target)
-                && !entity.hasActiveConstructionMovement() && entity.getNavigation().isDone()) {
-            blueprint.constructionController().movement(entity).approach(level, blueprint, entity, target, WALK_SPEED);
-            if (!entity.hasActiveConstructionMovement() && entity.getNavigation().isDone()
-                    && advanceExteriorScaffoldFrame(level, data, settlement, blueprint, citizen, entity, target)) return;
-        }
-        if (!blueprint.hasClearanceTarget(target)) {
-            // The site controller owns ordinary build movement once its access frame is ready.
-            // The old access planner remains available for clearance/repair/cleanup only.
-            if (!entity.hasActiveConstructionMovement()) {
-                var dependency = com.hkin.exiledsettlement.blueprint.ConstructionDependencies.resolve(
-                        level, BlueprintTemplates.create(blueprint), pending.placement());
-                if (dependency.cycle()) {
-                    setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "CONSTRUCTION_DEPENDENCY_CYCLE");
-                    entity.traceConstructionDecision("dependency-cycle:" + target);
-                    postponeSiteTarget(level, data, settlement, blueprint, citizen, entity);
-                    return;
-                }
-                BlockPos prerequisite = dependency.target();
-                if (prerequisite != null) {
-                    citizen.updateTargetPosition(prerequisite);
-                    setActivity(data, citizen, entity, CitizenActivity.BUILDING, "CONSTRUCTION_PREREQUISITE_PENDING");
-                    data.touch();
-                    return;
-                }
-            }
-            if (!blueprint.constructionController().movement(entity).approach(level, blueprint, entity, target, WALK_SPEED)) {
-                var movement = blueprint.constructionController().movement(entity);
-                setActivity(data, citizen, entity, CitizenActivity.BUILDING,
-                        movement.isRecovering() ? "CONSTRUCTION_SITE_RECOVERING"
-                                : !entity.hasActiveConstructionMovement() && entity.getNavigation().isDone()
-                                ? "CONSTRUCTION_SITE_NO_ROUTE" : "CONSTRUCTION_SITE_ROUTE_PENDING");
-                // Reaching the ground is a handoff to ordinary navigation,
-                // not failure of the original work item. Preserve its claim.
-                if (movement.consumeRecoveryCompleted()) return;
-                if (!entity.hasActiveConstructionMovement()
-                        && blueprint.constructionController().movement(entity).unavailableFor(level.getGameTime(), 200)) {
-                    postponeSiteTarget(level, data, settlement, blueprint, citizen, entity);
-                }
-                return;
-            }
-        }
-        if (blueprint.hasClearanceTarget(target) && !prepareConstructionReach(level, data, settlement, blueprint, citizen, entity,
-                target, CitizenActivity.BUILDING)) {
-            if (constructionAccessFailure(citizen.workFailure())) {
-                deferBlockedConstructionTarget(level, data, settlement, blueprint, citizen, entity, target);
-            }
-            return;
-        }
-        if (blueprint.hasClearanceTarget(target)) {
-            if (!citizen.hasInventoryCapacity()) {
-                clear(data, citizen, entity);
-                if (assignPersonalDelivery(level, settlement, citizen)) syncHeldItem(citizen, entity);
-                data.touch();
-                return;
-            }
-            BlockState clearanceState = level.getBlockState(target);
-            int clearanceToolSlot = bestClearanceToolSlot(citizen, clearanceState);
-            ItemStack clearanceTool = clearanceToolSlot >= 0
-                    ? citizen.inventoryItem(clearanceToolSlot) : ItemStack.EMPTY;
-            if (!clearanceActionReady(level, citizen, target, clearanceState, clearanceTool)) {
-                setActivity(data, citizen, entity, CitizenActivity.BUILDING, "");
-                return;
-            }
-            if (clearanceToolSlot >= 0) citizen.selectActiveSlot(clearanceToolSlot);
-            syncHeldItem(citizen, entity);
-            var clearance = BlueprintService.clearAt(
-                    level, data, settlement, blueprint, target, entity, clearanceTool);
-            if (!clearance.success()) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, clearance.reason());
-                return;
-            }
-            for (ItemStack drop : clearance.value()) {
-                ItemStack leftover = citizen.insertIntoInventory(drop);
-                if (!leftover.isEmpty()) Block.popResource(level, target, leftover);
-            }
-            if (clearanceToolSlot >= 0) citizen.damageInventoryItem(clearanceToolSlot, 1);
-            continueConstructionAfterAction(level, data, settlement, blueprint, citizen, entity,
-                    pending.placement(), true);
-            return;
-        }
-        if (pending.placement().material() != null
-                && countInventoryItem(citizen, pending.placement().material()) == 0
-                && shareSiteMaterial(level, settlement, citizen, pending.placement().material(), 64) > 0) data.touch();
-        if (pending.placement().material() != null
-                && !selectInventoryItem(citizen, pending.placement().material())) {
-            BuildingRecord warehouse = WarehouseConstructionSupply.warehouse(
-                    level, settlement, entity.blockPosition(), pending.placement().material());
-            if (warehouse == null && DecorationService.owned(settlement, blueprint.id()))
-                warehouse = DecorationCrafting.warehouse(level, settlement, citizen, pending.placement().material());
-                if (warehouse == null && !settlement.creativeCoreInstalled()) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
-            } else {
-                citizen.fetchConstructionMaterial(warehouse == null ? null : warehouse.id());
-                data.touch();
-            }
-            return;
-        }
-        BuildingBlueprintTemplate activeTemplate = BlueprintTemplates.create(blueprint);
-        if (requiresGroundEgressProtection(activeTemplate, pending.placement())
-                && !ConstructionAccessPlanService.preservesResidentEgress(
-                level, blueprint, pending.placement(), entity)) {
-            // Foundation and first-floor cells can behave like walls at the
-            // resident's current feet level. Skip the particular closing cell
-            // and keep another frontier available; elevated construction uses
-            // the exterior scaffold frame and bounded drop instead of this
-            // deliberately narrow protection.
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED,
-                    "EXIT_ROUTE_BLOCKED");
-            postponeSiteTarget(level, data, settlement, blueprint, citizen, entity);
-            return;
-        }
-        // Do not require a complete route to ordinary ground before every
-        // single placement. That conservative proof rejected valid roof and
-        // upper-floor frontier cells, so workers repeatedly dismantled a usable
-        // scaffold tower instead of finishing the surface beneath them. The
-        // selected station is already live-reachable, every local move remains
-        // collision checked, and failed access has both reversible scaffolding
-        // descent and the bounded roof-edge drop recovery. Egress is therefore
-        // recovered when it is actually needed, not used as a hard ordering
-        // constraint on unfamiliar templates.
-        ItemStack supplied = citizen.carriedItem();
-        var result = BlueprintService.placeAt(level, data, settlement, blueprint, target, supplied, entity);
-        citizen.updateCarriedItem(supplied);
-        entity.setItemSlot(EquipmentSlot.MAINHAND, supplied);
-        if (!result.success()) {
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, result.reason());
-            if(ConstructionOccupancy.FAILURE.equals(result.reason())) {
-                yieldOccupiedStructure(level,data,settlement,blueprint,citizen,entity);return;
-            }
-            if ("CONSTRUCTION_WOULD_SEAL_GAP".equals(result.reason())
-                    || "CONSTRUCTION_PREREQUISITE_PENDING".equals(result.reason())) {
-                BlockPos prerequisite = blueprint.constructionController().closurePrerequisite(
-                        level, blueprint, pending.placement());
-                if (prerequisite != null) {
-                    citizen.updateTargetPosition(prerequisite);
-                    entity.finishConstructionMovement();
-                    data.touch();
-                }
-            }
-            if (BlueprintService.waitsForChestPartner(level, pending) || "BLUEPRINT_UNSUPPORTED".equals(result.reason())) {
-                postponeSiteTarget(level, data, settlement, blueprint, citizen, entity);
-            }
-        } else {
-            // Reaching an interaction cell is only an intermediate movement
-            // success. The route is proven viable for this construction task
-            // only after the intended blueprint block has actually been placed;
-            // egress validation can still reject the same station immediately
-            // before this call. Clearing the failure budget at the earlier
-            // station check let one physically bad scaffold branch retry forever.
-            entity.completeTrackedConstructionRoute();
-            int buildTool = CitizenEquipmentService.toolSlotForWork(citizen);
-            if (buildTool >= 0) citizen.damageInventoryItem(buildTool, 1);
-            if (CitizenEquipmentService.missingEquipment(citizen) != null) {
-                clear(data, citizen, entity);
-                return;
-            }
-            if (result.value() != null) {
-                clear(data, citizen, entity);
-                return;
-            }
-            BlueprintPlacement lastPlacement = pending.placement();
-            int actions = 1;
-            for (BlueprintService.PendingPlacement continuation : immediateConstructionPlacements(
-                    level, settlement, blueprint, citizen, entity, lastPlacement)) {
-                if (actions++ >= MAX_LOCAL_CONSTRUCTION_ACTIONS_PER_CYCLE) break;
-                Item material = continuation.placement().material();
-                if (material == null || !selectInventoryItem(citizen, material)) break;
-                if (BlueprintService.pendingAt(level, blueprint,
-                        continuation.placement().position()) == null
-                        || !canContinueConstructionFromCurrentPosition(
-                        entity, continuation.placement().position())
-                        || !ConstructionAccessPlanService.preservesResidentEgress(
-                        level, blueprint, continuation.placement(), entity)) continue;
-                syncHeldItem(citizen, entity);
-                ItemStack continuationSupply = citizen.carriedItem();
-                var continuationResult = BlueprintService.placeAt(
-                        level, data, settlement, blueprint,
-                        continuation.placement().position(), continuationSupply, entity);
-                citizen.updateCarriedItem(continuationSupply);
-                entity.setItemSlot(EquipmentSlot.MAINHAND, continuationSupply);
-                if (!continuationResult.success()) break;
-                int continuationTool = CitizenEquipmentService.toolSlotForWork(citizen);
-                if (continuationTool >= 0) citizen.damageInventoryItem(continuationTool, 1);
-                if (CitizenEquipmentService.missingEquipment(citizen) != null) {
-                    clear(data, citizen, entity);
-                    return;
-                }
-                lastPlacement = continuation.placement();
-                if (continuationResult.value() != null) {
-                    clear(data, citizen, entity);
-                    return;
-                }
-            }
-            continueConstructionAfterAction(level, data, settlement, blueprint, citizen, entity,
-                    lastPlacement, false);
-        }
-    }
-
-    @Nullable
-    private static List<BlueprintService.PendingPlacement> immediateConstructionPlacements(
-            ServerLevel level, SettlementRecord settlement, BlueprintRecord blueprint,
-            CitizenRecord citizen, SettlementCitizenEntity entity,
-            BlueprintPlacement completedPlacement
-    ) {
-        Set<BlockPos> claimed = settlement.citizens().stream()
-                .filter(other -> !other.id().equals(citizen.id()))
-                .filter(other -> blueprint.id().equals(other.targetBlueprintId()))
-                .map(CitizenRecord::targetPosition)
-                .filter(java.util.Objects::nonNull)
-                .collect(java.util.stream.Collectors.toSet());
-        ConstructionPlanService.WorkPackage workPackage = ConstructionPlanService.createWorkPackage(
-                level, blueprint, claimed, entity.blockPosition(), completedPlacement.position());
-        return workPackage.placements().stream()
-                .filter(candidate -> !BlueprintService.waitsForChestPartner(level, candidate))
-                .filter(candidate -> !candidate.placement().position().equals(completedPlacement.position()))
-                .filter(candidate -> !blueprint.hasClearanceTarget(candidate.placement().position()))
-                .filter(candidate -> candidate.placement().material() != null)
-                .filter(candidate -> countInventoryItem(citizen, candidate.placement().material()) > 0)
-                .filter(candidate -> canContinueConstructionFromCurrentPosition(
-                        entity, candidate.placement().position()))
-                // The execution loop proves egress immediately before each
-                // placement, against the world left by the previous placement.
-                // Eagerly proving the entire list here could spend the slice on
-                // a later candidate before any already-safe earlier item ran.
-                .toList();
-    }
-
-    private static void continueConstructionAfterAction(
-            ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-            BlueprintRecord blueprint, CitizenRecord citizen, SettlementCitizenEntity entity,
-            BlueprintPlacement completedPlacement, boolean completedClearance
-    ) {
-        Set<BlockPos> claimed = settlement.citizens().stream()
-                .filter(other -> !other.id().equals(citizen.id()))
-                .filter(other -> blueprint.id().equals(other.targetBlueprintId()))
-                .map(CitizenRecord::targetPosition)
-                .filter(java.util.Objects::nonNull)
-                .collect(java.util.stream.Collectors.toSet());
-        List<BlueprintService.PendingPlacement> usablePlacements = BlueprintService.pendingPlacements(
-                        level, blueprint, claimed, entity.blockPosition()).stream()
-                .filter(candidate -> completedClearance
-                        == blueprint.hasClearanceTarget(candidate.placement().position()))
-                .filter(candidate -> candidate.placement().material() == null
-                        || countInventoryItem(citizen, candidate.placement().material()) > 0)
-                .toList();
-        BlueprintService.PendingPlacement next = selectLiveConstructionTarget(
-                level, settlement, blueprint, entity, usablePlacements);
-        if (next == null) {
-            next = BlueprintService.nextUnclaimedPending(
-                    level, data, blueprint, claimed, entity.blockPosition());
-        }
-        if (next != null && (blueprint.hasClearanceTarget(next.placement().position())
-                || next.placement().material() == null
-                || selectInventoryItem(citizen, next.placement().material()))) {
-            citizen.updateTargetPosition(next.placement().position());
-            syncHeldItem(citizen, entity);
-        } else if (next != null && next.placement().material() != null) {
-            citizen.updateTargetPosition(next.placement().position());
-            BuildingRecord warehouse = WarehouseConstructionSupply.warehouse(
-                    level, settlement, entity.blockPosition(), next.placement().material());
-            if (warehouse == null && DecorationService.owned(settlement, blueprint.id()))
-                warehouse = DecorationCrafting.warehouse(level, settlement, citizen, next.placement().material());
-                if (warehouse == null
-                    && !settlement.creativeCoreInstalled()) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
-                return;
-            }
-            citizen.fetchConstructionMaterial(warehouse == null ? null : warehouse.id());
-        } else {
-            if (continueBlueprintClosure(level, data, settlement, blueprint, citizen, entity, claimed)) return;
-            clear(data, citizen, entity);
-            if (assignPersonalDelivery(level, settlement, citizen)) syncHeldItem(citizen, entity);
-            return;
-        }
-        data.touch();
     }
 
     /**
@@ -4373,37 +4219,17 @@ public final class CitizenWorkService {
                 : geometryCandidates.getFirst();
     }
 
-    private static boolean requiresGroundEgressProtection(
-            BuildingBlueprintTemplate template, BlueprintPlacement placement
-    ) {
+    private static boolean requiresGroundEgressProtection(BuildingBlueprintTemplate template,BlueprintPlacement placement) {
         return placement.position().getY() <= template.minCorner().getY() + 1;
     }
 
-    private static int bestClearanceToolSlot(CitizenRecord citizen, BlockState state) {
-        int selected = -1;
-        float bestSpeed = 1.0F;
-        for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
-            ItemStack stack = citizen.inventoryItem(slot);
-            if (stack.isEmpty()) continue;
-            float speed = stack.getDestroySpeed(state);
-            if (speed > bestSpeed) {
-                bestSpeed = speed;
-                selected = slot;
-            }
-        }
-        return selected;
-    }
-
-    private static boolean clearanceActionReady(
-            ServerLevel level, CitizenRecord citizen, BlockPos target,
-            BlockState state, ItemStack tool
-    ) {
-        float hardness = Math.max(0.1F, state.getDestroySpeed(level, target));
-        float toolSpeed = (float)CitizenToolSpeed.multiplier(citizen, tool);
-        int interval = net.minecraft.util.Mth.clamp(
-                Math.round(hardness * 30.0F / toolSpeed), WORK_INTERVAL_TICKS, 100);
-        int offset = Math.floorMod(citizen.id().hashCode() ^ target.hashCode(), interval);
-        return Math.floorMod(level.getGameTime() + offset, interval) < WORK_INTERVAL_TICKS;
+    /** Only earned time can advance excavation, irrespective of the worker's UUID or the world clock. */
+    private static boolean clearanceActionReady(ServerLevel level, BlueprintRecord site, CitizenRecord citizen,
+                                                BlockPos target, BlockState state, ItemStack tool) {
+        float hardness=Math.max(.1F,state.getDestroySpeed(level,target));
+        int cost=net.minecraft.util.Mth.clamp(Math.round(hardness*30.0F),WORK_INTERVAL_TICKS,100);
+        return site.effort.ready(level,citizen,site.id(),target,ConstructionEffort.Action.DIG,Blocks.AIR.defaultBlockState(),
+                cost,CitizenToolSpeed.multiplier(citizen,tool));
     }
 
     private static boolean constructionAccessFailure(String failure) {
@@ -4416,6 +4242,73 @@ public final class CitizenWorkService {
                 || "CONSTRUCTION_ROUTE_EXHAUSTED".equals(failure)
                 || "EXIT_ROUTE_BLOCKED".equals(failure)
                 || "STUCK".equals(failure);
+    }
+
+    /** Ask a resident in a pending wall to walk to real footing. Never move
+     * players, animals, residents of another town or someone on a ladder. */
+    /** Work-area arrival alone cannot authorize a solid cell. Re-evaluate the
+     * selected action after dependency resolution as well as on approach. */
+    private static boolean leavePlacement(ServerLevel level,SettlementSavedData data,SettlementRecord town,
+            BlueprintRecord site,CitizenRecord citizen,SettlementCitizenEntity actor,BlueprintService.PendingPlacement action,boolean timed) {
+        var part=action.placement();
+        var at=part.position();
+        if(part.mode()==BlueprintPlacementMode.CLEARANCE || part.state().isAir()
+                || !new AABB(at).inflate(2,2,2).intersects(actor.getBoundingBox()) && site.terrainProject()==null)return false;
+        ConstructionOccupancy.Space space;
+        var plan=site.terrainProject();
+        if(plan==null) {
+            space=ConstructionOccupancy.space(level,BlueprintTemplates.create(site),part);
+        } else {
+            var step=plan.steps.get(-action.index()-1);
+            if(!step.fill())return false;
+            if(plan.wetPit!=null && plan.wetPit.owns(at) && step.target().is(Blocks.GRAVEL)) {
+                space=new ConstructionOccupancy.Space(List.of(new AABB(at).expandTowards(0,Math.max(0,plan.anchor.getY()+1-at.getY()),0)));
+            } else {
+                if(!new AABB(at).inflate(1).intersects(actor.getBoundingBox()))return false;
+                space=ConstructionOccupancy.space(level,at,part.state());
+                if(!space.boxes().isEmpty() && !FoundationPlacement.applies(plan,step)
+                        && !(plan.playerBridge!=null && com.hkin.exiledsettlement.road.BridgeAccess.canRaise(level,plan,step))) {
+                    space=space.reserveCell(at);
+                }
+            }
+        }
+        if(!space.intersects(actor.getBoundingBox()))return false;
+        SITE_STATIONS.remove(actor);
+        if(!stepClear(level,data,town,citizen,actor,space,
+                p->timed ? TimedConstructionService.arrivedAt(level,site,p,at) : CitizenInteractionRange.containsAt(p,at),
+                CitizenActivity.BUILDING)) yieldOccupiedStructure(level,data,town,site,citizen,actor);
+        return true;
+    }
+
+    private static void makeRoomOnSite(ServerLevel level, SettlementSavedData data, SettlementRecord town,
+                                       BlueprintRecord site, BlueprintPlacement placement) {
+        com.hkin.exiledsettlement.blueprint.ExcavationAccess.requestExit(level,town,site,placement);
+        var template = BlueprintTemplates.create(site);
+        var parts = com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups.parts(template,placement);
+        var seen = new HashSet<UUID>();
+        for (var part : parts) {
+            for (var actor : level.getEntitiesOfClass(SettlementCitizenEntity.class, new AABB(part.position()).inflate(0,0.5,0))) {
+                if (!seen.add(actor.getUUID()) || !actor.onGround() || actor.isSleeping() || actor.isDefending()
+                        || actor.isInWater() || actor.hasActiveConstructionMovement() || actor.isConstructionAccessRetreating()
+                        || CitizenInteractionService.held(actor)
+                        || !ConstructionOccupancy.intersects(level,template,placement,actor.getBoundingBox())) continue;
+                var resident = town.citizen(CitizenProjectionService.citizenId(actor));
+                if (resident==null || !resident.alive()) continue;
+                var feet = actor.navigationFeetPosition();
+                var candidates = new ArrayList<BlockPos>();
+                for (int dy : new int[]{0,-1,1}) for (int dx=-2;dx<=2;dx++) for (int dz=-2;dz<=2;dz++) {
+                    if (dx==0 && dz==0) continue;
+                    var at = feet.offset(dx,dy,dz);
+                    if (!town.contains(at) || town.community().danger(at) || !level.hasChunkAt(at)
+                            || !level.getFluidState(at).isEmpty() || !actor.canStandAtPosition(at)
+                            || !ConstructionOccupancy.safeStanding(level,template,placement,actor,at)) continue;
+                    candidates.add(at);
+                }
+                candidates.sort(Comparator.comparingDouble(feet::distSqr));
+                var next = WorksiteReturn.station(level,site,actor,candidates,placement.position(),false);
+                if (next!=null) move(data,resident,actor,next,CitizenActivity.BUILDING);
+            }
+        }
     }
 
     private static void yieldOccupiedStructure(ServerLevel level,SettlementSavedData data,SettlementRecord settlement,
@@ -4525,47 +4418,6 @@ public final class CitizenWorkService {
         releaseSupplyStation(level,actor);clear(data,c,actor);MOB_RECOVERY_STARTED.remove(c);MOB_RECOVERY_WORK_STARTED.remove(c);
         setActivity(data,c,actor,CitizenActivity.BLOCKED,reason);
     }
-    private static void fetchMobRecoveryMaterial(ServerLevel level,SettlementSavedData data,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity actor) {
-        var event=com.hkin.exiledsettlement.building.MobRecoveryService.task(s,c);
-        var cell=com.hkin.exiledsettlement.building.MobRecoveryService.cell(s,c);
-        if(cell==null){clear(data,c,actor);return;}
-        var reason=com.hkin.exiledsettlement.building.MobRecoveryService.ready(level,s,event,cell);
-        if(!reason.isEmpty()){releaseMobRecovery(level,data,s,c,actor,reason);return;}
-        var item=com.hkin.exiledsettlement.building.MobRecoveryService.material(cell.original);
-        int missing=com.hkin.exiledsettlement.building.MobRecoveryService.cost(cell.original)-countInventoryItem(c,item);
-        if(missing<=0){selectInventoryItem(c,item);c.returnToRepair();data.touch();return;}
-        var warehouse=s.building(c.targetBuildingId());
-        if(warehouse!=null && (!warehouse.active() || !warehouse.operational())){releaseMobRecovery(level,data,s,c,actor,"WAREHOUSE_INACCESSIBLE");return;}
-        boolean creative=warehouse!=null?WarehouseInventoryService.hasCreativeSupply(level,warehouse):s.creativeCoreInstalled();
-        if(warehouse==null && !creative){releaseMobRecovery(level,data,s,c,actor,"MATERIALS_MISSING");return;}
-        var station=warehouse!=null?WarehouseInventoryService.reserveInteractionPosition(level,warehouse,actor)
-                :SettlementCoreInteractionService.reserveSupplyPosition(level,s,actor);
-        if(station==null){releaseMobRecovery(level,data,s,c,actor,"WAREHOUSE_INACCESSIBLE");return;}
-        long start=MOB_RECOVERY_STARTED.computeIfAbsent(c,k->level.getGameTime());
-        if(level.getGameTime()-start>600){releaseMobRecovery(level,data,s,c,actor,"WAREHOUSE_INACCESSIBLE");return;}
-        if(!nearWorkPosition(actor,station)){moveToWarehouseStation(level,data,c,actor,station,CitizenActivity.FETCHING_REPAIR_MATERIAL);return;}
-        if(warehouse!=null?!WarehouseInventoryService.canInteract(level,warehouse,actor):!SettlementCoreInteractionService.canReceiveSupply(level,s,actor)){
-            releaseMobRecovery(level,data,s,c,actor,"WAREHOUSE_INACCESSIBLE");return;
-        }
-        int batch=Math.max(missing,Math.min(32,event.cells.values().stream()
-            .filter(v->v.status==com.hkin.exiledsettlement.building.MobRecoveryState.Status.PENDING
-                && com.hkin.exiledsettlement.building.MobRecoveryService.material(v.original)==item)
-            .mapToInt(v->com.hkin.exiledsettlement.building.MobRecoveryService.cost(v.original)).sum()));
-        int amount=Math.min(batch,c.inventoryCapacityFor(new ItemStack(item,batch)));
-        if(amount<missing){releaseMobRecovery(level,data,s,c,actor,"INVENTORY_FULL");return;}
-        var extracted=warehouse==null?ItemStack.EMPTY:WarehouseConstructionSupply.extract(level,warehouse,actor,item,amount);
-        if(extracted.isEmpty() && creative)extracted=new ItemStack(item,amount);
-        int got=extracted.getCount();
-        if(got==0){releaseMobRecovery(level,data,s,c,actor,"MATERIALS_MISSING");return;}
-        var remainder=c.insertIntoInventory(extracted);
-        if(!remainder.isEmpty()){
-            if(warehouse!=null)remainder=WarehouseInventoryService.insertForResident(level,warehouse,actor,remainder);
-            if(!remainder.isEmpty())net.minecraft.world.level.block.Block.popResource(level,actor.blockPosition(),remainder);
-        }
-        selectInventoryItem(c,item);c.returnToRepair();releaseSupplyStation(level,actor);MOB_RECOVERY_STARTED.remove(c);
-        com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"mob_recovery_supply",cell.pos,item.toString(),got);
-        syncHeldItem(c,actor);data.touch();
-    }
     private static void repairMobDamage(ServerLevel level,SettlementSavedData data,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity actor) {
         var event=com.hkin.exiledsettlement.building.MobRecoveryService.task(s,c);
         var cell=com.hkin.exiledsettlement.building.MobRecoveryService.cell(s,c);
@@ -4574,18 +4426,14 @@ public final class CitizenWorkService {
         if(com.hkin.exiledsettlement.building.MobRecoveryService.group(event,cell).stream()
                 .allMatch(v->com.hkin.exiledsettlement.building.MobRecoveryService.matches(level.getBlockState(v.pos),v.original))){
             for(var v:com.hkin.exiledsettlement.building.MobRecoveryService.group(event,cell)){
-                v.status=com.hkin.exiledsettlement.building.MobRecoveryState.Status.DONE;s.mobRecovery().index(event,v);
+                v.status(com.hkin.exiledsettlement.building.MobRecoveryState.Status.DONE);s.mobRecovery().index(event,v);
             }clear(data,c,actor);data.touch();return;
         }
-        String reason=com.hkin.exiledsettlement.building.MobRecoveryService.ready(level,s,event,cell);
+        String reason=MobRecoveryService.readyForWorker(level,s,event,cell,actor);
         if(!reason.isEmpty()){releaseMobRecovery(level,data,s,c,actor,reason);return;}
-        var item=com.hkin.exiledsettlement.building.MobRecoveryService.material(cell.original);
-        int cost=com.hkin.exiledsettlement.building.MobRecoveryService.cost(cell.original);
-        if(countInventoryItem(c,item)<cost){
-            var warehouse=WarehouseConstructionSupply.warehouse(level,s,actor.blockPosition(),item);
-            if(warehouse==null && !s.creativeCoreInstalled()){releaseMobRecovery(level,data,s,c,actor,"MATERIALS_MISSING");return;}
-            c.fetchRepairMaterial(warehouse==null?null:warehouse.id());MOB_RECOVERY_STARTED.remove(c);data.touch();return;
-        }
+        var bill=MobRecoveryService.repairInput(s,cell);
+        var item=bill.item();
+        int cost=bill.count();
         int tool=CitizenEquipmentService.toolSlotForWork(c);
 
         long start=MOB_RECOVERY_STARTED.computeIfAbsent(c,k->level.getGameTime());
@@ -4595,110 +4443,31 @@ public final class CitizenWorkService {
             if(station==null || level.getGameTime()-start>600){releaseMobRecovery(level,data,s,c,actor,"RECOVERY_UNREACHABLE");return;}
             move(data,c,actor,station,CitizenActivity.REPAIRING);return;
         }
+        var boxes=new ArrayList<AABB>();
+        for(var part:MobRecoveryService.group(event,cell))
+            boxes.addAll(ConstructionOccupancy.space(level,part.pos,part.original).reserveCell(part.pos).boxes());
+        var space=new ConstructionOccupancy.Space(boxes);
+        if(space.intersects(actor.getBoundingBox())) {
+            MOB_RECOVERY_WORK_STARTED.remove(c);
+            if(!stepClear(level,data,s,c,actor,space,p->MobRecoveryService.station(event,cell.pos,p),CitizenActivity.REPAIRING))
+                releaseMobRecovery(level,data,s,c,actor,"RECOVERY_OCCUPIED");
+            return;
+        }
         actor.stopSettlementNavigation();setActivity(data,c,actor,CitizenActivity.REPAIRING,"");
         long workStart=MOB_RECOVERY_WORK_STARTED.computeIfAbsent(c,k->level.getGameTime());
         if(level.getGameTime()-workStart<CitizenToolSpeed.interval(c,com.hkin.exiledsettlement.blueprint.TimedConstructionService.INTERVAL))return;
-        reason=com.hkin.exiledsettlement.building.MobRecoveryService.place(level,s,event,cell,actor);
-        if(!reason.isEmpty()){releaseMobRecovery(level,data,s,c,actor,reason);return;}
-        int remaining=cost;
-        while(remaining>0){var paid=c.extractInventoryItem(stack->stack.is(item),remaining);if(paid.isEmpty())throw new IllegalStateException("Recovery material reservation changed within server action");remaining-=paid.getCount();}
+        try (var intent=s.construction.start(level,s,event.id,"recovery",cell.pos,cell.original,item,cost);
+             var payment=ConstructionOrder.reserve(level,s,event.id,c.id(),item,cost)) {
+            if(!intent.ready()){releaseMobRecovery(level,data,s,c,actor,"CONSTRUCTION_RECORD_MISMATCH");return;}
+            if (!payment.ready()) { releaseMobRecovery(level,data,s,c,actor,"MATERIALS_MISSING");return; }
+            reason=MobRecoveryService.place(level,s,event,cell,actor);
+            if (!reason.isEmpty()) { releaseMobRecovery(level,data,s,c,actor,reason);return; }
+            payment.commit();
+            intent.commit();
+        }
         c.damageInventoryItem(tool,1);
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"mob_recovery_place",cell.pos,item.toString(),cost);
         clear(data,c,actor);MOB_RECOVERY_STARTED.remove(c);MOB_RECOVERY_WORK_STARTED.remove(c);syncHeldItem(c,actor);data.touch();
-    }
-
-    private static void fetchRepairMaterial(
-            ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-            CitizenRecord citizen, SettlementCitizenEntity entity
-    ) {
-        if(com.hkin.exiledsettlement.building.MobRecoveryService.task(settlement,citizen)!=null) {
-            fetchMobRecoveryMaterial(level,data,settlement,citizen,entity);return;
-        }
-        BlockPos position = citizen.targetPosition();
-        BuildingRecord repairedBuilding = settlement.building(citizen.sourceBuildingId());
-        if (!workerMayRepair(repairedBuilding, position)) { clear(data,citizen,entity); return; }
-        BlockState expected = position == null ? null
-                : BuildingRepairService.expectedState(level, settlement, repairedBuilding, position);
-        var irrigation = productionRepairStage(level, repairedBuilding, position);
-        Item required = expected == null ? null : irrigation == null ? repairMaterial(expected) : irrigation.action().material();
-        BuildingRecord warehouse = settlement.building(citizen.targetBuildingId());
-        boolean decorationRepair = repairedBuilding != null && DecorationService.forBuilding(settlement, repairedBuilding.id()) != null
-                && required!=null && !WarehouseConstructionSupply.available(level,settlement,required,1);
-        if (decorationRepair && required != null) {
-            DecorationCrafting.craft(level, settlement, citizen, Map.of(required, 1));
-            if (selectInventoryItem(citizen, required)) { citizen.returnToRepair(); data.touch(); return; }
-            warehouse = DecorationCrafting.warehouse(level, settlement, citizen, required);
-        }
-        if(required!=null && (warehouse==null || !WarehouseConstructionSupply.available(level,settlement,warehouse,required,1)))
-            warehouse=WarehouseConstructionSupply.warehouse(level,settlement,entity.blockPosition(),required);
-        boolean useWarehouse = warehouse != null && warehouse.active() && warehouse.operational() && warehouse.type().isStorage();
-        boolean coreSupply = settlement.creativeCoreInstalled();
-        boolean virtualSupply = useWarehouse
-                ? WarehouseInventoryService.hasCreativeSupply(level, warehouse) : coreSupply;
-        if (position == null || expected == null || required == null) {
-            clear(data, citizen, entity);
-            return;
-        }
-        if (!useWarehouse && !coreSupply) {
-            releaseSupplyStation(level, entity);
-            entity.stopSettlementNavigation();
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
-            return;
-        }
-        Map<Item, Integer> repairInputs = decorationRepair && !virtualSupply
-                ? DecorationCrafting.ingredients(level, settlement, citizen, Map.of(required, 1)) : Map.of(required, 1);
-        BlockPos target = useWarehouse
-                ? WarehouseInventoryService.reserveInteractionPosition(level, warehouse, entity)
-                : SettlementCoreInteractionService.reserveSupplyPosition(level, settlement, entity);
-        if (target == null) {
-            waitForSupplyStation(level, data, settlement, citizen, entity, warehouse,
-                    useWarehouse, CitizenActivity.FETCHING_REPAIR_MATERIAL);
-            return;
-        }
-        if (!nearWorkPosition(entity, target)) {
-            moveToWarehouseStation(level, data, citizen, entity, target,
-                    CitizenActivity.FETCHING_REPAIR_MATERIAL);
-            return;
-        }
-        if (useWarehouse && !WarehouseInventoryService.canInteract(level, warehouse, entity)) {
-            abandonSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "WAREHOUSE_INACCESSIBLE");
-            return;
-        }
-        if (!useWarehouse && !SettlementCoreInteractionService.canReceiveSupply(level, settlement, entity)) {
-            abandonSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "CORE_SUPPLY_INACCESSIBLE");
-            return;
-        }
-        if (decorationRepair && !virtualSupply) {
-            for (var in : repairInputs.entrySet()) {
-                int request = Math.min(in.getValue(), countInventoryItem(citizen, in.getKey()) + Math.max(0,
-                        SettlementInventoryService.countItem(level, settlement, in.getKey()) - DecorationCrafting.reserve(settlement, in.getKey())));
-                loadConstructionMaterial(level, warehouse, citizen, entity, in.getKey(), request, true, false);
-            }
-            DecorationCrafting.craft(level, settlement, citizen, Map.of(required, 1)); data.touch();
-            if (selectInventoryItem(citizen, required)) { citizen.returnToRepair(); releaseSupplyStation(level, entity); return; }
-        }
-        ItemStack extracted = useWarehouse
-                ? WarehouseConstructionSupply.extract(
-                level, warehouse, entity, required, 1) : ItemStack.EMPTY;
-        if (extracted.isEmpty() && virtualSupply) extracted = new ItemStack(required);
-        if (extracted.isEmpty()) {
-            releaseSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
-            return;
-        }
-        if (!citizen.returnToRepair(extracted)) {
-            if (useWarehouse) {
-                WarehouseInventoryService.insertForResident(level, warehouse, entity, extracted);
-            }
-            releaseSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "INVENTORY_FULL");
-            return;
-        }
-        releaseSupplyStation(level, entity);
-        syncHeldItem(citizen, entity);
-        data.touch();
     }
 
     private static void repair(
@@ -4708,95 +4477,86 @@ public final class CitizenWorkService {
         if(com.hkin.exiledsettlement.building.MobRecoveryService.task(settlement,citizen)!=null) {
             repairMobDamage(level,data,settlement,citizen,entity);return;
         }
-        BlockPos position = citizen.targetPosition();
-        if(com.hkin.exiledsettlement.building.MobRecoveryService.owns(settlement,position)){clear(data,citizen,entity);return;}
-        BuildingRecord building = settlement.building(citizen.targetBuildingId());
-        if (!workerMayRepair(building, position)) { clear(data,citizen,entity); return; }
-        BlockState expected = position == null ? null
-                : BuildingRepairService.expectedState(level, settlement, building, position);
-        if (position == null || expected == null) {
-            clear(data, citizen, entity);
+        var position=citizen.targetPosition();
+        var building=settlement.building(citizen.targetBuildingId());
+        if (citizen.targetBuildingId()!=null && building==null) {clear(data,citizen,entity);return;}
+        var check=settlement.repairs.inspect(level,settlement,building,position);
+        if (!check.ready()) {
+            if (check.resolved() && BuildingRepairService.clearRepair(settlement,building,position)) data.touch();
+            clear(data,citizen,entity);
             return;
         }
-        if (building == null ? level.getBlockState(position).equals(expected)
-                : BuildingRepairService.satisfied(level, building, position)) {
-            BuildingRepairService.clearRepair(settlement, building, position);
-            clear(data, citizen, entity);
-            data.touch();
+        var operation=check.action();
+        if (!near(entity,position)) {
+            move(data,citizen,entity,position,CitizenActivity.REPAIRING);
             return;
         }
-        if (!near(entity, position)) {
-            move(data, citizen, entity, position, CitizenActivity.REPAIRING);
-            return;
-        }
-        var irrigation = productionRepairStage(level, building, position);
-        if (irrigation != null) expected = irrigation.action().state();
-        Item required = irrigation == null ? repairMaterial(expected) : irrigation.action().material();
-        if (required != null && !selectInventoryItem(citizen, required)) {
-            BuildingRecord warehouse = WarehouseConstructionSupply.warehouse(
-                    level, settlement, entity.blockPosition(), required);
-            if (warehouse == null && building != null && DecorationService.forBuilding(settlement, building.id()) != null)
-                warehouse = DecorationCrafting.warehouse(level, settlement, citizen, required);
-            if (warehouse == null && !settlement.creativeCoreInstalled()) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MATERIALS_MISSING");
+        var repair=operation.charge();
+        var expected=operation.target();
+        Item required=repair.material();
+        if (!operation.refill()) {
+            var space=operation.pair() ? ConstructionOccupancy.space(level,operation.template(),operation.goal())
+                    : ConstructionOccupancy.space(level,position,expected);
+            if (space.intersects(entity.getBoundingBox())) {
+                if (!stepClear(level,data,settlement,citizen,entity,space,
+                        p->operation.footprint().stream().allMatch(at->CitizenInteractionRange.containsAt(p,at)),
+                        CitizenActivity.REPAIRING))
+                    postponeRepair(level,data,settlement,citizen,entity,building,operation,ConstructionOccupancy.FAILURE);
                 return;
             }
-            citizen.fetchRepairMaterial(warehouse == null ? null : warehouse.id());
-            data.touch();
-            return;
-        }
-        boolean pairedRepair = building != null
-                && com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups.isPaired(expected);
-        boolean fillIrrigation = irrigation != null && com.hkin.exiledsettlement.blueprint.IrrigationConstructionService
-                .waterlogging(irrigation.template(), irrigation.action());
-        if (fillIrrigation && !com.hkin.exiledsettlement.blueprint.IrrigationConstructionService
-                .ready(level, irrigation.template(), irrigation.action())) {
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "FARM_EARTHWORK_NO_SUPPORT");
-            return;
-        }
-        if (!pairedRepair && !fillIrrigation && !level.getBlockState(position).isAir()
-                && !level.getBlockState(position).is(com.hkin.exiledsettlement.registry.ExiledSettlementTags.REPLACEABLE_FOUNDATION)) {
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "REPAIR_POSITION_OCCUPIED");
-            return;
-        }
-        if (!workCycleReady(level, citizen)) return;
-        if (fillIrrigation) {
-            if (!com.hkin.exiledsettlement.blueprint.IrrigationConstructionService
-                    .placeWater(level, irrigation.template(), irrigation.action(), entity)) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "PROTECTED_AREA");
-                return;
-            }
-        } else if (pairedRepair) {
-            var template = BlueprintTemplates.createForBuilding(building);
-            var placed = com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups.place(
-                    level, settlement, template, template.placementAt(position), entity, false);
-            if (!placed.success()) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, placed.reason());
-                return;
-            }
-        } else {
-            BlockSnapshot snapshot = BlockSnapshot.create(level.dimension(), level, position, Block.UPDATE_CLIENTS);
-            if (!level.setBlock(position, expected, Block.UPDATE_ALL)
-                    || EventHooks.onBlockPlace(null, snapshot, Direction.UP)) {
-                snapshot.restore(Block.UPDATE_ALL);
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "PROTECTED_AREA");
+            if (!space.boxes().isEmpty()) entity.stopSettlementNavigation();
+            if (space.occupied(level,entity)) {
+                postponeRepair(level,data,settlement,citizen,entity,building,operation,ConstructionOccupancy.FAILURE);
                 return;
             }
         }
-        if (required != null) {
-            ItemStack supplied = citizen.carriedItem();
-            supplied.shrink(1);
-            citizen.updateCarriedItem(supplied);
+        if (building==null ? !workCycleReady(level,citizen)
+                : !building.effort.ready(level,citizen,building.id(),position,ConstructionEffort.Action.REPAIR,expected,
+                        PRODUCTION_CYCLE,CitizenToolSpeed.multiplier(citizen))) return;
+        try (var intent=settlement.construction.start(level,settlement,building==null?null:building.id(),"repair",repair);
+             var payment = ConstructionOrder.reserve(level,settlement,building==null?null:building.id(),citizen.id(),required,repair.materialCount())) {
+            if(!intent.ready()){clear(data,citizen,entity);return;}
+            if (!payment.ready()) {
+                clear(data,citizen,entity);
+                setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"MATERIALS_MISSING");
+                return;
+            }
+            if (operation.refill()) {
+                if (!com.hkin.exiledsettlement.blueprint.IrrigationConstructionService
+                        .placeWater(level,operation.template(),repair,entity)) {
+                    postponeRepair(level,data,settlement,citizen,entity,building,operation,"PROTECTED_AREA");
+                    return;
+                }
+            } else if (operation.pair()) {
+                var template = operation.template();
+                var placed = com.hkin.exiledsettlement.blueprint.BlueprintPlacementGroups.place(
+                        level, settlement, template, operation.goal(), entity, false);
+                if (!placed.success()) {
+                    postponeRepair(level,data,settlement,citizen,entity,building,operation,placed.reason());
+                    return;
+                }
+            } else {
+                BlockSnapshot snapshot = BlockSnapshot.create(level.dimension(), level, position, Block.UPDATE_CLIENTS);
+                if (!level.setBlock(position, expected, Block.UPDATE_ALL)
+                        || EventHooks.onBlockPlace(entity, snapshot, Direction.UP)) {
+                    snapshot.restore(Block.UPDATE_ALL);
+                    postponeRepair(level,data,settlement,citizen,entity,building,operation,"PROTECTED_AREA");
+                    return;
+                }
+            }
+            payment.commit();
+            intent.commit();
+            com.hkin.exiledsettlement.blueprint.FabricatedParts.installed(level,repair);
         }
-        if (irrigation != null) com.hkin.exiledsettlement.blueprint.IrrigationConstructionService
-                .returnBucket(level, irrigation.template(), irrigation.action(), entity);
+        if (operation.irrigation()) com.hkin.exiledsettlement.blueprint.IrrigationConstructionService
+                .returnBucket(level,operation.template(),repair,entity);
         int toolSlot = CitizenEquipmentService.toolSlotForWork(citizen);
         if (toolSlot >= 0) citizen.damageInventoryItem(toolSlot, 1);
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,
                 building==null?"road_repair":"building_repair",position,
-                required==null?"":required.toString(),required==null?0:1);
+                required==null?"":required.toString(),repair.materialCount());
         // The dry slab is a paid intermediate action; retain the same damage record for water delivery.
-        if (irrigation == null || BuildingRepairService.satisfied(level, building, position))
+        if (!operation.irrigation() || BuildingRepairService.satisfied(level, building, position))
             BuildingRepairService.clearRepair(settlement, building, position);
         clear(data, citizen, entity);
         Set<BlockPos> claimed = settlement.citizens().stream()
@@ -4809,30 +4569,38 @@ public final class CitizenWorkService {
         data.touch();
     }
 
-    private static boolean workerMayRepair(@Nullable BuildingRecord building, @Nullable BlockPos position) {
-        return !com.hkin.exiledsettlement.region.FarmConstructionPolicy.farm(building)
-                || position != null && com.hkin.exiledsettlement.terrain.TerrainService.productionStructure(building, position);
+    private static void postponeRepair(ServerLevel level, SettlementSavedData data, SettlementRecord town,
+            CitizenRecord worker,SettlementCitizenEntity entity,@Nullable BuildingRecord building,
+            RepairWork.Action operation,String reason) {
+        town.repairs.postpone(level,building,operation,reason);
+        clear(data,worker,entity);
+        setActivity(data,worker,entity,CitizenActivity.BLOCKED,reason);
     }
 
-    private record ProductionRepairStage(BuildingBlueprintTemplate template, BlueprintPlacement action) {}
-
-    @Nullable
-    private static ProductionRepairStage productionRepairStage(ServerLevel level, @Nullable BuildingRecord building,
-                                                               @Nullable BlockPos position) {
-        if (building == null || position == null
-                || !com.hkin.exiledsettlement.terrain.TerrainService.productionStructure(building, position)) return null;
-        var template = BlueprintTemplates.createForBuilding(building);
-        var goal = template.placementAt(position);
-        return goal != null && com.hkin.exiledsettlement.blueprint.IrrigationConstructionService.applies(template, goal)
-                ? new ProductionRepairStage(template,
-                    com.hkin.exiledsettlement.blueprint.IrrigationConstructionService.stage(level, template, goal)) : null;
-    }
-
-    @Nullable
-    private static Item repairMaterial(BlockState state) {
-        if (state.is(Blocks.FARMLAND) || state.is(Blocks.DIRT_PATH)) return Items.DIRT;
-        Item item = state.getBlock().asItem();
-        return item == Items.AIR ? null : item;
+    /** Keep the task and its claim while walking out of its future collision.
+     * Probe only when actually overlapping. A station's centre can be safe even
+     * when the resident's feet already round to it and one shoulder is inside. */
+    private static boolean stepClear(ServerLevel level,SettlementSavedData data,SettlementRecord town,
+            CitizenRecord citizen,SettlementCitizenEntity actor,ConstructionOccupancy.Space space,
+            java.util.function.Predicate<BlockPos> allowed,CitizenActivity activity) {
+        var feet=actor.navigationFeetPosition();
+        var candidates=new ArrayList<BlockPos>();
+        for (int dy:new int[]{0,1,-1}) for (int dx=-2;dx<=2;dx++) for (int dz=-2;dz<=2;dz++) {
+            var at=feet.offset(dx,dy,dz);
+            if (!level.hasChunkAt(at) || !town.contains(at) || town.community().danger(at)
+                    || !actor.canStandAtPosition(at) || !allowed.test(at)) continue;
+            var body=ConstructionOccupancy.bodyAt(actor,at);
+            if (space.intersects(body) || !level.noCollision(actor,body)
+                    || !level.getEntitiesOfClass(LivingEntity.class,body,e->e!=actor && e.isAlive() && !e.isSpectator()).isEmpty()) continue;
+            candidates.add(at);
+        }
+        candidates.sort(Comparator.comparingDouble(feet::distSqr));
+        var station=actor.findReachableStation(candidates);
+        if (station==null) return false;
+        var failure=actor.clearWorkSpace(station,WALK_SPEED);
+        if (terminalNavigationFailure(failure)) return false;
+        setActivity(data,citizen,actor,activity,failure);
+        return true;
     }
 
     private static final Map<SettlementCitizenEntity, SiteStation> DEMOLITION_STATIONS = new java.util.WeakHashMap<>();
@@ -4840,7 +4608,7 @@ public final class CitizenWorkService {
     private static final Map<SettlementCitizenEntity, Double> DEMOLITION_TICKS = new java.util.WeakHashMap<>();
 
     private static void prioritizeDemolition(ServerLevel level, SettlementSavedData data, SettlementRecord settlement) {
-        if (settlement.community().evacuation || settlement.community().policy.equals("emergency")) return;
+        if (settlement.community().constructionPaused()) return;
         boolean queued = settlement.buildings().stream().anyMatch(b -> b.active() && b.demolitionQueued());
         if (!queued) return;
         for (CitizenRecord citizen : settlement.citizens()) {
@@ -4867,14 +4635,14 @@ public final class CitizenWorkService {
     }
     public static void tickDemolition(ServerLevel level) {
         SettlementSavedData data = SettlementSavedData.get(level);
-        for (SettlementRecord settlement : data.settlements()) {
+        for (SettlementRecord settlement : data.simulation(level)) {
             if (!settlement.active() || !level.hasChunkAt(settlement.corePosition()) || settlement.community().evacuation
-                    || settlement.community().policy.equals("emergency")) continue;
+                    || settlement.community().emergencySupply()) continue;
             for (CitizenRecord citizen : settlement.citizens()) {
-                if(staggerConstruction && !com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),citizen.id(),CitizenToolSpeed.schedulerInterval(citizen,5),2))continue;
+                if(staggerConstruction && !constructionDue(level,citizen))continue;
                 if (!citizen.canWork() || citizen.workState() != CitizenWorkState.TO_DEMOLITION
                         || com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(citizen)) continue;
-                SettlementCitizenEntity entity = CitizenProjectionService.findProjection(level, citizen);
+                SettlementCitizenEntity entity = CitizenProjectionService.findTickingProjection(level, citizen);
                 if (entity == null || entity.isSleeping() || entity.isDefending()) continue;
                 if (CitizenInteractionService.held(entity)) continue;
                 advanceDemolitionOnCadence(level, data, settlement, citizen, entity);
@@ -5034,6 +4802,10 @@ public final class CitizenWorkService {
             clear(data, citizen, entity);
             return;
         }
+        if (WorksiteReturn.workingAbove(level,settlement,blueprint)) {
+            clear(data,citizen,entity);
+            return;
+        }
         boolean promotedFinalFooting = false;
         if (!blueprint.cancellationQueued()) {
             // A solid access block may already be exactly the final blueprint
@@ -5077,7 +4849,7 @@ public final class CitizenWorkService {
             }
             data.touch();
         }
-        if (!blueprint.temporaryFootings().isEmpty()
+        if (!blueprint.temporaryFootings().isEmpty() && !WorksiteDescent.ordinary(blueprint)
                 && recoverAllTemporaryFootingsDirectly(
                 level, blueprint, citizen, entity)) {
             CitizenNavigationReservationService.resetStationAfterAccessTopologyChange(
@@ -5145,10 +4917,7 @@ public final class CitizenWorkService {
                 return;
             }
         }
-        TemporaryAccessRecovery collapsedAccess = recoverReachableTemporaryAccessFromBase(
-                level, blueprint, entity);
-        if (collapsedAccess != null) {
-            collectDrops(level, citizen, collapsedAccess.root());
+        if (recoverReachableTemporaryAccessFromBase(level, blueprint, entity)) {
             int demolitionTool = CitizenEquipmentService.toolSlotForWork(citizen);
             if (demolitionTool >= 0) citizen.damageInventoryItem(demolitionTool, 1);
             data.touch();
@@ -5441,7 +5210,7 @@ public final class CitizenWorkService {
                 setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "PROTECTED_AREA");
                 return;
             }
-            inventoryFull |= shouldFarmerDeliver(level, settlement, citizen);
+            inventoryFull |= deliveryDue(level, settlement, citizen);
             DEMOLITION_CREDITS.put(entity, credits - cost);
             int demolitionTool = CitizenEquipmentService.toolSlotForWork(citizen);
             if (demolitionTool >= 0) citizen.damageInventoryItem(demolitionTool, 1);
@@ -5507,11 +5276,9 @@ public final class CitizenWorkService {
     }
 
     /**
-     * Temporary access belongs to the worksite rather than to the finished
-     * structure. By design, residents recover every registered footing directly
-     * into their backpack without path, reach, sightline, station, protection,
-     * or leaf-order checks. World updates are deferred until the whole set has
-     * gone so vanilla scaffold collapse cannot create duplicate item drops.
+     * The order owns the frame. Once the crew is clear, ordinary buildings
+     * recover a frame in one protected operation. Ground sites require an
+     * accessible removal point for their legacy supports.
      */
     private static boolean recoverAllTemporaryFootingsDirectly(
             ServerLevel level, BlueprintRecord blueprint,
@@ -5528,46 +5295,15 @@ public final class CitizenWorkService {
     ) {
         if(ConstructionSiteController.groundWork(blueprint))
             return recoverGroundWorkScaffold(level,blueprint,citizen,entity,clearAssignedTarget);
-        Map<Item, Integer> recovered = new LinkedHashMap<>();
-        List<BlockPos> removedPositions = new ArrayList<>();
-        boolean changed = false;
-        for (Map.Entry<BlockPos, Item> entry : new ArrayList<>(
-                blueprint.temporaryFootings().entrySet())) {
-            BlockPos position = entry.getKey();
-            Item item = entry.getValue();
-            Block expected = Block.byItem(item);
-            if (!level.getBlockState(position).is(expected)) {
-                changed |= blueprint.removeTemporaryFooting(position);
-                continue;
-            }
-            if (!level.setBlock(position, Blocks.AIR.defaultBlockState(),
-                    Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE)) continue;
-            changed |= blueprint.removeTemporaryFooting(position);
-            recovered.merge(item, 1, Integer::sum);
-            removedPositions.add(position.immutable());
-        }
-        if (!changed) return false;
-
-        for (BlockPos position : removedPositions) {
-            level.updateNeighborsAt(position, Blocks.AIR);
-        }
-        for (Map.Entry<Item, Integer> entry : recovered.entrySet()) {
-            int remainingCount = entry.getValue();
-            int stackLimit = new ItemStack(entry.getKey()).getMaxStackSize();
-            while (remainingCount > 0) {
-                int batch = Math.min(stackLimit, remainingCount);
-                ItemStack remaining = citizen.insertIntoInventory(
-                        new ItemStack(entry.getKey(), batch));
-                if (!remaining.isEmpty()) {
-                    Block.popResource(level, entity.blockPosition(), remaining);
-                }
-                remainingCount -= batch;
-            }
-        }
+        int count=blueprint.temporaryFootings().size();
+        if(WorksiteDescent.ordinary(blueprint)){
+            // Only the connected part reachable from this worker's actual base.
+            if(!recoverReachableTemporaryAccessFromBase(level,blueprint,entity))return false;
+        }else if(!TemporarySupports.recover(level,blueprint,entity,List.copyOf(blueprint.temporaryFootings().keySet())))return false;
         if (clearAssignedTarget) citizen.updateTargetPosition(null);
         entity.finishConstructionMovement();
         entity.finishConstructionAccessRetreat();
-        entity.traceConstructionDecision("direct-footing-recovery:" + recovered);
+        entity.traceConstructionDecision("direct-footing-recovery:" + count);
         return true;
     }
 
@@ -5588,10 +5324,7 @@ public final class CitizenWorkService {
             if(site.temporaryFootingItem(at)!=Items.SCAFFOLDING || !level.hasChunkAt(at)
                     || !settlement.contains(at) || settlement.decorations().forbidden(at) || settlement.community().danger(at)
                     || !canRecoverOwnedScaffoldingFromCurrentPosition(level,site,entity,at))continue;
-            var before=level.getBlockState(at);
-            if(!CommonHooks.canEntityDestroy(level,at,entity) || !level.getBlockState(at).equals(before))continue;
-            if(!ResidentBlockDrops.destroy(level,at,entity))continue;
-            site.removeTemporaryFooting(at);
+            if(!ResidentBlockDrops.recoverAccess(level,at,entity,site))continue;
             if(clearAssignedTarget)citizen.updateTargetPosition(null);
             entity.swing(net.minecraft.world.InteractionHand.MAIN_HAND);data.touch();return true;
         }
@@ -5711,7 +5444,7 @@ public final class CitizenWorkService {
      * Only the base must be visible inside the ordinary four-block reach.
      */
     @Nullable
-    private static TemporaryAccessRecovery recoverReachableTemporaryAccessFromBase(
+    private static boolean recoverReachableTemporaryAccessFromBase(
             ServerLevel level, BlueprintRecord blueprint, SettlementCitizenEntity entity
     ) {
         BuildingBlueprintTemplate template = BlueprintTemplates.create(blueprint);
@@ -5755,24 +5488,12 @@ public final class CitizenWorkService {
                     || tree.stream().anyMatch(position -> entity.getBoundingBox()
                     .intersects(new AABB(position)))) continue;
 
-            int removed = 0;
-            List<BlockPos> rootToLeaf = tree.stream()
-                    .sorted(Comparator.comparingInt(
-                            blueprint::temporaryFootingOrder))
-                    .toList();
-            // Destroy the reachable physical base first. Vanilla immediately
-            // collapses the scaffold column and the next scheduler pass
-            // reconciles its vanished records. Solid access trees still clear
-            // their persisted root-to-leaf descendants through the same
-            // protected block-interaction path.
-            for (BlockPos position : rootToLeaf) {
-                if (!BlueprintCancellationService.removePlacedBlock(
-                        level, blueprint, position, entity)) break;
-                removed++;
-            }
-            if (removed > 0) return new TemporaryAccessRecovery(root.immutable(), removed);
+            // The complete connected branch is one protected return to
+            // the order. Breaking the root separately could drop the rest
+            // before their receipts are retired.
+            if (TemporarySupports.recover(level,blueprint,entity,tree)) return true;
         }
-        return null;
+        return false;
     }
 
     private static List<BlockPos> connectedOwnedScaffolding(
@@ -5923,9 +5644,6 @@ public final class CitizenWorkService {
         return false;
     }
 
-    private record TemporaryAccessRecovery(BlockPos root, int blocks) {
-    }
-
     private static void hunt(
             ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
             CitizenRecord citizen, SettlementCitizenEntity entity
@@ -5940,10 +5658,20 @@ public final class CitizenWorkService {
         if (!(target instanceof Animal animal) || !animal.isAlive()) {
             BlockPos dropPosition = citizen.targetPosition();
             if (dropPosition != null && !near(entity, dropPosition)) {
+                if(!HuntingGround.pursuit(level,settlement,citizen,entity,dropPosition)){
+                    clear(data,citizen,entity);
+                    return;
+                }
                 move(data, citizen, entity, dropPosition, CitizenActivity.HUNTING);
                 return;
             }
-            boolean inventoryFull = collectVisibleHuntingDrops(level, citizen, entity);
+            // Fresh hunting drops briefly follow the ordinary pickup delay. A hunter already
+            // beside their own recent kill can finish gathering before starting another hunt.
+            if (target instanceof Animal fallen && fallen.getLastHurtByMob() == entity && fallen.deathTime < 11) {
+                entity.stopSettlementNavigation();
+                return;
+            }
+            boolean inventoryFull = collectVisibleHuntingDrops(level, settlement, citizen, entity);
             clear(data, citizen, entity);
             Set<UUID> claimed = settlement.citizens().stream()
                     .filter(other -> !other.id().equals(citizen.id()))
@@ -5951,7 +5679,7 @@ public final class CitizenWorkService {
                     .filter(java.util.Objects::nonNull)
                     .collect(java.util.stream.Collectors.toSet());
             if (!inventoryFull && citizen.hasInventoryCapacity()
-                    && assignHunt(level, settlement, citizen, claimed)) {
+                    && !deliveryDue(level,settlement,citizen) && assignHunt(level, settlement, citizen, claimed)) {
                 data.touch();
                 return;
             }
@@ -5961,10 +5689,12 @@ public final class CitizenWorkService {
             }
             return;
         }
-        if (protectedFromHunting(level, settlement, animal)) {
+        if (protectedFromHunting(level, settlement, animal)
+                || !HuntingGround.pursuit(level,settlement,citizen,entity,animal.blockPosition())) {
             clear(data, citizen, entity);
             return;
         }
+        if (citizen.updateTargetPosition(animal.blockPosition())) data.touch();
         int weaponSlot = CitizenEquipmentService.toolSlotForWork(citizen);
         boolean bow = weaponSlot >= 0 && citizen.inventoryItem(weaponSlot).getItem()
                 instanceof net.minecraft.world.item.BowItem;
@@ -5977,6 +5707,7 @@ public final class CitizenWorkService {
                     net.minecraft.world.entity.EntityType.ARROW.create(level);
             if (projectile == null) { clear(data, citizen, entity); return; }
             projectile.setOwner(entity);
+            HuntingProjectileProtection.mark(projectile, settlement.id());
             projectile.setPos(entity.getX(), entity.getEyeY() - 0.1D, entity.getZ());
             Vec3 delta = animal.getEyePosition().subtract(projectile.position());
             projectile.shoot(delta.x, delta.y, delta.z, 1.6F, 2.0F);
@@ -5999,23 +5730,18 @@ public final class CitizenWorkService {
                 return;
             }
         }
-        if (citizen.updateTargetPosition(animal.blockPosition())) data.touch();
     }
 
     /** Hunting loot is a physical pickup near the hunter, never a remote harvest at the target coordinate. */
     static boolean collectVisibleHuntingDrops(
-            ServerLevel level, CitizenRecord citizen, SettlementCitizenEntity entity
+            ServerLevel level, SettlementRecord settlement, CitizenRecord citizen, SettlementCitizenEntity entity
     ) {
         boolean inventoryFull = false;
         for (ItemEntity item : level.getEntitiesOfClass(ItemEntity.class, entity.getBoundingBox().inflate(2.5D),
-                item -> item.isAlive() && item.getOwner() == null && item.getTarget() == null
-                        && entity.distanceToSqr(item) <= 6.25D && entity.hasLineOfSight(item))) {
-            ItemStack remaining = citizen.insertIntoInventory(item.getItem());
-            if (remaining.isEmpty()) item.discard();
-            else {
-                item.setItem(remaining);
-                inventoryFull = true;
-            }
+                item -> ResidentIntake.available(item) && entity.distanceToSqr(item) <= 6.25D
+                        && entity.hasLineOfSight(item) && near(entity,item.blockPosition()))) {
+            int amount=item.getItem().getCount();
+            if (ResidentIntake.take(settlement,citizen,entity,item,amount)<amount) inventoryFull=true;
         }
         return inventoryFull;
     }
@@ -6047,7 +5773,7 @@ public final class CitizenWorkService {
     ) {
         BuildingRecord sawmill = workplace(settlement, citizen, BuildingType.SAWMILL);
         BuildingRecord warehouse = settlement.building(citizen.targetBuildingId());
-        if (sawmill == null || !usable(warehouse, BuildingType.WAREHOUSE)) {
+        if (sawmill == null || !SettlementInventoryService.operationalStorage(warehouse)) {
             releaseSupplyStation(level, entity);
             clear(data, citizen, entity);
             return;
@@ -6059,7 +5785,18 @@ public final class CitizenWorkService {
                 .orElse(WarehouseInventoryService.hasCreativeSupply(level, warehouse) ? Items.OAK_LOG : null);
         if (input == null) {
             releaseSupplyStation(level, entity);
-            setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "SAWMILL_LOGS_MISSING");
+            if (citizen.hasInventoryItem(stack -> isCarpenterInput(stack.getItem()))) {
+                if (citizen.returnToSawmill()) data.touch();
+                return;
+            }
+            BuildingRecord alternate = sawmillInputWarehouse(level, settlement, entity.blockPosition());
+            if (alternate == null) {
+                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "SAWMILL_LOGS_MISSING");
+                return;
+            }
+            clear(data, citizen, entity);
+            citizen.startSawmillSupply(alternate.id(), sawmill.position());
+            data.touch();
             return;
         }
         BlockPos station = WarehouseInventoryService.reserveExtractionPosition(level, warehouse, entity, input);
@@ -6087,7 +5824,7 @@ public final class CitizenWorkService {
             return;
         }
         ItemStack extracted = WarehouseInventoryService.extractItemForResident(
-                level, warehouse, entity, input, capacity);
+                level, warehouse, entity, input, capacity, citizen::inventoryCapacityFor);
         if (extracted.isEmpty() && WarehouseInventoryService.hasCreativeSupply(level, warehouse)) {
             extracted = new ItemStack(input, capacity);
         }
@@ -6133,15 +5870,26 @@ public final class CitizenWorkService {
             clear(data, citizen, entity);
             return;
         }
-        BlockPos station = WarehouseInventoryService.reserveInteractionPosition(level, sawmill, entity);
-        if (station == null) {
-            waitForWarehouseStation(level, data, citizen, entity, sawmill, CitizenActivity.SAWING);
+        if (!WarehouseInventoryService.canInteract(level, sawmill, entity)) {
+            var approach = SAWMILL_APPROACHES.get(entity);
+            if (approach == null || !approach.mill().equals(sawmill.id())) {
+                approach = new SawmillApproach(sawmill.id(), new HashMap<>());
+                SAWMILL_APPROACHES.put(entity, approach);
+            }
+            long now = level.getGameTime();
+            approach.failedUntil().values().removeIf(until -> until <= now);
+            BlockPos station = WarehouseInventoryService.sawmillWorkPosition(level, sawmill, entity, approach.failedUntil().keySet());
+            if (station == null) {
+                waitForWarehouseStation(level, data, citizen, entity, sawmill, CitizenActivity.SAWING);
+            } else {
+                moveToWarehouseStation(level, data, citizen, entity, station, CitizenActivity.SAWING);
+                if (terminalNavigationFailure(citizen.workFailure())) {
+                    approach.failedUntil().put(station, now + 400);
+                }
+            }
             return;
         }
-        if (!nearWorkPosition(entity, station)) {
-            moveToWarehouseStation(level, data, citizen, entity, station, CitizenActivity.SAWING);
-            return;
-        }
+        SAWMILL_APPROACHES.remove(entity);
         if (!workCycleReady(level, citizen)) {
             setActivity(data, citizen, entity, CitizenActivity.SAWING, "");
             return;
@@ -6158,6 +5906,10 @@ public final class CitizenWorkService {
         }
         if (carpenterRecipe != null) {
             if (!CarpenterRecipes.craft(citizen, carpenterRecipe)) return;
+            settlement.ledger().record(TownLedger.Flow.MILL_INPUT,citizen.id(),sawmill.id(),
+                    carpenterRecipe.input(),carpenterRecipe.inputCount());
+            settlement.ledger().record(TownLedger.Flow.MILL_OUTPUT,citizen.id(),sawmill.id(),
+                    carpenterRecipe.output(),carpenterRecipe.outputCount());
             int axeSlot = CitizenEquipmentService.toolSlotForWork(citizen);
             if (axeSlot >= 0) citizen.damageInventoryItem(axeSlot, 1);
             syncHeldItem(citizen, entity);
@@ -6187,6 +5939,8 @@ public final class CitizenWorkService {
             citizen.insertIntoInventory(consumed);
             return;
         }
+        settlement.ledger().record(TownLedger.Flow.MILL_INPUT,citizen.id(),sawmill.id(),input,1);
+        settlement.ledger().record(TownLedger.Flow.MILL_OUTPUT,citizen.id(),sawmill.id(),output,5);
         int axeSlot = CitizenEquipmentService.toolSlotForWork(citizen);
         if (axeSlot >= 0) citizen.damageInventoryItem(axeSlot, 1);
         syncHeldItem(citizen, entity);
@@ -6263,6 +6017,9 @@ public final class CitizenWorkService {
             data.touch();
             return;
         }
+        // Only the tool that was available for this job can take wear.
+        // A newly forged pickaxe must not pay for its own production.
+        int workshopTool = CitizenEquipmentService.toolSlotForWork(citizen);
         ItemStack remaining = citizen.insertIntoInventory(tool);
         if (!remaining.isEmpty()) {
             consumed.forEach(citizen::insertIntoInventory);
@@ -6270,10 +6027,11 @@ public final class CitizenWorkService {
             data.touch();
             return;
         }
-        int workshopTool = CitizenEquipmentService.toolSlotForWork(citizen);
+        for (var input:consumed) settlement.ledger().record(TownLedger.Flow.TOOL_INPUT,citizen.id(),workshop.id(),input.getItem(),input.getCount());
+        settlement.ledger().record(TownLedger.Flow.TOOL_OUTPUT,citizen.id(),workshop.id(),recipe.output(),1);
         if (workshopTool >= 0) citizen.damageInventoryItem(workshopTool, 1);
         syncHeldItem(citizen, entity);
-        if (CitizenEquipmentService.missingEquipment(citizen) == null
+        if (citizen.workshopTool == null && CitizenEquipmentService.missingEquipment(citizen) == null
                 && citizen.inventoryCapacityFor(new ItemStack(recipe.output())) > 0
                 && !toolStockAtLimit(level, settlement)
                 && countInventoryItem(citizen, recipe.material()) >= recipe.materialCount()
@@ -6319,6 +6077,9 @@ public final class CitizenWorkService {
         int otherSlots = (int) citizen.inventory().stream().filter(stack -> !stack.isEmpty()
                 && !stack.is(recipe.material()) && !stack.is(Items.STICK)).count();
         int bagRecipes = Math.max(0, CitizenRecord.INVENTORY_SIZE - otherSlots - 3);
+        // Reassess demand after each automated tool instead of filling the
+        // entire pack with copies of whichever item was first missing.
+        if (citizen.workshopTool != null) bagRecipes = Math.min(1, bagRecipes);
         if (bagRecipes <= 0) {
             finishToolmakingBatch(level, data, settlement, citizen, entity);
             return;
@@ -6348,7 +6109,7 @@ public final class CitizenWorkService {
                     .min(Comparator.comparingDouble(candidate -> candidate.position().distSqr(entity.blockPosition())))
                     .orElse(null);
         }
-        boolean useWarehouse = usable(warehouse, BuildingType.WAREHOUSE);
+        boolean useWarehouse = SettlementInventoryService.operationalStorage(warehouse);
         if (!useWarehouse && !settlement.creativeCoreInstalled()) {
             entity.stopSettlementNavigation();
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "MISSING_INPUT");
@@ -6384,7 +6145,7 @@ public final class CitizenWorkService {
             int limit = Math.min(request.getValue(), citizen.inventoryCapacityFor(new ItemStack(request.getKey())));
             if (limit <= 0) continue;
             ItemStack extracted = useWarehouse ? WarehouseInventoryService.extractItemForResident(
-                    level, warehouse, entity, request.getKey(), limit) : ItemStack.EMPTY;
+                    level, warehouse, entity, request.getKey(), limit, citizen::inventoryCapacityFor) : ItemStack.EMPTY;
             if (extracted.isEmpty() && virtual) extracted = new ItemStack(request.getKey(), limit);
             if (extracted.isEmpty()) continue;
             ItemStack remainder = citizen.insertIntoInventory(extracted);
@@ -6404,9 +6165,88 @@ public final class CitizenWorkService {
     private static boolean toolmakingSourceHasInput(
             ServerLevel level, @Nullable BuildingRecord warehouse, Set<Item> inputs
     ) {
-        return usable(warehouse, BuildingType.WAREHOUSE)
+        return SettlementInventoryService.operationalStorage(warehouse)
                 && (WarehouseInventoryService.hasCreativeSupply(level, warehouse)
                 || inputs.stream().anyMatch(item -> WarehouseInventoryService.countItem(level, warehouse, item) > 0));
+    }
+
+    /** A sapling may grow around a returning lumberjack after the harvest has
+     * already finished. Only trim natural leaves inside the assigned plot.
+     * Prefer a dry way to open ground or a gate with no trimming at all. */
+    private static boolean leaveGrownCanopy(ServerLevel l,SettlementSavedData data,SettlementRecord s,
+                                            CitizenRecord c, SettlementCitizenEntity e) {
+        if (c.profession()!=CitizenProfession.LUMBERJACK || !s.autonomous() || !isWorkTime(l,c)
+                || !com.hkin.exiledsettlement.util.TickCadence.due(l.getGameTime(),c.id(),200,0) || e.isSleeping() || e.isDefending() || !e.onGround() || e.isInWater()
+                || e.hasActiveConstructionMovement() || s.community().evacuation) return false;
+        var farm=workplace(s,c,BuildingType.TREE_FARM);
+        var feet=e.navigationFeetPosition();
+        if (farm==null || !insideTreeFarm(farm,feet) || farm.demolitionQueued()
+                || l.getBlockState(feet).is(BlockTags.FENCE_GATES)) return false;
+        record Walk(BlockPos at, BlockPos first, BlockPos trim, int cost) {}
+        var queue=new java.util.PriorityQueue<Walk>(Comparator.comparingInt(Walk::cost));
+        var seen=new HashSet<BlockPos>();
+        queue.add(new Walk(feet,null,null,0));
+        while (!queue.isEmpty() && seen.size()<96) {
+            var w=queue.remove();
+            var at=w.at();
+            if (!seen.add(at) || !l.hasChunkAt(at) || s.community().danger(at) || !insideTreeFarm(farm,at)
+                    || !l.getBlockState(at.below()).isFaceSturdy(l,at.below(),Direction.UP)) continue;
+            BlockPos trim=w.trim();
+            int cost=w.cost();
+            boolean blocked=false;
+            for (var pos:List.of(at.above(),at)) {
+                var state=l.getBlockState(pos);
+                if (!state.getFluidState().isEmpty() || state.hasBlockEntity()) { blocked=true; break; }
+                if (state.getCollisionShape(l,pos).isEmpty()) continue;
+                if (!naturalTreeLeaf(state) || forestryStructureProtected(s,farm,pos)) { blocked=true; break; }
+                if (trim==null) trim=pos;
+                cost+=100;
+            }
+            if (blocked) continue;
+            // Seeing sky is not enough. A one-cell hole in the canopy
+            // can end at a fence on both sides with no actual way out.
+            boolean exit=w.at().distManhattan(feet)>=6 && l.canSeeSky(at.above());
+            for (var d:Direction.Plane.HORIZONTAL) {
+                var next=at.relative(d);
+                if (!l.hasChunkAt(next)) continue;
+                if (l.getBlockState(next).is(BlockTags.FENCE_GATES)) exit=true;
+                if (!seen.contains(next) && next.distManhattan(feet)<=7)
+                    queue.add(new Walk(next,w.first()==null ? next : w.first(),trim,cost+1));
+            }
+            if (!exit) continue;
+            if (trim==null) return false;
+            // From an off-centre position a neighbouring leaf can obscure
+            // the next bend. Work only on the first visible obstruction.
+            var hit=l.clip(new net.minecraft.world.level.ClipContext(e.getEyePosition(),Vec3.atCenterOf(trim),
+                    net.minecraft.world.level.ClipContext.Block.COLLIDER,net.minecraft.world.level.ClipContext.Fluid.NONE,e));
+            if (hit.getType()==net.minecraft.world.phys.HitResult.Type.BLOCK) trim=hit.getBlockPos();
+            var leaf=l.getBlockState(trim);
+            if (!CitizenInteractionRange.visible(e,trim) || !naturalTreeLeaf(leaf)
+                    || !insideTreeFarm(farm,trim) || forestryStructureProtected(s,farm,trim)
+                    || !leaf.getFluidState().isEmpty() || leaf.hasBlockEntity() || s.community().danger(trim)) {
+                if (w.first()==null || !e.canStandAtPosition(w.first()) || !e.canTraverseRecordedConstructionEdge(feet,w.first())) return false;
+                e.stopSettlementNavigation();
+                return e.beginAdjacentConstructionMovement(w.first(),.65);
+            }
+            if (!net.neoforged.neoforge.common.CommonHooks.canEntityDestroy(l,trim,e)) return false;
+            var snapshot=BlockSnapshot.create(l.dimension(),l,trim,Block.UPDATE_CLIENTS);
+            var drops=Block.getDrops(leaf,l,trim,null,e,ItemStack.EMPTY);
+            if (!l.setBlock(trim,Blocks.AIR.defaultBlockState(),Block.UPDATE_ALL) || EventHooks.onBlockPlace(e,snapshot,Direction.UP)) {
+                snapshot.restore(Block.UPDATE_ALL);
+                setActivity(data,c,e,CitizenActivity.BLOCKED,"PROTECTED_AREA");
+                return false;
+            }
+            for (var drop:drops) {
+                var left=ResidentIntake.salvage(s,c,farm.id(),trim,drop);
+                if (!left.isEmpty()) Block.popResource(l,trim,left);
+            }
+            e.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
+            e.navigationGeometryChanged(l.getGameTime());
+            com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(l,c,"forestry_trim_exit",trim,leaf.getBlock().asItem().toString(),1);
+            data.touch();
+            return true;
+        }
+        return false;
     }
 
     private static void forestry(
@@ -6429,7 +6269,7 @@ public final class CitizenWorkService {
             finishForestryTask(level, data, settlement, citizen, entity);
             return;
         }
-        BlockPos station = forestryStation(level, entity, target);
+        BlockPos station = forestryStation(level, entity, treeFarm, target);
         if (station == null) {
             deferForestryTarget(level, citizen, target);
             finishForestryTask(level, data, settlement, citizen, entity);
@@ -6459,9 +6299,13 @@ public final class CitizenWorkService {
                 deferForestryTarget(level,citizen,target);finishForestryTask(level,data,settlement,citizen,entity);
                 setActivity(data,citizen,entity,CitizenActivity.BLOCKED,wholeTree.failure());return;
             }
-            for(var drop:wholeTree.drops()){var extra=citizen.insertIntoInventory(drop);if(!extra.isEmpty())Block.popResource(level,target,extra);}
+            for(var drop:wholeTree.drops()){
+                var extra=citizen.insertIntoInventory(drop);
+                settlement.ledger().gathered(TownLedger.Flow.CUT,citizen,treeFarm,drop,extra);
+                if(!extra.isEmpty())Block.popResource(level,target,extra);
+            }
             citizen.damageInventoryItem(toolSlot,1);TREE_HARVESTS.remove(entity);
-            if(!plantTreeFarmSapling(level,settlement,citizen,treeFarm,target,wholeTreeSapling))deferForestryTarget(level,citizen,target);
+            if(!plantTreeFarmSapling(level,settlement,citizen,entity,treeFarm,target,wholeTreeSapling))deferForestryTarget(level,citizen,target);
             finishForestryTask(level,data,settlement,citizen,entity);data.touch();return;
         }
         TreeHarvest plan = TREE_HARVESTS.get(entity);
@@ -6474,7 +6318,7 @@ public final class CitizenWorkService {
                 return;
             }
             if (logs.isEmpty()) {
-                if (!plantTreeFarmSapling(level, settlement, citizen, treeFarm, target, null)) {
+                if (!plantTreeFarmSapling(level, settlement, citizen, entity, treeFarm, target, null)) {
                     deferForestryTarget(level, citizen, target);
                     finishForestryTask(level, data, settlement, citizen, entity);
                     if (citizen.workState() == CitizenWorkState.IDLE) setActivity(data, citizen, entity,
@@ -6516,7 +6360,7 @@ public final class CitizenWorkService {
         int harvested = 0;
         var iterator = plan.remaining().entrySet().iterator();
         while (iterator.hasNext() && harvested < FORESTRY_HARVEST_BATCH
-                && !shouldFarmerDeliver(level, settlement, citizen)) {
+                && !deliveryDue(level, settlement, citizen)) {
             var entry = iterator.next(); BlockPos position = entry.getKey();
             if (!level.hasChunkAt(position)) break;
             BlockState current = level.getBlockState(position);
@@ -6572,6 +6416,7 @@ public final class CitizenWorkService {
             }
             for (ItemStack drop : drops) {
                 ItemStack remaining = citizen.insertIntoInventory(drop);
+                settlement.ledger().gathered(TownLedger.Flow.CUT,citizen,treeFarm,drop,remaining);
                 if (!remaining.isEmpty()) Block.popResource(level, target, remaining);
             }
             iterator.remove(); harvested++;
@@ -6580,7 +6425,7 @@ public final class CitizenWorkService {
         if (!plan.remaining().isEmpty()) { syncHeldItem(citizen, entity); data.touch(); return; }
         TREE_HARVESTS.remove(entity);
         if (!level.getBlockState(target).is(BlockTags.SAPLINGS)
-                && !plantTreeFarmSapling(level, settlement, citizen, treeFarm, target, plan.sapling()))
+                && !plantTreeFarmSapling(level, settlement, citizen, entity, treeFarm, target, plan.sapling()))
             deferForestryTarget(level, citizen, target);
         finishForestryTask(level, data, settlement, citizen, entity);
     }
@@ -6589,10 +6434,20 @@ public final class CitizenWorkService {
     private static final Map<SettlementCitizenEntity, TreeHarvest> TREE_HARVESTS = new java.util.WeakHashMap<>();
 
     private static boolean forestryStructureProtected(SettlementRecord settlement, BuildingRecord farm, BlockPos p) {
+        if (farm != null && shelterTimber(farm, p)) return true;
         return settlement.buildings().stream().anyMatch(b -> b.active() && (farm==null?b.type()!=BuildingType.TREE_FARM:!b.id().equals(farm.id()))
                 && p.getX() >= b.minCorner().getX() && p.getX() <= b.maxCorner().getX()
                 && p.getY() >= b.minCorner().getY() && p.getY() <= b.maxCorner().getY()
                 && p.getZ() >= b.minCorner().getZ() && p.getZ() <= b.maxCorner().getZ());
+    }
+
+    private static boolean shelterTimber(BuildingRecord farm, BlockPos position) {
+        if (farm.type() != BuildingType.TREE_FARM || farm.templateVersion() != 5
+                || position.getY() < farm.minCorner().getY() || position.getY() > farm.maxCorner().getY()
+                || farm.workingLand().inside(position) || farm.customTemplate() != null
+                || farm.region() != null || farm.productionSite() != null) return false;
+        var placement = BlueprintTemplates.createForBuilding(farm).placementAt(position);
+        return placement != null && placement.state().is(BlockTags.LOGS);
     }
 
     /** Bounded six-neighbour traversal including the unsupported outer leaf ring (distance seven). */
@@ -6705,8 +6560,7 @@ public final class CitizenWorkService {
                 && cell.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.FOREST
                 && position.getY()>=treeFarm.productionSite().minimumRootY(position);}
         if(treeFarm.region()!=null){var c=treeFarm.region().cell(position);return c!=null && c.use()==com.hkin.exiledsettlement.region.ProductionRegion.Use.FOREST && position.getY()>=Math.min(c.ground().getY(),treeFarm.region().gradeOrigins.getOrDefault(com.hkin.exiledsettlement.region.ProductionRegion.key(position.getX(),position.getZ()),c.ground().getY()))+1;}
-        return position.getX() > treeFarm.minCorner().getX() && position.getX() < treeFarm.maxCorner().getX()
-                && position.getZ() > treeFarm.minCorner().getZ() && position.getZ() < treeFarm.maxCorner().getZ()
+        return treeFarm.workingLand().inside(position)
                 && position.getY() >= treeFarm.position().getY();
     }
 
@@ -6724,7 +6578,7 @@ public final class CitizenWorkService {
     }
 
     @Nullable
-    private static BlockPos forestrySeed(ServerLevel level, BuildingRecord treeFarm, BlockPos start) {
+    static BlockPos forestrySeed(ServerLevel level, BuildingRecord treeFarm, BlockPos start) {
         BlockPos seed = start;
         while (seed.getY() < level.getMaxBuildHeight() && insideTreeFarm(treeFarm, seed)
                 && level.hasChunkAt(seed)) {
@@ -6754,6 +6608,7 @@ public final class CitizenWorkService {
             if (!level.hasChunkAt(current)) return null;
             BlockState structure = level.getBlockState(current);
             if (!structure.is(BlockTags.LOGS) && !isMangroveRoot(structure)) continue;
+            if (shelterTimber(treeFarm, current)) continue;
             if (current.getX() < treeFarm.minCorner().getX() - 8
                     || current.getY() < (treeFarm.productionSite()!=null?treeFarm.productionSite().minimumRootY(start):treeFarm.position().getY()) - 2
                     || current.getX() > treeFarm.maxCorner().getX() + 8
@@ -6810,10 +6665,7 @@ public final class CitizenWorkService {
     }
 
     @Nullable
-    private static BlockPos forestryStation(ServerLevel level, SettlementCitizenEntity entity, BlockPos log) {
-        BlockPos feet = entity.navigationFeetPosition();
-        if (entity.distanceToSqr(Vec3.atBottomCenterOf(log)) <= FORESTRY_WORK_RADIUS_SQUARED
-                && entity.canStandAtPosition(feet)) return feet;
+    static List<BlockPos> forestryStations(ServerLevel level, SettlementCitizenEntity entity, BlockPos log) {
         List<BlockPos> candidates = new ArrayList<>();
         for (BlockPos cursor : BlockPos.betweenClosed(log.offset(-8, -3, -8), log.offset(8, 3, 8))) {
             // A completed path may stop off centre: reserve one block of arrival tolerance.
@@ -6821,11 +6673,21 @@ public final class CitizenWorkService {
                     || !entity.canStandAtPosition(cursor)) continue;
             candidates.add(cursor.immutable());
         }
+        return candidates;
+    }
+    private static BlockPos forestryStation(ServerLevel level, SettlementCitizenEntity entity, BuildingRecord farm, BlockPos log) {
+        BlockPos feet = entity.navigationFeetPosition();
+        if (entity.distanceToSqr(Vec3.atBottomCenterOf(log)) <= FORESTRY_WORK_RADIUS_SQUARED
+                && entity.canStandAtPosition(feet)) return feet;
+        List<BlockPos> candidates = forestryStations(level,entity,log);
         candidates.sort(Comparator.comparingDouble((BlockPos pos) -> pos.distSqr(feet))
                 .thenComparingDouble(pos -> pos.distSqr(log)).thenComparingLong(BlockPos::asLong));
-        // Bound expensive path probes; a different tree can be worked if this
-        // small local search has no route. No exact standing-cell reservation.
-        return candidates.stream().limit(8).filter(entity::hasReachablePathTo).findFirst().orElse(null);
+        // Let normal navigation approach and open the farm gate before probing inside a closed enclosure.
+        if (!candidates.isEmpty() && !FarmAccessService.inside(farm, feet)
+                && FarmAccessService.inside(farm, candidates.getFirst())) return candidates.getFirst();
+        // A fence can separate the nearest stations from the gate. Search all legal
+        // stations in one bounded navigation query and keep the selected route.
+        return entity.findReachableStation(candidates);
     }
 
     @Nullable
@@ -6838,7 +6700,7 @@ public final class CitizenWorkService {
     private static ForestryPlantingPlan treeFarmPlantingPlan(ServerLevel level, BuildingRecord farm,
             BlockPos target, @Nullable BlockState preferred, @Nullable CitizenRecord citizen) {
         if (!isTreeFarmPlantingGrid(farm, target) || !insideTreeFarm(farm, target) || !level.hasChunkAt(target)
-                || !level.getBlockState(target).isAir()) return null;
+                || !ForestrySupply.open(level.getBlockState(target))) return null;
         List<BlockState> choices = new ArrayList<>();
         if (preferred != null) choices.add(preferred);
         net.minecraft.core.registries.BuiltInRegistries.BLOCK.stream()
@@ -6859,7 +6721,7 @@ public final class CitizenWorkService {
             if (state.is(Blocks.DARK_OAK_SAPLING)) {
                 List<BlockPos> plot = List.of(target, target.east(), target.south(), target.south().east());
                 if (plot.stream().anyMatch(pos -> !insideTreeFarm(farm, pos) || !level.hasChunkAt(pos)
-                        || !level.getBlockState(pos).isAir() || !state.canSurvive(level, pos))) continue;
+                        || !ForestrySupply.open(level.getBlockState(pos)) || !state.canSurvive(level, pos))) continue;
                 if (groupSpaced == null) groupSpaced = treePlotSpaced(level, farm, plot);
                 if (groupSpaced) return new ForestryPlantingPlan(state, plot);
             } else {
@@ -6877,6 +6739,12 @@ public final class CitizenWorkService {
                 if (cells.contains(nearby)) continue;
                 if (!level.hasChunkAt(nearby)) return false;
                 BlockState state = level.getBlockState(nearby);
+                // A remote shed beam is not a neighbouring tree. Keep room close to the plot and
+                // leave the full spacing rule in place for natural timber, saplings and roots.
+                if (state.is(BlockTags.LOGS)
+                        && (Math.abs(nearby.getX() - position.getX()) > 2 || Math.abs(nearby.getZ() - position.getZ()) > 2)
+                        && shelterTimber(farm, nearby)
+                        && BlueprintTemplates.createForBuilding(farm).placementAt(nearby).state().is(state.getBlock())) continue;
                 if (state.is(BlockTags.LOGS) || state.is(BlockTags.SAPLINGS) || isMangroveRoot(state)) return false;
             }
         }
@@ -6884,15 +6752,20 @@ public final class CitizenWorkService {
     }
 
     private static boolean plantTreeFarmSapling(ServerLevel level, SettlementRecord settlement,
-            CitizenRecord citizen, BuildingRecord farm, BlockPos target,
+            CitizenRecord citizen, SettlementCitizenEntity actor, BuildingRecord farm, BlockPos target,
                                                @Nullable BlockState preferred) {
         ForestryPlantingPlan plan = treeFarmPlantingPlan(level, farm, target, preferred, citizen);
         if (plan == null) return false;
         if (settlement.citizens().stream().anyMatch(other -> !other.id().equals(citizen.id())
                 && other.workState() == CitizenWorkState.TO_FOREST && farm.id().equals(other.targetBuildingId())
-                && other.targetPosition() != null && level.getBlockState(other.targetPosition()).isAir()
+                && other.targetPosition() != null && ForestrySupply.open(level.getBlockState(other.targetPosition()))
                 && Math.abs(other.targetPosition().getX() - target.getX()) < 5
                 && Math.abs(other.targetPosition().getZ() - target.getZ()) < 5)) return false;
+        // A snow layer can settle over the prepared planting bed while the
+        // worker is walking. Authorise its displacement before consuming
+        // the sapling. The snapshot restores the same layer on any veto.
+        for (var at:plan.positions()) if (!level.getBlockState(at).isAir()
+                && !net.neoforged.neoforge.common.CommonHooks.canEntityDestroy(level,at,actor)) return false;
         Item seed = plan.state().getBlock().asItem();
         List<ItemStack> consumed = new ArrayList<>();
         if (!consumeToolmakingInput(citizen, seed, plan.positions().size(), consumed)) {
@@ -6902,13 +6775,15 @@ public final class CitizenWorkService {
         for (BlockPos position : plan.positions()) {
             BlockSnapshot snapshot = BlockSnapshot.create(level.dimension(), level, position, Block.UPDATE_CLIENTS);
             placed.add(snapshot);
-            if (!level.setBlock(position, plan.state(), Block.UPDATE_ALL)
-                    || EventHooks.onBlockPlace(null, snapshot, Direction.UP)) {
+            if (!ForestrySupply.open(level.getBlockState(position))
+                    || !level.setBlock(position, plan.state(), Block.UPDATE_ALL)
+                    || EventHooks.onBlockPlace(actor, snapshot, Direction.UP)) {
                 for (int index = placed.size() - 1; index >= 0; index--) placed.get(index).restore(Block.UPDATE_ALL);
                 consumed.forEach(citizen::insertIntoInventory);
                 return false;
             }
         }
+        settlement.ledger().record(TownLedger.Flow.SOW,citizen.id(),farm.id(),seed,plan.positions().size());
         return true;
     }
 
@@ -6918,22 +6793,27 @@ public final class CitizenWorkService {
     ) {
         BuildingRecord hut = workplace(settlement, citizen, BuildingType.FISHING_HUT);
         BlockPos target = citizen.targetPosition();
-        if (hut == null || target == null) {
-            clear(data, citizen, entity);
+        if (hut==null || target==null || !FishingGround.valid(level,settlement,hut.position(),target)) {
+            clear(data,citizen,entity);
             return;
         }
-        int rodSlot = CitizenEquipmentService.toolSlotForWork(citizen);
-
-        if (!near(entity, target)) {
-            move(data, citizen, entity, target, CitizenActivity.FISHING);
+        int rodSlot=CitizenEquipmentService.toolSlotForWork(citizen);
+        if(!near(entity,target) || entity.isInWater() || !entity.onGround()
+                || entity.blockPosition().distSqr(target)>2) {
+            move(data,citizen,entity,target,CitizenActivity.FISHING);
             return;
         }
-        if (!workCycleReady(level, citizen)) return;
+        if(!workCycleReady(level,citizen))return;
         ItemStack catchStack = new ItemStack(level.random.nextInt(4) == 0 ? Items.SALMON : Items.COD,
                 1 + level.random.nextInt(2));
         ItemStack remaining = citizen.insertIntoInventory(catchStack);
+        settlement.ledger().gathered(TownLedger.Flow.FISH,citizen,hut,catchStack,remaining);
         if (!remaining.isEmpty()) Block.popResource(level, hut.position(), remaining);
         citizen.damageInventoryItem(rodSlot, 1);
+        // A fisher can chain more catches without returning to idle dispatch.
+        if (CitizenEquipmentService.toolSlotForWork(citizen) < 0) {
+            SpecialistToolSupply.requestReturn(level, data, settlement, citizen);
+        }
         clear(data, citizen, entity);
         Set<BlockPos> claimed = settlement.citizens().stream()
                 .filter(other -> !other.id().equals(citizen.id()))
@@ -6943,7 +6823,9 @@ public final class CitizenWorkService {
         boolean fishCapacity = citizen.inventoryCapacityFor(new ItemStack(Items.COD)) > 0
                 || citizen.inventoryCapacityFor(new ItemStack(Items.SALMON)) > 0;
         if (remaining.isEmpty() && fishCapacity
-                && CitizenEquipmentService.missingEquipment(citizen) == null
+                && !deliveryDue(level, settlement, citizen)
+                && (CitizenEquipmentService.toolSlotForWork(citizen) >= 0
+                    || CitizenEquipmentService.nextEquipment(level, settlement, citizen) == null)
                 && assignFishing(level, settlement, citizen, claimed)) {
             data.touch();
             return;
@@ -6956,9 +6838,15 @@ public final class CitizenWorkService {
 
     private static boolean assignMining(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen, Set<BlockPos> claimed) {
         BuildingRecord mine = workplace(settlement, citizen, BuildingType.MINE);
-        if(mine==null || !mine.repairPositions().isEmpty())return false;
-        for(BlockPos at:com.hkin.exiledsettlement.building.MineExpansionService.workPositions(mine))
-            if(level.hasChunkAt(at) && claimed.add(at))return citizen.startTask(CitizenWorkState.TO_MINE,at,null,null);
+        if(!MineProductionService.canExtract(level,mine))return false;
+        var plan=MineWaterproofingService.inspect(level,settlement,mine);
+        var actor=CitizenProjectionService.findProjection(level,citizen);
+        var face=MineExpansionService.face(level,mine,plan);
+        for(BlockPos at:MineExpansionService.workPositions(mine)) {
+            if(!level.hasChunkAt(at) || claimed.contains(at))continue;
+            if(actor!=null && MineExpansionService.frontWorker(mine,at) && !face.available(level,actor,at))continue;
+            if(claimed.add(at))return citizen.startTask(CitizenWorkState.TO_MINE,at,null,null);
+        }
         return false;
     }
 
@@ -6966,11 +6854,19 @@ public final class CitizenWorkService {
             CitizenRecord citizen, SettlementCitizenEntity entity) {
         BuildingRecord mine=workplace(settlement,citizen,BuildingType.MINE);
         BlockPos target=citizen.targetPosition();
-        if(citizen.profession()!=CitizenProfession.MINER || mine==null || target==null || !mine.repairPositions().isEmpty()) {
+        if(citizen.profession()!=CitizenProfession.MINER || target==null || !MineProductionService.open(mine)) {
             clear(data,citizen,entity);return;
         }
         int tool=CitizenEquipmentService.toolSlotForWork(citizen);
-
+        boolean advancing=MineExpansionService.frontWorker(mine,target);
+        MineExpansionService.Face face=null;
+        if(advancing) {
+            var plan=MineWaterproofingService.inspect(level,settlement,mine);
+            face=MineExpansionService.face(level,mine,plan);
+            if(mine.mineExpansion().stoppedAtStructure()) {
+                clear(data,citizen,entity);return;
+            }
+        }
         int cargo=java.util.stream.IntStream.range(0,CitizenRecord.INVENTORY_SIZE).filter(i->!citizen.pitReserveSlot(i)).mapToObj(citizen::inventoryItem).filter(com.hkin.exiledsettlement.building.MineProductionService::isOutput)
                 .mapToInt(ItemStack::getCount).sum();
         int empty=0;for(int i=0;i<CitizenRecord.INVENTORY_SIZE;i++)if(citizen.inventoryItem(i).isEmpty())empty++;
@@ -6984,88 +6880,92 @@ public final class CitizenWorkService {
             if(pauseForCargoDelivery(level,data,settlement,citizen,entity))return;
             setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"WAREHOUSE_FULL");return;
         }
-        if(WarehouseInventoryService.stock(level,mine).room()<12) {
+        if(!MineProductionService.canExtract(level,mine)) {
             setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"WAREHOUSE_FULL");return;
         }
-        boolean advancing=com.hkin.exiledsettlement.building.MineExpansionService.frontWorker(mine,target);
         if(advancing) {
-            var stations=com.hkin.exiledsettlement.building.MineExpansionService.frontStations(mine);
-            if(!stations.contains(target)) {
-                var occupied=settlement.citizens().stream().filter(c->c!=citizen && c.alive()
-                        && c.workState()==CitizenWorkState.TO_MINE).map(CitizenRecord::targetPosition).collect(java.util.stream.Collectors.toSet());
-                target=stations.stream().filter(p->!occupied.contains(p)).findFirst().orElse(stations.getFirst());
-                citizen.updateTargetPosition(target);data.touch();
+            var stations=MineExpansionService.frontStations(mine);
+            boolean current=stations.contains(target);
+            boolean clearing=face.space().intersects(entity.getBoundingBox());
+            if(!current || !face.canWork(entity,target) && (clearing || !face.available(level,entity,target))) {
+                var choices=new ArrayList<BlockPos>();
+                for(var at:stations) {
+                    if(!face.available(level,entity,at))continue;
+                    if(settlement.citizens().stream().anyMatch(c->c!=citizen && c.alive() && at.equals(c.targetPosition())))continue;
+                    choices.add(at);
+                }
+                target=entity.findReachableStation(choices);
+                if(target==null) {
+                    clear(data,citizen,entity);
+                    setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"CONSTRUCTION_SITE_NO_ROUTE");return;
+                }
+                if(!target.equals(citizen.targetPosition())) {citizen.updateTargetPosition(target);data.touch();}
             }
-            var material=com.hkin.exiledsettlement.building.MineExpansionService.needed(mine);
-            if(!ConstructionDebugService.workEnabled(level,settlement) && material!=null && !citizen.hasInventoryItem(v->v.is(material))
-                    && fetchMineSupport(level,data,settlement,mine,citizen,entity,material))return;
-        }
-        // The underground hall is mandatory. Horizontal proximity above the roof does not count.
-        if(Math.abs(entity.getY()-target.getY())>1.0 || (advancing
-                ? entity.distanceToSqr(target.getX()+.5,target.getY(),target.getZ()+.5)>=2.25 : !near(entity,target))) {
+            if(!face.canWork(entity,target)) {
+                String failure=clearing ? entity.clearWorkSpace(target,WALK_SPEED) : entity.navigateTo(target,WALK_SPEED);
+                if(terminalNavigationFailure(failure))clear(data,citizen,entity);
+                setActivity(data,citizen,entity,movementActivity(CitizenActivity.MINING,failure),failure);return;
+            }
+            if(!face.space().boxes().isEmpty())entity.stopSettlementNavigation();
+        } else if(Math.abs(entity.getY()-target.getY())>1.0 || !near(entity,target)) {
             move(data,citizen,entity,target,CitizenActivity.MINING);return;
         }
         setActivity(data,citizen,entity,CitizenActivity.MINING,advancing?mine.mineExpansion().reason:"");
         if(advancing)com.hkin.exiledsettlement.building.MineExpansionService.animate(level,mine,entity);
-        // Output and excavation each retain their own tool-adjusted work cadence.
-        int productionInterval=CitizenToolSpeed.interval(citizen,com.hkin.exiledsettlement.building.MineProductionService.PRODUCTION_INTERVAL_TICKS);
-        int productionOffset=Math.floorMod(citizen.id().hashCode(),productionInterval);
-        if(Math.floorMod(level.getGameTime()+productionOffset,productionInterval)<WORK_INTERVAL_TICKS) {
+        if(!workCycleReady(level,citizen))return;
+        if(citizen.labour().mined(mine.id(),PRODUCTION_CYCLE,
+                com.hkin.exiledsettlement.building.MineProductionService.PRODUCTION_INTERVAL_TICKS)) {
             for(ItemStack output:com.hkin.exiledsettlement.building.MineProductionService.roll(level.random)) {
-                citizen.insertIntoInventory(output); // At least seven free slots; a batch has at most three stacks.
+                var overflow=citizen.insertIntoInventory(output);
+                settlement.ledger().gathered(TownLedger.Flow.MINE,citizen,mine,output,overflow);
+                if (!overflow.isEmpty()) Block.popResource(level,target,overflow);
                 com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"mine_produce",target,
                         net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(output.getItem()).toString(),output.getCount());
             }
             citizen.damageInventoryItem(tool,1);
         }
-        if(advancing && workCycleReady(level,citizen))com.hkin.exiledsettlement.building.MineExpansionService.completedCycle(level,data,settlement,mine,citizen,entity);
-        data.touch();
-    }
-
-    /** Physical supply trip; absent supplies pause expansion only, never virtual ore production. */
-    private static boolean fetchMineSupport(ServerLevel level,SettlementSavedData data,SettlementRecord settlement,
-            BuildingRecord mine,CitizenRecord citizen,SettlementCitizenEntity entity,Item material) {
-        var supplier=SettlementInventoryService.warehouses(settlement).stream()
-                .filter(b->b.operational() && !settlement.community().danger(b.position())
-                        && WarehouseInventoryService.countItem(level,b,material)>0)
-                .min(Comparator.comparingDouble(b->b.position().distSqr(entity.blockPosition()))).orElse(null);
-        if(supplier==null) {
-            mine.mineExpansion().reason="矿道扩张等待 "+new ItemStack(material).getHoverName().getString()+"，采掘继续";
-            return false;
-        }
-        if(!WarehouseInventoryService.canInteract(level,supplier,entity)) {
-            BlockPos destination=WarehouseInventoryService.reserveExtractionPosition(level,supplier,entity,material);
-            if(destination==null) {
-                waitForWarehouseStation(level,data,citizen,entity,supplier,CitizenActivity.TO_WAREHOUSE);
-                return true;
+        if(advancing)MineExpansionService.completedCycle(level,data,settlement,mine,citizen,entity);
+        // A miner sent back to the hall can take a reopened face. Only fill a
+        // vacancy, never displace a colleague or abandon a productive hall job
+        // for a station that still has no route.
+        else if(MineExpansionService.enabled(mine) && !mine.mineExpansion().stoppedAtStructure()
+                && MineExpansionService.next(mine)!=null) {
+            var stations=MineExpansionService.frontStations(mine);
+            if(settlement.citizens().stream().noneMatch(c->c!=citizen && c.alive()
+                    && c.targetPosition()!=null && stations.contains(c.targetPosition()))) {
+                var plan=MineWaterproofingService.inspect(level,settlement,mine);
+                var opened=MineExpansionService.face(level,mine,plan);
+                if(!mine.mineExpansion().stoppedAtStructure() && !opened.space().boxes().isEmpty()) {
+                    var next=entity.findReachableStation(stations.stream()
+                            .filter(at->opened.available(level,entity,at)).toList());
+                    if(next!=null) {
+                        citizen.updateTargetPosition(next);
+                    }
+                }
             }
-            moveToWarehouseStation(level,data,citizen,entity,destination,CitizenActivity.TO_WAREHOUSE);
-            return true;
         }
-        int count=Math.min(16,citizen.inventoryCapacityFor(new ItemStack(material)));
-        if(count<=0)return false;
-        var supplied=WarehouseInventoryService.extractItemForResident(level,supplier,entity,material,count);
-        var remainder=citizen.insertIntoInventory(supplied);
-        if(!remainder.isEmpty())WarehouseInventoryService.insertForResident(level,supplier,entity,remainder);
-        WarehouseInventoryService.releaseInteractionPosition(level,entity);
-        data.touch();return true;
+        data.touch();
     }
 
     private static void storeMineCargo(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
             CitizenRecord citizen, SettlementCitizenEntity entity) {
         BuildingRecord mine=workplace(settlement,citizen,BuildingType.MINE);
-        if(mine==null || !mine.repairPositions().isEmpty()) {clear(data,citizen,entity);return;}
+        if(!MineProductionService.open(mine)) {clear(data,citizen,entity);return;}
         BlockPos target=com.hkin.exiledsettlement.blueprint.MineBlueprint.storagePosition(mine.position(),mine.facing());
         if(!WarehouseInventoryService.canInteract(level,mine,entity)) {
             move(data,citizen,entity,target,CitizenActivity.TO_WAREHOUSE);return;
         }
         boolean remaining=false;
+        if (com.hkin.exiledsettlement.building.MineExpansionService.enabled(mine)
+                && mine.mineExpansion().waterproofForCursor != mine.mineExpansion().cursor)
+            com.hkin.exiledsettlement.building.MineWaterproofingService.inspect(level,settlement,mine);
         for(int slot=0;slot<CitizenRecord.INVENTORY_SIZE;slot++) {
             ItemStack stack=citizen.inventoryItem(slot);
             if(citizen.pitReserveSlot(slot) || !com.hkin.exiledsettlement.building.MineProductionService.isOutput(stack))continue;
-            ItemStack rest=WarehouseInventoryService.insertForResident(level,mine,entity,stack);
-            int moved=stack.getCount()-rest.getCount();
-            if(moved>0)citizen.extractInventoryItem(v->ItemStack.isSameItemSameComponents(v,stack),moved);
+            var offered=stack.copy();if(offered.isEmpty())continue;
+            ItemStack rest=WarehouseInventoryService.insertForResident(level,mine,entity,offered);
+            int moved=offered.getCount()-rest.getCount();
+            if(moved>0)citizen.extractInventorySlot(slot,moved);
             remaining|=!rest.isEmpty();
         }
         data.touch();
@@ -7073,38 +6973,29 @@ public final class CitizenWorkService {
         else clear(data,citizen,entity);
     }
 
-    private static boolean workCycleReady(ServerLevel level, CitizenRecord citizen) {
-        int interval=CitizenToolSpeed.interval(citizen,200);
-        int offset=Math.floorMod(citizen.id().hashCode(),interval);
-        return Math.floorMod(level.getGameTime()+offset,interval)<WORK_INTERVAL_TICKS;
+    static final int PRODUCTION_CYCLE = 200;
+    private static boolean workCycleReady(ServerLevel level,CitizenRecord citizen) {
+        var task=citizen.workState();
+        UUID owner=switch(task) {
+            case TO_REPAIR -> citizen.targetBuildingId();
+            case TO_HUNT -> citizen.targetItemEntityId();
+            default -> citizen.workBuildingId();
+        };
+        var target=task==CitizenWorkState.TO_REPAIR || task==CitizenWorkState.TO_FOREST
+                ? citizen.targetPosition():null;
+        return citizen.labour().ready(level.getGameTime(),task,owner,target,PRODUCTION_CYCLE,
+                CitizenToolSpeed.multiplier(citizen));
     }
 
-    private static final Map<CitizenRecord,Double> FARM_ACTION_DUE=new java.util.WeakHashMap<>();
     private static boolean farmActionReady(ServerLevel level, CitizenRecord citizen) {
-        long now=level.getGameTime();double due=FARM_ACTION_DUE.getOrDefault(citizen,(double)now);
-        if(now<due)return false;
-        FARM_ACTION_DUE.put(citizen,Math.max(due,now-WORK_INTERVAL_TICKS)+FARM_ACTION_INTERVAL_TICKS/CitizenToolSpeed.multiplier(citizen));
-        return true;
+        return citizen.labour().ready(level.getGameTime(),citizen.workState(),citizen.workBuildingId(),
+                null,FARM_ACTION_INTERVAL_TICKS,CitizenToolSpeed.multiplier(citizen));
     }
 
+    /** Legacy diagnostic describing scheduling phase only. No production permission. */
     public static boolean farmActionReadyAt(long gameTime, UUID citizenId) {
         int offset = Math.floorMod(citizenId.hashCode(), FARM_ACTION_INTERVAL_TICKS);
         return Math.floorMod(gameTime + offset, FARM_ACTION_INTERVAL_TICKS) < WORK_INTERVAL_TICKS;
-    }
-
-    private static boolean collectDrops(ServerLevel level, CitizenRecord citizen, @Nullable BlockPos position) {
-        if (position == null) return false;
-        boolean inventoryFull = false;
-        for (ItemEntity item : level.getEntitiesOfClass(ItemEntity.class, new AABB(position).inflate(4.0D))) {
-            if (!item.isAlive() || item.getOwner() != null || item.getTarget() != null) continue;
-            ItemStack remaining = citizen.insertIntoInventory(item.getItem());
-            if (remaining.isEmpty()) item.discard();
-            else {
-                item.setItem(remaining);
-                inventoryFull = true;
-            }
-        }
-        return inventoryFull;
     }
 
     private static ItemStack extractItem(Container container, Item item, int limit) {
@@ -7118,22 +7009,15 @@ public final class CitizenWorkService {
         return ItemStack.EMPTY;
     }
 
-    private static boolean selectInventoryItem(CitizenRecord citizen, Item item) {
-        int slot = citizen.findInventorySlot(stack -> stack.is(item));
-        if (slot < 0) return false;
-        citizen.selectActiveSlot(slot);
-        return true;
-    }
-
     /** Pause at a safe boundary; world work orders remain pending while cargo is physically delivered. */
     public static boolean pauseForCargoDelivery(ServerLevel level, SettlementSavedData data,
             SettlementRecord settlement, CitizenRecord citizen, SettlementCitizenEntity entity) {
         if (citizen.workState() == CitizenWorkState.TO_WAREHOUSE
-                || citizen.workState() == CitizenWorkState.TO_EQUIPMENT
-                || !shouldFarmerDeliver(level, settlement, citizen)) return false;
+                || citizen.workState() == CitizenWorkState.TO_EQUIPMENT) return false;
+        int slot=deliverySlotDue(level,settlement,citizen);
+        if(slot<0)return false;
         if (entity.hasActiveConstructionMovement()) return true;
         if (leaveScaffoldingBeforeLogistics(level, data, settlement, citizen, entity)) return true;
-        int slot = deliverableSlot(settlement, citizen, false);
         BuildingRecord warehouse = acceptingWarehouse(level, settlement, entity.blockPosition(), citizen.inventoryItem(slot));
         if (warehouse == null) {
             entity.stopSettlementNavigation();
@@ -7150,8 +7034,7 @@ public final class CitizenWorkService {
     static boolean assignPersonalDelivery(
             ServerLevel level, SettlementRecord settlement, CitizenRecord citizen
     ) {
-        if (!shouldFarmerDeliver(level, settlement, citizen)) return false;
-        int slot = deliverableSlot(settlement, citizen, false);
+        int slot=deliverySlotDue(level,settlement,citizen);
         if (slot < 0) return false;
         BuildingRecord warehouse = acceptingWarehouse(level, settlement, citizen.lastPosition(), citizen.inventoryItem(slot));
         return warehouse != null
@@ -7163,6 +7046,7 @@ public final class CitizenWorkService {
             ServerLevel level, SettlementRecord settlement, BlockPos from, ItemStack stack
     ) {
         return SettlementInventoryService.warehouses(settlement).stream()
+                .filter(warehouse -> PublicStores.eligible(level,settlement,warehouse))
                 .filter(warehouse -> WarehouseInventoryService.canAccept(level, warehouse, stack))
                 .min(Comparator.comparingDouble(warehouse -> warehouse.position().distSqr(from)))
                 .orElse(null);
@@ -7181,6 +7065,10 @@ public final class CitizenWorkService {
             SettlementRecord settlement, CitizenRecord citizen, boolean deliveryAlreadyStarted
     ) {
         for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
+            if (citizen.cargo().delivering(citizen.inventoryItem(slot).getItem())
+                    && personalDeliveryCount(settlement,citizen,slot)>0)return slot;
+        }
+        for (int slot=0;slot<CitizenRecord.INVENTORY_SIZE;slot++){
             if (personalDeliveryCount(settlement, citizen, slot) > 0) return slot;
         }
         return -1;
@@ -7190,27 +7078,17 @@ public final class CitizenWorkService {
         if(citizen.pitReserveSlot(slot))return 0;
         ItemStack stack = citizen.inventoryItem(slot);
         int cargo = CitizenEquipmentService.deliverableCount(citizen, slot);
+        int share = com.hkin.exiledsettlement.settlement.FirstMeals.toShare(settlement,citizen,stack);
+        if (share>0) cargo=Math.max(cargo, Math.min(share,stack.getCount()
+                - com.hkin.exiledsettlement.settlement.PriestProductionService.reservedCount(citizen,slot)));
         cargo = Math.min(cargo, Math.max(0, stack.getCount() - PastureBreedingService.keepSupply(citizen, slot)));
         if (cargo <= 0) return 0;
-        if (protectedConstructionMaterial(settlement, citizen, stack)) {
-            if (stack.getItem() instanceof net.minecraft.world.item.DiggerItem) return 0;
-            // Keep one real stack of each useful construction material, rather
-            // than protecting every duplicate acquired across former sites.
-            int reserve = stack.getMaxStackSize();
-            for (int i = 0; i < slot && reserve > 0; i++) {
-                if (citizen.pitReserveSlot(i)) continue;
-                var earlier = citizen.inventoryItem(i);
-                if (ItemStack.isSameItemSameComponents(earlier, stack)) reserve -= earlier.getCount();
-            }
-            cargo = Math.min(cargo, Math.max(0, stack.getCount() - Math.max(0, reserve)));
-            if (cargo <= 0) return 0;
-        }
         BuildingRecord farm = farmWorkplace(settlement, citizen);
         Item protectedSeed = farm != null && BuildingProductionService.isPlantingSeed(farm, stack.getItem()) ? stack.getItem() : null;
         if (citizen.profession() == CitizenProfession.LUMBERJACK && CitizenEquipmentService.isForestrySeed(stack.getItem()))
             protectedSeed = stack.getItem();
         int seedReserve = protectedSeed == null ? 0 : citizen.profession() == CitizenProfession.LUMBERJACK
-                ? 16 : new ItemStack(protectedSeed).getMaxStackSize();
+                ? 16 : FarmSowing.keep(settlement,citizen,protectedSeed);
         if (protectedSeed != null && stack.is(protectedSeed)) {
             for (int i = 0; i < slot && seedReserve > 0; i++) {
                 ItemStack before = citizen.inventoryItem(i);
@@ -7221,47 +7099,39 @@ public final class CitizenWorkService {
         return cargo;
     }
 
-    private record WorkMaterials(BuildingBlueprintTemplate template,Set<Item> items,Item footing) { }
-    private static final Map<BlueprintRecord, WorkMaterials> WORK_MATERIALS = new java.util.WeakHashMap<>();
-    private static WorkMaterials workMaterials(BlueprintRecord site) {
-        var template=BlueprintTemplates.create(site);var cached=WORK_MATERIALS.get(site);
-        if(cached!=null && cached.template()==template)return cached;
-        var items=new HashSet<Item>();Item footing=null;
-        for(var p:template.placements())if(p.material()!=null) {
-            items.add(p.material());
-            if(footing==null && p.material()!=Items.SCAFFOLDING && SAFE_FOOTING_ITEMS.contains(p.material()))footing=p.material();
-        }
-        var result=new WorkMaterials(template,Set.copyOf(items),footing==null?Items.COBBLESTONE:footing);
-        WORK_MATERIALS.put(site,result);return result;
-    }
-
-    /** A short scheduler idle/warehouse phase does not surrender a builder's work stock. */
-    public static boolean protectedConstructionMaterial(SettlementRecord settlement, CitizenRecord citizen, ItemStack stack) {
-        if (stack.isEmpty() || !constructionCapable(citizen.profession())) return false;
-        for (BlueprintRecord site : settlement.blueprints()) {
-            if (site.cancellationQueued()) continue;
-            if (citizen.preferredWorksiteId() != null && !citizen.preferredWorksiteId().equals(site.id())) continue;
-            if (stack.getItem() instanceof net.minecraft.world.item.DiggerItem) return true;
-            if (stack.is(Items.SCAFFOLDING) || stack.is(Items.DIRT) || stack.is(preferredSolidFootingMaterial(site))) return true;
-            Set<Item> materials = workMaterials(site).items();
-            if (materials.contains(stack.getItem())) return true;
-        }
-        return false;
-    }
-
-    private static boolean shouldFarmerDeliver(
+    private static boolean deliveryDue(
             ServerLevel level, SettlementRecord settlement, CitizenRecord citizen
     ) {
-        if (deliverableSlot(settlement, citizen, false) < 0) return false;
-        SchedulePhase phase = schedulePhase(level.getDayTime(), citizen);
-        if (phase == SchedulePhase.SLEEP) return false;
-        if (phase == SchedulePhase.REST) return true;
-        if (citizen.profession()==CitizenProfession.MINER) return false;
-        // The pasture queue waits for product delivery before taking another pair
-        // or escort. A single real cargo stack must therefore be deliverable now.
-        if (citizen.profession()==CitizenProfession.HERDSMAN) return true;
-        return citizen.inventory().stream().filter(ItemStack::isEmpty).count()
-                <= 6;
+        return deliverySlotDue(level,settlement,citizen)>=0;
+    }
+
+    /** The decision to leave and the cargo to deliver must refer to the
+     * same stack. Work may yield at the next safe task boundary; a hunter
+     * or fisher may not chain new work while peers wait on this meal. */
+    private static int deliverySlotDue(ServerLevel level,SettlementRecord settlement,CitizenRecord citizen) {
+        int normal=deliverableSlot(settlement,citizen,false);
+        if(normal<0)return -1;
+        SchedulePhase phase=schedulePhase(level.getDayTime(),citizen);
+        if(phase==SchedulePhase.SLEEP)return -1;
+        if(citizen.cargo().pendingDelivery())return normal;
+        boolean farm=citizen.profession()==CitizenProfession.FARMER || citizen.profession()==CitizenProfession.MELON_FARMER;
+        if(farm || settlement.autonomous()){
+            int ready=0, first=-1;
+            for(int slot=0;slot<CitizenRecord.INVENTORY_SIZE;slot++){
+                var stack=citizen.inventoryItem(slot);
+                if(!com.hkin.exiledsettlement.settlement.CommunityLifeService.food(stack))continue;
+                int amount=personalDeliveryCount(settlement,citizen,slot);
+                if(amount<=0)continue;
+                if(first<0)first=slot;
+                ready+=amount;
+            }
+            if(first>=0 && (com.hkin.exiledsettlement.settlement.FirstMeals.shortOfServings(level,settlement,citizen)
+                    || farm && ready>=Math.clamp(settlement.aliveCitizenCount()*2,8,24)))return first;
+        }
+        if(phase==SchedulePhase.REST)return normal;
+        if(citizen.profession()==CitizenProfession.MINER)return -1;
+        if(citizen.profession()==CitizenProfession.HERDSMAN)return normal;
+        return citizen.inventory().stream().filter(ItemStack::isEmpty).count()<=6?normal:-1;
     }
 
     private static void assignRestLogistics(ServerLevel level, SettlementSavedData data, SettlementRecord settlement) {
@@ -7270,7 +7140,7 @@ public final class CitizenWorkService {
             if (!citizen.alive() || citizen.workState() != CitizenWorkState.IDLE
                     || schedulePhase(level.getDayTime(), citizen) != SchedulePhase.REST
                     || com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(citizen)) continue;
-            SettlementCitizenEntity entity = CitizenProjectionService.findProjection(level, citizen);
+            SettlementCitizenEntity entity = CitizenProjectionService.findTickingProjection(level, citizen);
             if (entity == null || entity.isDefending()) continue;
             if (CitizenInteractionService.held(entity)) continue;
             boolean assigned = assignPersonalDelivery(level, settlement, citizen);
@@ -7288,7 +7158,7 @@ public final class CitizenWorkService {
     public static boolean farmerDeliveryReady(
             ServerLevel level, SettlementRecord settlement, CitizenRecord citizen
     ) {
-        return shouldFarmerDeliver(level, settlement, citizen);
+        return deliveryDue(level, settlement, citizen);
     }
 
     public static int farmerDeliverySlot(SettlementRecord settlement, CitizenRecord citizen) {
@@ -7330,7 +7200,7 @@ public final class CitizenWorkService {
                 .filter(java.util.Objects::nonNull)
                 .collect(java.util.stream.Collectors.toSet());
         boolean canContinue = CitizenEquipmentService.missingEquipment(citizen) == null
-                && !shouldFarmerDeliver(level, settlement, citizen) && citizen.hasInventoryCapacity();
+                && !deliveryDue(level, settlement, citizen) && citizen.hasInventoryCapacity();
         if (canContinue && (citizen.profession() == CitizenProfession.MELON_FARMER
                 ? assignMelonFarm(level, settlement, citizen, claimed)
                 : assignFarm(level, settlement, citizen, claimed))) {
@@ -7347,7 +7217,7 @@ public final class CitizenWorkService {
         if (changed) data.touch();
     }
 
-    private static boolean repairableFarmGround(BlockState state) {
+    static boolean repairableFarmGround(BlockState state) {
         return state.is(Blocks.DIRT) || state.is(Blocks.GRASS_BLOCK)
                 || state.is(Blocks.COARSE_DIRT) || state.is(Blocks.ROOTED_DIRT);
     }
@@ -7360,113 +7230,29 @@ public final class CitizenWorkService {
                 .filter(citizen -> citizen.workState() == CitizenWorkState.IDLE)
                 .sorted(java.util.Comparator.comparing(CitizenRecord::id))
                 .toList();
-        for (int idleIndex = 0; idleIndex < idleCitizens.size(); idleIndex++) {
-            CitizenRecord citizen = idleCitizens.get(idleIndex);
+        for (CitizenRecord citizen : idleCitizens) {
             if(!workDue(level,citizen))continue;
             if (com.hkin.exiledsettlement.settlement.CommunityLifeService.handles(citizen)) continue;
-            SettlementCitizenEntity entity = CitizenProjectionService.findProjection(level, citizen);
+            SettlementCitizenEntity entity = CitizenProjectionService.findTickingProjection(level, citizen);
             if (entity == null) continue;
             if (entity.isDefending()) continue;
             if (CitizenInteractionService.held(entity)) continue;
-            if (schedulePhase(level.getDayTime(), citizen) == SchedulePhase.SLEEP) {
+            var phase = schedulePhase(level.getDayTime(), citizen);
+            if (phase == SchedulePhase.SLEEP) {
                 routeResidentToPersonalBed(level, data, settlement, citizen, entity);
                 continue;
             }
             if (entity.isSleeping()) entity.stopSleeping();
             if (citizen.profession() == CitizenProfession.HERDSMAN
-                    && schedulePhase(level.getDayTime(), citizen) == SchedulePhase.WORK
+                    && phase == SchedulePhase.WORK
                     && citizen.workFailure().startsWith("PASTURE_")) {
                 entity.stopSettlementNavigation();
                 setActivity(data, citizen, entity, CitizenActivity.BLOCKED, citizen.workFailure());
                 continue;
             }
-            BlockPos target = idleDestination(level, settlement, citizen, entity, idleIndex);
-            if (target != null && !nearWorkPosition(entity, target)) {
-                move(data, citizen, entity, target, CitizenActivity.IDLE);
-            } else {
-                entity.stopSettlementNavigation();
-                setActivity(data, citizen, entity, CitizenActivity.IDLE, "");
-            }
+            CitizenGatheringService.idle(level, settlement, entity, phase);
+            setActivity(data, citizen, entity, CitizenActivity.IDLE, "");
         }
-    }
-
-    private record IdleWalk(BlockPos position, long expires, UUID workplace) { }
-    private static final Map<SettlementCitizenEntity, IdleWalk> IDLE_WALKS = new java.util.WeakHashMap<>();
-
-    @Nullable
-    private static BlockPos idleDestination(
-            ServerLevel level, SettlementRecord settlement, CitizenRecord citizen,
-            SettlementCitizenEntity entity, int idleIndex
-    ) {
-        long now = level.getGameTime();
-        BlockPos gathering = CitizenGatheringService.destination(level, settlement, citizen, entity);
-        if (gathering != null) return gathering;
-        IdleWalk cached = IDLE_WALKS.get(entity);
-        if (cached != null && cached.expires() > now
-                && java.util.Objects.equals(cached.workplace(), citizen.workBuildingId())
-                && (cached.position() == null || settlement.contains(cached.position())
-                    && entity.canStandAtPosition(cached.position()))) return cached.position();
-        BuildingRecord workplace = settlement.building(citizen.workBuildingId());
-        BlockPos center = idleCenter(settlement, citizen, workplace, now);
-        // A stable destination for 15-20 seconds; no home-door magnet and no
-        // full perimeter/path rescan every scheduler update. Failed probes also cool down.
-        long phase = now / 300L;
-        BlockPos roadWalk = entity.idleRoadDestination((int) phase);
-        if (roadWalk != null && settlement.contains(roadWalk) && !settlement.community().danger(roadWalk)) {
-            IDLE_WALKS.put(entity, new IdleWalk(roadWalk, now + 300L
-                    + Math.floorMod(citizen.id().hashCode(), 100), citizen.workBuildingId()));
-            return roadWalk;
-        }
-        int start = Math.floorMod(citizen.id().hashCode() + (int) phase * 7, 16);
-        int radius = 5 + Math.floorMod(citizen.id().hashCode() + (int) phase, 8);
-        for (int attempt = 0; attempt < 4; attempt++) {
-            double angle = Math.PI * 2.0D * (start + attempt * 3) / 16;
-            BlockPos approximate = center.offset((int)Math.round(Math.cos(angle) * radius), 0,
-                    (int)Math.round(Math.sin(angle) * radius));
-            if (!settlement.contains(approximate) || !level.hasChunkAt(approximate)) continue;
-            BlockPos standing = findNearbyStandingPosition(entity, approximate);
-            if (standing != null && standing.distSqr(entity.blockPosition()) > 4) {
-                IDLE_WALKS.put(entity, new IdleWalk(standing, now + 300L
-                        + Math.floorMod(citizen.id().hashCode(), 100), citizen.workBuildingId()));
-                return standing;
-            }
-        }
-        IDLE_WALKS.put(entity, new IdleWalk(null, now + 100L, citizen.workBuildingId()));
-        return null;
-    }
-
-    private static BlockPos idleCenter(
-            SettlementRecord settlement, CitizenRecord citizen, @Nullable BuildingRecord workplace, long now
-    ) {
-        // One stable leisure visit in every four idle phases. These buildings
-        // offer real destinations without inventing an unapproved happiness bonus.
-        if (Math.floorMod(citizen.id().hashCode() + (int)(now / 300L), 4) == 0) {
-            List<BuildingRecord> leisure = settlement.buildings().stream()
-                    .filter(BuildingRecord::active).filter(BuildingRecord::operational)
-                    .filter(building -> building.type() == BuildingType.LEISURE_GARDEN
-                            || building.type() == BuildingType.TAVERN
-                            || building.type() == BuildingType.RESTAURANT)
-                    .sorted(Comparator.comparing(building -> building.id().toString())).toList();
-            if (!leisure.isEmpty()) {
-                int index = Math.floorMod(citizen.id().hashCode() + (int)(now / 1200L), leisure.size());
-                return leisure.get(index).position();
-            }
-        }
-        return workplace != null && workplace.active() && workplace.operational()
-                ? workplace.position() : settlement.corePosition();
-    }
-
-    @Nullable
-    private static BlockPos findNearbyStandingPosition(
-            SettlementCitizenEntity entity, BlockPos approximate
-    ) {
-        for (int dy : new int[]{0, 1, -1, 2, -2}) {
-            BlockPos candidate = approximate.offset(0, dy, 0);
-            if (entity.canStandAtPosition(candidate) && entity.hasReachablePathTo(candidate)) {
-                return candidate.immutable();
-            }
-        }
-        return null;
     }
 
     public static void routeResidentToPersonalBed(
@@ -7506,6 +7292,11 @@ public final class CitizenWorkService {
         // An upstairs bed is a poor long-distance waypoint: nearby road segments
         // can be reachable while the final bed station cannot yet be resolved.
         // Enter through the home's real doorway before asking for its indoor route.
+        if (BedEgressRoutes.guide(level,settlement,citizen,entity,home,bed,WALK_SPEED)) {
+            if(BedEgressRoutes.waiting(entity,level.getGameTime()))setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"BED_UNREACHABLE");
+            else setActivity(data,citizen,entity,CitizenActivity.RETURNING_HOME,"");
+            return;
+        }
         if (entity.continueBedRecovery(bed)) {
             setActivity(data, citizen, entity, CitizenActivity.RETURNING_HOME, "");
             return;
@@ -7559,7 +7350,7 @@ public final class CitizenWorkService {
                 && feet.getX() > home.minCorner().getX() && feet.getX() < home.maxCorner().getX()
                 && feet.getZ() > home.minCorner().getZ() && feet.getZ() < home.maxCorner().getZ())
             return null;
-        return BlueprintTemplates.createForBuilding(home).entrances().stream()
+        return BlueprintTemplates.entrancesForBuilding(home).stream()
                 .map(entrance -> entrance.position().relative(entrance.outward().getOpposite()))
                 .filter(entity::canUseBedStation)
                 .min(Comparator.comparingDouble(position -> position.distSqr(feet)))
@@ -8386,10 +8177,8 @@ public final class CitizenWorkService {
             ServerLevel level, SettlementRecord settlement, BlueprintRecord blueprint,
             CitizenRecord citizen, SettlementCitizenEntity entity, BlockPos target
     ) {
-        int footingSlot = findFootingSlot(citizen);
-        if (footingSlot < 0) return false;
-        Item footing = citizen.inventoryItem(footingSlot).getItem();
-        int available = countInventoryItem(citizen, footing);
+        Item footing = preferredFootingMaterial(level,settlement,blueprint,entity.blockPosition());
+        int available = accessCount(level,settlement,blueprint,footing);
         return hasPlannedExteriorFootingRoute(level, settlement, blueprint,
                 BlueprintTemplates.create(blueprint), entity,
                 constructionFeetPosition(entity), target,
@@ -8406,11 +8195,8 @@ public final class CitizenWorkService {
             ServerLevel level, SettlementRecord settlement, BlueprintRecord blueprint,
             CitizenRecord citizen, SettlementCitizenEntity entity, BlockPos target
     ) {
-        int footingSlot = findFootingSlot(citizen);
-        if (footingSlot < 0
-                || !(citizen.inventoryItem(footingSlot).getItem() instanceof BlockItem blockItem)) {
-            return false;
-        }
+        Item footing = preferredFootingMaterial(level,settlement,blueprint,entity.blockPosition());
+        if (accessCount(level,settlement,blueprint,footing)==0 || !(footing instanceof BlockItem blockItem)) return false;
         BuildingBlueprintTemplate template = BlueprintTemplates.create(blueprint);
         List<FootingStep> candidates = new ArrayList<>();
         Vec3 targetCenter = Vec3.atCenterOf(target);
@@ -9517,7 +9303,7 @@ public final class CitizenWorkService {
     /** Workers share frame work; the controller reserves individual block targets. */
     public static boolean claimScaffoldWork(ServerLevel level, SettlementRecord settlement,
             BlueprintRecord blueprint, CitizenRecord citizen) {
-        if (blueprint.cancellationQueued()) return false;
+        if (blueprint.cancellationQueued() && !DescentScaffold.building(blueprint,citizen))return false;
         blueprint.setScaffoldWorker(null);
         return eligibleScaffoldWorker(level, blueprint, citizen);
     }
@@ -9577,14 +9363,8 @@ public final class CitizenWorkService {
                     + ":support=" + supportedFootingState(level, p, Blocks.SCAFFOLDING.defaultBlockState()));
             return true;
         }
-        if (citizen.findInventorySlot(stack -> stack.is(Items.SCAFFOLDING)) < 0) {
-            if (preferredFootingMaterial(level, settlement, blueprint, entity.blockPosition()) != Items.SCAFFOLDING) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "SCAFFOLD_FRAME_MATERIAL_MISSING");
-            } else {
-                // Existing logistics includes safe descent, station reservation and batch pickup.
-                placeTemporaryFootingStep(level, data, settlement, blueprint, citizen, entity,
-                        p, CitizenActivity.BUILDING);
-            }
+        if (!ConstructionOrder.ensureAccess(level,settlement,blueprint,Items.SCAFFOLDING)) {
+            setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"SCAFFOLD_FRAME_MATERIAL_MISSING");
             return true;
         }
         if (!blueprint.constructionController().movement(entity).approach(level, blueprint, entity, p, WALK_SPEED)) {
@@ -9632,37 +9412,11 @@ public final class CitizenWorkService {
     ) {
         Item preferredFooting = preferredFootingMaterial(
                 level, settlement, blueprint, entity.blockPosition());
-        int footingSlot = preferredFooting == Items.SCAFFOLDING
-                ? citizen.findInventorySlot(stack -> stack.is(Items.SCAFFOLDING))
-                : findFootingSlot(citizen);
-        if (footingSlot < 0) {
-            if (occupiedTemporarySupport(level, blueprint,
-                    constructionFeetPosition(entity)) != null) {
-                entity.beginConstructionAccessRetreat();
-            }
-            if (entity.isConstructionAccessRetreating()
-                    && (beginTemporaryFootingDescent(blueprint, entity, false)
-                    || beginCleanupEgressToSafeSurface(blueprint, entity))) {
-                // Material collection is a ground logistics task. Do not switch
-                // to the supply state while still stranded on an owned access
-                // branch; reverse the recorded route first, then collect a full
-                // replacement batch from a reachable station.
-                setActivity(data, citizen, entity, approachActivity, "");
-                data.touch();
-                return;
-            }
-            BuildingRecord warehouse = WarehouseConstructionSupply.warehouse(
-                    level, settlement, entity.blockPosition(), preferredFooting);
-                if (warehouse == null
-                    && !settlement.creativeCoreInstalled()) {
-                setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "FOOTING_MATERIAL_MISSING");
-            } else {
-                citizen.fetchFootingMaterial(warehouse == null ? null : warehouse.id());
-                data.touch();
-            }
+        if (!ConstructionOrder.ensureAccess(level,settlement,blueprint,preferredFooting)) {
+            setActivity(data,citizen,entity,CitizenActivity.BLOCKED,"FOOTING_MATERIAL_MISSING");
             return;
         }
-        ItemStack footingStack = citizen.inventoryItem(footingSlot);
+        var footingStack=new ItemStack(preferredFooting);
         if (!(footingStack.getItem() instanceof BlockItem blockItem)) {
             setActivity(data, citizen, entity, CitizenActivity.BLOCKED, "FOOTING_MATERIAL_MISSING");
             return;
@@ -9680,7 +9434,7 @@ public final class CitizenWorkService {
             return;
         }
         BuildingBlueprintTemplate footingTemplate = BlueprintTemplates.create(blueprint);
-        int availableFootings = countInventoryItem(citizen, footingStack.getItem());
+        int availableFootings = accessCount(level,settlement,blueprint,preferredFooting);
         BlockPos feet = constructionFeetPosition(entity);
         BlockPos occupiedSupport = occupiedTemporarySupport(level, blueprint, feet);
         // Once a branch has been rejected, reverse the persisted support chain
@@ -9885,29 +9639,10 @@ public final class CitizenWorkService {
             if (!footingState.is(Blocks.SCAFFOLDING) && !level.getBlockState(step.blockPosition()).isAir()) continue;
             if (footingState.is(Blocks.SCAFFOLDING) && preparePhysicalScaffoldAccess(
                     level, data, settlement, blueprint, citizen, entity, step.blockPosition(), approachActivity)) return;
-            BlockSnapshot snapshot = BlockSnapshot.create(
-                    level.dimension(), level, step.blockPosition(), Block.UPDATE_CLIENTS);
-            if (!level.setBlock(step.blockPosition(), supportedState, Block.UPDATE_ALL)
-                    || EventHooks.onBlockPlace(null, snapshot, Direction.UP)) {
-                snapshot.restore(Block.UPDATE_ALL);
-                continue;
-            }
-            Item placementItem = placementStack.getItem();
-            ItemStack consumed = citizen.extractInventoryItem(stack -> stack.is(placementItem), 1);
-            BlockPos parent = entity.blockPosition().below();
-            if (consumed.isEmpty() || !blueprint.addTemporaryFooting(
-                    step.blockPosition(), placementItem, parent)) {
-                if (!consumed.isEmpty()) citizen.insertIntoInventory(consumed);
-                snapshot.restore(Block.UPDATE_ALL);
-                continue;
-            }
+            if(!TemporarySupports.mount(level,settlement,blueprint,entity,step.blockPosition(),
+                    supportedState,placementStack.getItem(),entity.blockPosition().below(),
+                    ()->entity.beginAdjacentConstructionMovement(step.standingPosition(), WALK_SPEED)))continue;
             entity.noteConstructionAccessProgress();
-            if (!entity.beginAdjacentConstructionMovement(step.standingPosition(), WALK_SPEED)) {
-                blueprint.removeTemporaryFooting(step.blockPosition());
-                citizen.insertIntoInventory(consumed);
-                snapshot.restore(Block.UPDATE_ALL);
-                continue;
-            }
             syncHeldItem(citizen, entity);
             setActivity(data, citizen, entity, approachActivity, "");
             data.touch();
@@ -10336,7 +10071,7 @@ public final class CitizenWorkService {
                 && level.getBlockState(target.below()).is(Blocks.SCAFFOLDING);
     }
 
-    private static boolean footingAllowedAt(
+    static boolean footingAllowedAt(
             ServerLevel level, SettlementRecord settlement, BlueprintRecord blueprint,
             BuildingBlueprintTemplate template, BlockPos position
     ) {
@@ -10397,7 +10132,7 @@ public final class CitizenWorkService {
         BlockPos current = entity.blockPosition();
         Item footingMaterial = preferredFootingMaterial(
                 level, settlement, blueprint, entity.blockPosition());
-        int availableFootings = countInventoryItem(citizen, footingMaterial);
+        int availableFootings = accessCount(level,settlement,blueprint,footingMaterial);
         return new ConstructionAccessDiagnostics(
                 findFootingBasePosition(level, settlement, blueprint, entity, target),
                 footingAllowedAt(level, settlement, blueprint, template, current),
@@ -10445,7 +10180,7 @@ public final class CitizenWorkService {
     ) {
     }
 
-    private static boolean placeAndRegisterTemporaryFooting(
+    static boolean placeAndRegisterTemporaryFooting(
             ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
             BlueprintRecord blueprint, CitizenRecord citizen, SettlementCitizenEntity entity,
             BlockPos position, BlockState state, Item item, BlockPos parent
@@ -10456,21 +10191,12 @@ public final class CitizenWorkService {
         // Soft obstacles are cleared by a separate paid preparation action before committing material.
         if (!settlement.contains(position) || !before.isAir()
                 || !level.getFluidState(position).isEmpty()
-                || !footingAllowedAt(level, settlement, blueprint, template, position)) return false;
+                || !(DescentScaffold.removalAccess(level,settlement,blueprint,entity,position)
+                || footingAllowedAt(level,settlement,blueprint,template,position)))return false;
         BlockState supportedState = supportedFootingState(level, position, state);
         if (supportedState == null) return false;
-        BlockSnapshot snapshot = BlockSnapshot.create(level.dimension(), level, position, Block.UPDATE_CLIENTS);
-        if (!level.setBlock(position, supportedState, Block.UPDATE_ALL)
-                || EventHooks.onBlockPlace(entity, snapshot, Direction.UP)) {
-            snapshot.restore(Block.UPDATE_ALL);
+        if(!TemporarySupports.mount(level,settlement,blueprint,entity,position,supportedState,item,parent,()->true))
             return false;
-        }
-        ItemStack consumed = citizen.extractInventoryItem(stack -> stack.is(item), 1);
-        if (consumed.isEmpty() || !blueprint.addTemporaryFooting(position, item, parent)) {
-            if (!consumed.isEmpty()) citizen.insertIntoInventory(consumed);
-            snapshot.restore(Block.UPDATE_ALL);
-            return false;
-        }
         entity.noteConstructionAccessProgress();
         syncHeldItem(citizen, entity);
         data.touch();
@@ -10514,6 +10240,12 @@ public final class CitizenWorkService {
                 && stack.getItem() instanceof BlockItem);
     }
 
+    private static int accessCount(ServerLevel level,SettlementRecord town,BlueprintRecord site,Item item) {
+        if (SettlementInventoryService.hasCreativeSupply(level,town)) return CONSTRUCTION_FOOTING_RESERVE;
+        return site.accessStock().count(level,item)+SettlementInventoryService.countItem(level,town,item)
+                +(item==Items.SCAFFOLDING ? SettlementInventoryService.countItem(level,town,Items.STICK)/6 : 0);
+    }
+
     private static Item preferredFootingMaterial(
             ServerLevel level, SettlementRecord settlement,
             BlueprintRecord blueprint, BlockPos origin
@@ -10521,8 +10253,10 @@ public final class CitizenWorkService {
         // The creative test supply represents an unlimited catalogue and may
         // provide the purpose-built construction access item. Survival workers
         // use scaffolding only when the settlement has actually stocked it.
-        if (settlement.creativeCoreInstalled() || WarehouseConstructionSupply.warehouse(
-                level, settlement, origin, Items.SCAFFOLDING) != null) {
+        if (blueprint.accessStock().count(level,Items.SCAFFOLDING)>0
+                || settlement.creativeCoreInstalled() || WarehouseConstructionSupply.warehouse(
+                level, settlement, origin, Items.SCAFFOLDING) != null
+                || SettlementInventoryService.countItem(level,settlement,Items.STICK)>=6) {
             return Items.SCAFFOLDING;
         }
         return BlueprintTemplates.create(blueprint).placements().stream()
@@ -10532,9 +10266,6 @@ public final class CitizenWorkService {
                 .findFirst().orElse(Items.COBBLESTONE);
     }
 
-    private static Item preferredSolidFootingMaterial(BlueprintRecord blueprint) {
-        return workMaterials(blueprint).footing();
-    }
 
     @Nullable
     public static BlockPos findConstructionWorkPosition(
@@ -10764,13 +10495,11 @@ public final class CitizenWorkService {
     public static BlockPos findFarmWorkPosition(
             ServerLevel level, SettlementCitizenEntity entity, BuildingRecord farm, BlockPos target
     ) {
-        return farmWorkPositions(level, entity, farm, target).stream()
-                .filter(position -> entity.hasReachablePathTo(FarmAccessService.waypoint(entity,position)))
-                .findFirst().orElse(null);
+        return FarmAccessService.entryStation(entity, farmWorkPositions(entity, farm));
     }
 
     /** Farming shares the arrived-work-area model with construction; crop cells are not navigation goals. */
-    private static boolean enterFarmWorkArea(ServerLevel level,SettlementSavedData data,CitizenRecord citizen,
+    private static boolean enterFarmWorkArea(ServerLevel level,SettlementSavedData data,SettlementRecord town,CitizenRecord citizen,
             SettlementCitizenEntity entity,BuildingRecord farm,BlockPos target) {
         if(insideFarmWorkArea(entity,farm)) {
             entity.stopSettlementNavigation();
@@ -10778,11 +10507,15 @@ public final class CitizenWorkService {
         }
         var station=reserveFarmWorkPosition(level,entity,farm,target);
         if(station==null) {
-            deferFarmTarget(level,citizen,target);clear(data,citizen,entity);return false;
+            if (SurfaceCommute.request(level,town,citizen,entity,target)) return false;
+            FarmAccessService.deferEntry(level,citizen,entity,farm);
+            clear(data,citizen,entity);
+            return false;
         }
         String failure=entity.navigateTo(station,WALK_SPEED);
         if("NO_PATH".equals(failure) || "STUCK".equals(failure)) {
-            deferFarmTarget(level,citizen,target);clear(data,citizen,entity);
+            FarmAccessService.deferEntry(level,citizen,entity,farm);
+            clear(data,citizen,entity);
         } else setActivity(data,citizen,entity,CitizenActivity.FARMING,failure);
         return false;
     }
@@ -10792,8 +10525,7 @@ public final class CitizenWorkService {
             BuildingRecord farm, BlockPos target) {
         BlockPos current=entity.navigationFeetPosition();
         if(insideFarmWorkArea(entity,farm) && entity.canStandAtPosition(current))return current;
-        return farmWorkPositions(level,entity,farm,target).stream()
-                .filter(position -> entity.hasReachablePathTo(FarmAccessService.waypoint(entity,position))).findFirst().orElse(null);
+        return findFarmWorkPosition(level,entity,farm,target);
     }
 
     private static boolean insideFarmWorkArea(SettlementCitizenEntity entity,BuildingRecord farm) {
@@ -10810,13 +10542,11 @@ public final class CitizenWorkService {
             return cell!=null && cell.use()!=com.hkin.exiledsettlement.region.ProductionRegion.Use.BOUNDARY
                     && Math.abs(feet.getY()-(cell.ground().getY()+1))<=1;
         }
-        return feet.getX()>farm.minCorner().getX() && feet.getX()<farm.maxCorner().getX()
-                && feet.getZ()>farm.minCorner().getZ() && feet.getZ()<farm.maxCorner().getZ()
+        return farm.workingLand().inside(feet)
                 && feet.getY()>=farm.minCorner().getY() && feet.getY()<=farm.maxCorner().getY()+1;
     }
 
-    private static List<BlockPos> farmWorkPositions(ServerLevel level,SettlementCitizenEntity entity,
-            BuildingRecord farm,BlockPos target) {
+    static List<BlockPos> farmWorkPositions(SettlementCitizenEntity entity,BuildingRecord farm) {
         Set<BlockPos> ground=new HashSet<>(farmGroundPositions(farm));
         if(farm.productionSite()!=null)for(var cell:farm.productionSite().cells()) {
             if(cell.use()!=com.hkin.exiledsettlement.region.ProductionRegion.Use.BOUNDARY)ground.add(cell.ground());
@@ -11041,6 +10771,15 @@ public final class CitizenWorkService {
             return;
         }
         BlockPos approach = WarehouseInventoryService.approachPosition(level, building, entity);
+        if (approach == null && (activity == CitizenActivity.TOOLMAKING || activity == CitizenActivity.SAWING)) {
+            // The short station search can fail across a solid workshop wall. Walk
+            // around to its declared loading entrance before trying the workstation again.
+            BlockPos feet = entity.navigationFeetPosition();
+            approach = BlueprintTemplates.entrancesForBuilding(building).stream()
+                    .map(door -> door.position().relative(door.outward()))
+                    .filter(p -> p.distSqr(feet) > 2 && WarehouseInventoryService.canStand(level, p))
+                    .min(Comparator.comparingDouble(p -> p.distSqr(feet))).orElse(null);
+        }
         if (approach != null) {
             String failure = entity.navigateTo(approach, WALK_SPEED);
             setActivity(data, citizen, entity, movementActivity(activity, failure), failure);
@@ -11105,7 +10844,7 @@ public final class CitizenWorkService {
         return failure.isEmpty() || "TRAFFIC_WAIT".equals(failure) ? intended : CitizenActivity.BLOCKED;
     }
 
-    private static boolean terminalNavigationFailure(String failure) {
+    static boolean terminalNavigationFailure(String failure) {
         return "NO_PATH".equals(failure) || "STUCK".equals(failure);
     }
 
@@ -11113,6 +10852,7 @@ public final class CitizenWorkService {
             SettlementSavedData data, CitizenRecord citizen, SettlementCitizenEntity entity,
             CitizenActivity activity, String failure
     ) {
+        if ("MATERIALS_MISSING".equals(citizen.workFailure()) && !"MATERIALS_MISSING".equals(failure)) MISSING_SITE_MATERIAL.remove(citizen);
         boolean changed = citizen.updateActivity(activity) | citizen.updateWorkFailure(failure);
         entity.setActivity(activity);
         if (changed) data.touch();
@@ -11125,6 +10865,7 @@ public final class CitizenWorkService {
         }
         LOGISTICS_EXITS.remove(entity);
         TREE_HARVESTS.remove(entity);
+        MISSING_SITE_MATERIAL.remove(citizen);
         boolean changed = citizen.clearWork();
         entity.stopSettlementNavigation();
         syncHeldItem(citizen, entity);
@@ -11198,9 +10939,8 @@ public final class CitizenWorkService {
                 BlockPos next = current.relative(direction);
                 if (seen.contains(next) || !level.hasChunkAt(next)) continue;
                 BlockPos standing = animalStandingPosition(level, next, current.getY());
-                if (standing == null) continue;
-                seen.add(standing);
-                open.addLast(standing);
+                // A slope can resolve several horizontal neighbours to the same actual feet position.
+                if (standing != null && seen.add(standing)) open.addLast(standing);
             }
         }
         return open.isEmpty();
@@ -11266,6 +11006,8 @@ public final class CitizenWorkService {
     private static AABB area(BlockPos center, int horizontal, int vertical) {
         return new AABB(center).inflate(horizontal, vertical, horizontal);
     }
+
+    public static int ordinaryShiftTicks() { return (int)(WORK_END_TICK-WORK_START_TICK); }
 
     public static SchedulePhase schedulePhase(long dayTime) {
         long time = Math.floorMod(dayTime, 24000L);

@@ -53,33 +53,51 @@ public final class CarpenterRecipes {
 
     public static Recipe select(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen) {
         for (var entry : RECIPES.entrySet()) {
-            int carried = count(citizen, entry.getKey());
+            int carried = citizen.availableItemCount(entry.getKey());
             if (carried == 0) continue;
             // Recipe choice must stay stable for the whole carried batch. A
             // time-dependent choice caused repeated unload/refetch cycles.
             int start = Math.floorMod(citizen.id().hashCode(), entry.getValue().size());
             for (int offset = 0; offset < entry.getValue().size(); offset++) {
                 Recipe recipe = entry.getValue().get((start + offset) % entry.getValue().size());
-                int output = count(citizen, recipe.output())
+                if (carried < recipe.inputCount()) continue;
+                int output = citizen.availableItemCount(recipe.output())
                         + SettlementInventoryService.countItem(level, settlement, recipe.output());
-                if (carried >= recipe.inputCount() && output < 64
-                        && citizen.inventoryCapacityFor(new ItemStack(recipe.output(), recipe.outputCount()))
-                        >= recipe.outputCount()) return recipe;
+                if (output < 64 && canCraft(citizen, recipe, carried)) return recipe;
             }
         }
         return null;
     }
 
     public static boolean craft(CitizenRecord citizen, Recipe recipe) {
-        if (recipe == null || count(citizen, recipe.input()) < recipe.inputCount()) return false;
-        ItemStack consumed = citizen.extractInventoryItem(s -> s.is(recipe.input()), recipe.inputCount());
-        if (consumed.getCount() != recipe.inputCount()) { citizen.insertIntoInventory(consumed); return false; }
-        ItemStack remainder = citizen.insertIntoInventory(new ItemStack(recipe.output(), recipe.outputCount()));
-        if (!remainder.isEmpty()) { citizen.insertIntoInventory(consumed); return false; }
+        if (recipe == null || !canCraft(citizen, recipe, citizen.availableItemCount(recipe.input()))) return false;
+        int remaining = recipe.inputCount();
+        while (remaining > 0) {
+            remaining -= citizen.extractInventoryItem(stack -> stack.is(recipe.input()), remaining).getCount();
+        }
+        citizen.insertIntoInventory(new ItemStack(recipe.output(), recipe.outputCount()));
         return true;
     }
 
-    private static int count(CitizenRecord citizen, Item item) {
-        return citizen.inventory().stream().filter(s -> s.is(item)).mapToInt(ItemStack::getCount).sum();
+    private static boolean canCraft(CitizenRecord citizen, Recipe recipe, int availableInput) {
+        if (recipe.inputCount() <= 0 || recipe.outputCount() <= 0 || availableInput < recipe.inputCount()) return false;
+        ItemStack output = new ItemStack(recipe.output(), recipe.outputCount());
+        int room = citizen.inventoryCapacityFor(output);
+        if (room >= output.getCount()) return true;
+
+        // Native extraction takes the earliest available stacks. Only those
+        // slots may gain capacity before the result is inserted.
+        int owed = recipe.inputCount();
+        for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE && owed > 0; slot++) {
+            if (citizen.pitReserveSlot(slot)) continue;
+            ItemStack material = citizen.inventoryItem(slot);
+            if (!material.is(recipe.input())) continue;
+            int spend = Math.min(owed, material.getCount());
+            owed -= spend;
+            if (ItemStack.isSameItemSameComponents(material, output)) room += spend;
+            else if (spend == material.getCount()) room += output.getMaxStackSize();
+            if (room >= output.getCount()) return true;
+        }
+        return false;
     }
 }

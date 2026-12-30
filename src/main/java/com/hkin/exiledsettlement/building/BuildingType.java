@@ -41,7 +41,9 @@ public enum BuildingType {
     MINE,
     CHURCH,
     BRICK_KILN,
-    APARTMENT;
+    APARTMENT,
+    CITY_WALL,
+    CITY_GATE;
 
     public String serializedName() {
         return name().toLowerCase(Locale.ROOT);

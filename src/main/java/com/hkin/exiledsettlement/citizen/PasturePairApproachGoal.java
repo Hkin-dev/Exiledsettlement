@@ -48,6 +48,12 @@ public final class PasturePairApproachGoal extends Goal {
         setFlags(EnumSet.of(Flag.MOVE, Flag.LOOK));
     }
 
+    /** A managed second animal follows the instruction through its own fenced navigator. */
+    public static Animal guidedPartner(Animal animal) {
+        for (var goal : ACTIVE.values()) if (goal.second == animal && goal.canUse()) return goal.first;
+        return null;
+    }
+
     static boolean attached(PastureBreedingService.State job) {
         return ACTIVE.containsKey(job);
     }

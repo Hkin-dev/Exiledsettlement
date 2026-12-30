@@ -19,6 +19,10 @@ public final class ProfessionAssignmentService {
     }
 
     public static void refresh(SettlementSavedData data, SettlementRecord settlement) {
+        refresh(data,settlement,Map.of());
+    }
+
+    public static void refresh(SettlementSavedData data, SettlementRecord settlement, Map<UUID,UUID> arrangements) {
         List<CitizenRecord> alive = settlement.citizens().stream()
                 .filter(CitizenRecord::canWork)
                 .sorted(Comparator.comparing(citizen -> citizen.id().toString()))
@@ -67,6 +71,25 @@ public final class ProfessionAssignmentService {
                     || lockedCounts.getOrDefault(kitchen.id(), 0) >= (firing || brewing ? kitchen.workerTarget() : 1)) continue;
             assigned.add(citizen.id());
             lockedCounts.merge(kitchen.id(), 1, Integer::sum);
+        }
+
+        // A plan is applied only to valid, unlocked seats, through the same
+        // assignment service that handles manual changes and batch ownership.
+        for (var citizen:alive) {
+            if (!arrangements.containsKey(citizen.id()) || assigned.contains(citizen.id()))continue;
+            var id=arrangements.get(citizen.id());
+            if (id==null) {
+                changed|=citizen.assignProfession(CitizenProfession.WORKER,null);
+                assigned.add(citizen.id());continue;
+            }
+            var b=settlement.building(id);
+            if(b==null || !b.active() || !b.operational() || b.demolitionQueued()
+                    || lockedCounts.getOrDefault(id,0)>=Math.min(b.workerCapacity(),b.workerTarget()))continue;
+            var role=CitizenProfession.forWorkplace(b.type());
+            if(role==null)continue;
+            changed|=citizen.assignProfession(role,id);
+            assigned.add(citizen.id());
+            lockedCounts.merge(id,1,Integer::sum);
         }
 
         for (CitizenProfession profession : CitizenProfession.values()) {

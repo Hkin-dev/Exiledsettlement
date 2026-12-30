@@ -33,7 +33,7 @@ public final class ApartmentGameTests {
     @GameTest(templateNamespace="exiledsettlement_apartment",template="empty",timeoutTicks=200)
     public static void catalogAndFourRotationsKeepTwentyCompleteBeds(GameTestHelper h) {
         h.assertTrue(BuildingType.APARTMENT.ordinal()==38 && BuildingType.BRICK_KILN.ordinal()==37 && BuildingType.CHURCH.ordinal()==36,"Historical enum ordinals moved");
-        h.assertTrue(SettlementCoreMenu.BUILDING_CATALOG.length==24 && Arrays.stream(SettlementCoreMenu.BUILDING_CATALOG).filter(e->e.type()==BuildingType.APARTMENT).count()==1,"Apartment catalog missing or duplicate");
+        h.assertTrue(Arrays.stream(SettlementCoreMenu.BUILDING_CATALOG).filter(e->e.type()==BuildingType.APARTMENT).count()==1,"Apartment catalog missing or duplicate");
         h.assertTrue(Arrays.stream(SettlementCoreMenu.BUILDING_CHOICES).noneMatch(t->t==BuildingType.STARTER_CAMP),"Hidden historic housing reintroduced");
         for(var facing:Direction.Plane.HORIZONTAL) {
             var f=fixture(h,facing);

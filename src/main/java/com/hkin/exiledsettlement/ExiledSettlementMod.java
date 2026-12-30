@@ -46,9 +46,17 @@ public final class ExiledSettlementMod {
         modContainer.registerConfig(net.neoforged.fml.config.ModConfig.Type.CLIENT,
                 com.hkin.exiledsettlement.client.SeasonClientConfig.SPEC);
         ModBlocks.BLOCKS.register(modEventBus);
+        com.hkin.exiledsettlement.settlement.ConstructionJournal.register(modEventBus);
+        com.hkin.exiledsettlement.blueprint.FabricatedParts.register(modEventBus);
         ModItems.ITEMS.register(modEventBus);
         ModMenus.MENUS.register(modEventBus);
         ModEntities.ENTITY_TYPES.register(modEventBus);
+        modContainer.registerConfig(net.neoforged.fml.config.ModConfig.Type.SERVER,
+                com.hkin.exiledsettlement.settlement.AutonomyConfig.SPEC, "exiledsettlement-autonomy-server.toml");
+        modEventBus.addListener(com.hkin.exiledsettlement.settlement.AutonomyTickets::register);
+        NeoForge.EVENT_BUS.addListener(com.hkin.exiledsettlement.settlement.NaturalSettlements::loaded);
+        NeoForge.EVENT_BUS.addListener(com.hkin.exiledsettlement.settlement.NaturalSettlements::playerPlaced);
+        NeoForge.EVENT_BUS.addListener(com.hkin.exiledsettlement.settlement.NaturalSettlements::piston);
         modEventBus.addListener(this::addCreativeItems);
         modEventBus.addListener(this::registerGameTests);
         modEventBus.addListener(this::registerEntityAttributes);
@@ -78,6 +86,7 @@ public final class ExiledSettlementMod {
         NeoForge.EVENT_BUS.addListener(net.neoforged.bus.api.EventPriority.LOWEST,events::onMobDestroy);
         NeoForge.EVENT_BUS.addListener(net.neoforged.bus.api.EventPriority.LOWEST,events::onMobGrief);
         NeoForge.EVENT_BUS.addListener(net.neoforged.bus.api.EventPriority.LOWEST,events::onRecoveryFallingBlock);
+        NeoForge.EVENT_BUS.addListener(events::onTreeGrowth);
         NeoForge.EVENT_BUS.addListener(events::onCitizenDeath);
         NeoForge.EVENT_BUS.addListener(events::onCitizenConversion);
         NeoForge.EVENT_BUS.addListener(events::onCitizenBreeding);
@@ -131,6 +140,13 @@ public final class ExiledSettlementMod {
     }
 
     private void registerGameTests(RegisterGameTestsEvent event) {
+        // Focused performance tests register themselves; keep unrelated suites out.
+        if ("performance0181".equals(System.getProperty("exiledsettlement.testSuite"))) return;
+        if ("arrivals023".equals(System.getProperty("exiledsettlement.testSuite"))) return;
+        if ("perf026".equals(System.getProperty("exiledsettlement.testSuite"))) return;
+        if ("recovery026".equals(System.getProperty("exiledsettlement.testSuite"))) {event.register(com.hkin.exiledsettlement.gametest.MobRecoveryGameTests.class);return;}
+        if ("capacity025".equals(System.getProperty("exiledsettlement.testSuite"))) return;
+        if ("highpop024".equals(System.getProperty("exiledsettlement.testSuite"))) return;
         if ("layered_mine".equals(System.getProperty("exiledsettlement.testSuite"))) {
             event.register(com.hkin.exiledsettlement.gametest.LayeredMineGameTests.class); return;
         }

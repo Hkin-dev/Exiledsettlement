@@ -15,7 +15,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 
 /** Local browser, independent of external projection mods and their placement state. */
-public final class SchematicImportScreen extends Screen {
+public final class SchematicImportScreen extends SettlementPanel {
     private final Screen parent;
     private final BlockPos core;
     private final int radius;
@@ -31,7 +31,7 @@ public final class SchematicImportScreen extends Screen {
     private int request;
     private static final BuildingType[] TYPES = java.util.stream.Stream.concat(
             java.util.stream.Stream.of(BuildingType.BENCH), Arrays.stream(BuildingType.values())
-                    .filter(t -> t != BuildingType.BENCH && t != BuildingType.WAGON && t != BuildingType.STARTER_CAMP))
+                    .filter(t -> !com.hkin.exiledsettlement.fortification.FortificationService.type(t) && t != BuildingType.BENCH && t != BuildingType.WAGON && t != BuildingType.STARTER_CAMP))
             .toArray(BuildingType[]::new);
 
     public SchematicImportScreen(Screen parent, BlockPos core, int radius) {
@@ -40,8 +40,8 @@ public final class SchematicImportScreen extends Screen {
         browse(directory);
     }
     private static Component t(String key, Object... args) { return Component.translatable("gui.exiledsettlement.schematic." + key, args); }
-    private int left() { return width / 2 - 170; }
-    private int top() { return Math.max(4, height / 2 - 115); }
+    private int left() { return viewWidth() / 2 - 170; }
+    private int top() { return Math.max(4, viewHeight() / 2 - 115); }
     private void button(Component label, int x, int y, int width, Runnable action) {
         addRenderableWidget(Button.builder(label, b -> action.run()).bounds(left() + x, top() + y, width, 20).build());
     }
@@ -134,18 +134,19 @@ public final class SchematicImportScreen extends Screen {
             ClientPlacementController.beginSchematic(draft, core, radius);
         } catch (RuntimeException error) { status = t("failed", error.getMessage()); }
     }
-    @Override public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
-        renderBackground(graphics, mouseX, mouseY, delta); super.render(graphics, mouseX, mouseY, delta);
+    @Override protected void renderPanel(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
         int x = left(), y = top();
+        SettlementStyle.frame(graphics,x-10,y-8,360,251,24);
+        drawWidgets(graphics, mouseX, mouseY, delta);
         graphics.drawString(font, title, x, y, 0xffffff);
         if (document != null) {
-            graphics.drawString(font, t("size", document.width(), document.height(), document.depth(), document.count()), x, y + 20, 0xcccccc);
-            graphics.drawString(font, t("entry"), x, y + 84, 0xcccccc);
+            graphics.drawString(font, t("size", document.width(), document.height(), document.depth(), document.count()), x, y + 20, SettlementStyle.SUB,false);
+            graphics.drawString(font, t("entry"), x, y + 84, SettlementStyle.SUB,false);
             for (int i = 0; i < 4 && materialPage * 4 + i < materials.size(); i++)
-                graphics.drawString(font, font.plainSubstrByWidth(materials.get(materialPage * 4 + i), 230), x, y + 125 + i * 12, 0xeeeeaa);
+                graphics.drawString(font, font.plainSubstrByWidth(materials.get(materialPage * 4 + i), 230), x, y + 125 + i * 12, SettlementStyle.INK,false);
         }
-        graphics.drawWordWrap(font, status, x, y + 207, 340, 0xdddddd);
+        graphics.drawWordWrap(font, status, x, y + 207, 340, SettlementStyle.SUB);
     }
     @Override public boolean isPauseScreen() { return false; }
-    @Override public void onClose() { request++; if (reading != null) reading.cancel(false); minecraft.setScreen(parent); }
+    @Override public void onClose() { request++; if (reading != null) reading.cancel(false); minecraft.popGuiLayer(); }
 }

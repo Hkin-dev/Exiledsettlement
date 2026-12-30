@@ -9,6 +9,7 @@
     "WalkNodeEvaluatorMixin",
     "ConstructionPlanningLevelMixin",
     "ServerSeasonWeatherMixin",
+    "PastureMovementMixin",
     "PastureLeashNavigationMixin"
   ],
   "client": [

@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_composter_20261127",
+  "building_type": "woodshed",
+  "source_interior_facing": "north",
+  "size": [
+    2,
+    2,
+    3
+  ],
+  "anchor": [
+    1,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        1,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        1,
+        0,
+        1
+      ],
+      "block": "minecraft:podzol",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        1
+      ],
+      "block": "minecraft:composter",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        1,
+        1
+      ],
+      "block": "minecraft:moss_carpet",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        2
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        1,
+        1,
+        2
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    }
+  ]
+}

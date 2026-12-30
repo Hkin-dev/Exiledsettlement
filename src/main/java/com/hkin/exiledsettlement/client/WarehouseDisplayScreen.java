@@ -18,6 +18,21 @@ public final class WarehouseDisplayScreen extends AbstractContainerScreen<Wareho
         g.blit(TEXTURE,leftPos,topPos,0,0,imageWidth,menu.rows()*18+17);
         g.blit(TEXTURE,leftPos,topPos+menu.rows()*18+17,0,126,imageWidth,96);
     }
+    @Override
+    protected void slotClicked(net.minecraft.world.inventory.Slot slot, int index, int button,
+                               net.minecraft.world.inventory.ClickType action) {
+        if (index >= 0 && index < menu.displaySlots()) {
+            if (action == net.minecraft.world.inventory.ClickType.PICKUP
+                    || action == net.minecraft.world.inventory.ClickType.QUICK_MOVE
+                    || action == net.minecraft.world.inventory.ClickType.THROW)
+                net.neoforged.neoforge.network.PacketDistributor.sendToServer(
+                        new com.hkin.exiledsettlement.network.WarehouseClickPayload(
+                                menu.containerId, menu.displayRevision(), index, button, action));
+            return;
+        }
+        super.slotClicked(slot, index, button, action);
+    }
+
     private Component categoryTitle() {
         var label=Component.empty();
         for(var category:menu.displayedCategories()) {

@@ -29,7 +29,9 @@ public enum CitizenWorkState {
     TO_MINE,
     TO_MINE_STORAGE,
     TO_PASTURE_SUPPLY,
-    TO_PASTURE_FEED;
+    TO_PASTURE_FEED,
+    TO_SMELTER,
+    TO_GATHER;
 
     public String serializedName() {
         return name().toLowerCase(Locale.ROOT);

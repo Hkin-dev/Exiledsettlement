@@ -1,9 +1,13 @@
 package com.hkin.exiledsettlement.building;
 
 import com.hkin.exiledsettlement.registry.ModItems;
+import com.hkin.exiledsettlement.citizen.CitizenProjectionService;
+import com.hkin.exiledsettlement.settlement.TownLedger;
+import com.hkin.exiledsettlement.settlement.SettlementSavedData;
 import com.hkin.exiledsettlement.blueprint.BlueprintTemplates;
 import com.hkin.exiledsettlement.blueprint.BlueprintEntrance;
 import com.hkin.exiledsettlement.citizen.CitizenNavigationReservationService;
+import com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget;
 import com.hkin.exiledsettlement.citizen.SettlementCitizenEntity;
 import com.hkin.exiledsettlement.citizen.CitizenInteractionRange;
 import net.minecraft.core.BlockPos;
@@ -42,7 +46,52 @@ public final class WarehouseInventoryService {
     }
 
     public static WarehouseStock stock(ServerLevel level, BuildingRecord building) {
-        var stock=building.warehouseStock().bind(level);stock.importBoxes(level,building);stock.attachLedger(level,building);return stock;
+        var stock = building.warehouseStock().bind(level);
+        stock.attachLedger(level, building);
+        return stock;
+    }
+
+    /** Merge a delivery only in the scheduled reception phase. No capacity,
+     * work, menu or price query is allowed to move goods. A full receiver
+     * leaves the remainder in its original container, with its components. */
+    public static void receiveDeliveries(ServerLevel level,
+                                         com.hkin.exiledsettlement.settlement.SettlementRecord town) {
+        if (!town.active()) return;
+        for (var building : town.buildings()) {
+            if (!WarehouseStock.applies(building)) continue;
+            if (building.type().isStorage()) {
+                if (!PublicStores.eligible(level, town, building)) continue;
+            } else {
+                // Homes and mine depots accept only their own deliveries.
+                // They never contribute to a construction quote.
+                if (!building.active() || !building.operational() || building.demolitionQueued()
+                        || !level.hasChunkAt(building.position())
+                        || town.community().danger(building.position())) continue;
+            }
+            for (var at : physicalContainers(level, building)) {
+                if (town.community().danger(at.position())) continue;
+                var box = at.container();
+                if (box.isEmpty()) continue;
+                var receiver = stock(level, building);
+                for (int slot=0; slot<box.getContainerSize() && receiver.room()>0; slot++) {
+                    var delivered = box.getItem(slot);
+                    if (delivered.isEmpty()) continue;
+                    var remainder = receiver.insert(delivered);
+                    if (remainder.getCount() == delivered.getCount()) continue;
+                    box.setItem(slot, remainder);
+                    box.setChanged();
+                }
+            }
+        }
+    }
+
+    /** A room boundary is not an inventory owner. Processing slots,
+     * fuel, hoppers and brewing stands must remain bound to their block
+     * entity. Use the same definition for import, discovery and opening. */
+    public static boolean storageBox(BlockEntity entity) {
+        return entity instanceof net.minecraft.world.level.block.entity.ChestBlockEntity
+                || entity instanceof net.minecraft.world.level.block.entity.BarrelBlockEntity
+                || entity instanceof net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
     }
 
     public static List<ContainerAt> physicalContainers(ServerLevel level, BuildingRecord warehouse) {
@@ -53,9 +102,8 @@ public final class WarehouseInventoryService {
                     var chunk=level.getChunkSource().getChunkNow(x,z);if(chunk==null)continue;
                     for(var entry:chunk.getBlockEntities().entrySet()) {
                         var p=entry.getKey();
-                        if(insideStructure(warehouse,p) && p.getY()>=warehouse.minCorner().getY() && p.getY()<=warehouse.maxCorner().getY()
-                                && entry.getValue() instanceof Container box
-                                && !registeredPublicContainer(level,warehouse,p))containers.add(new ContainerAt(p,box));
+                        if (storageBox(entry.getValue()) && entry.getValue() instanceof Container box
+                                && homeStorage(level,warehouse,p)) containers.add(new ContainerAt(p,box));
                     }
                 }
             return containers;
@@ -65,11 +113,32 @@ public final class WarehouseInventoryService {
                 continue;
             }
             BlockEntity blockEntity = level.getBlockEntity(position);
-            if (blockEntity instanceof Container container) {
+            if (blockEntity instanceof Container container
+                    && (!(WarehouseStock.applies(warehouse) || warehouse.type().isStorage()) || storageBox(blockEntity))) {
                 containers.add(new ContainerAt(position, container));
             }
         }
         return containers;
+    }
+
+    /** Navigation can search around a point building. Ownership cannot:
+     * an old single-position home owns just its own cell. Public and
+     * workplace service containers keep their explicit assignments. */
+    static boolean homeStorage(ServerLevel level, BuildingRecord home, BlockPos position) {
+        if (!inHome(home, position)) return false;
+        var town = SettlementSavedData.get(level).findContaining(home.position()).orElse(null);
+        if (town == null) return true;
+        for (var other : town.buildings()) {
+            if (!other.active() || other.id().equals(home.id())) continue;
+            if (other.type().isHouse() ? inHome(other, position)
+                    : other.servicePositions().contains(position)) return false;
+        }
+        return true;
+    }
+
+    private static boolean inHome(BuildingRecord home, BlockPos position) {
+        return home.type().isHouse() && home.containsColumn(position)
+                && position.getY() >= home.minCorner().getY() && position.getY() <= home.maxCorner().getY();
     }
 
     /** A barrel explicitly registered as public storage is not adopted by the surrounding home. */
@@ -234,9 +303,11 @@ public final class WarehouseInventoryService {
     public static ItemStack insert(ServerLevel level, BuildingRecord warehouse, ItemStack offered) {
         if(WarehouseStock.applies(warehouse))return offered.isEmpty() || !warehouse.operational()?offered.copy():stock(level,warehouse).insert(offered);
         if (offered.isEmpty() || !warehouse.operational() || !warehouse.accepts(offered)) return offered.copy();
-        ItemStack remaining = offered.copy();
-        List<ContainerAt> containers = loadedContainers(level, warehouse);
+        return insertBoxes(loadedContainers(level,warehouse),offered);
+    }
 
+    public static ItemStack insertBoxes(List<ContainerAt> containers,ItemStack offered) {
+        ItemStack remaining = offered.copy();
         for (ContainerAt containerAt : containers) {
             Container container = containerAt.container();
             for (int slot = 0; slot < container.getContainerSize() && !remaining.isEmpty(); slot++) {
@@ -343,7 +414,7 @@ public final class WarehouseInventoryService {
     ) {
         if (limit <= 0) return ItemStack.EMPTY;
         ItemStack extracted = ItemStack.EMPTY;
-        for (ContainerAt containerAt : interactableContainers(level, building, entity)) {
+        transfer: for (ContainerAt containerAt : interactableContainers(level, building, entity)) {
             Container container = containerAt.container();
             for (int slot = 0; slot < container.getContainerSize(); slot++) {
                 ItemStack stack = container.getItem(slot);
@@ -353,11 +424,21 @@ public final class WarehouseInventoryService {
                 if (allowed <= 0) continue;
                 if (extracted.isEmpty()) extracted = stack.copyWithCount(0);
                 int moved = Math.min(allowed - extracted.getCount(), stack.getCount());
-                if (moved <= 0) return extracted;
+                if (moved <= 0) break transfer;
                 stack.shrink(moved);
                 extracted.grow(moved);
                 container.setChanged();
-                if (extracted.getCount() >= limit) return extracted;
+                if (extracted.getCount() >= limit) break transfer;
+            }
+        }
+        if (!extracted.isEmpty() && entity instanceof SettlementCitizenEntity resident
+                && SettlementInventoryService.operationalStorage(building)) {
+            var owner=CitizenProjectionService.settlementId(resident);
+            var id=CitizenProjectionService.citizenId(resident);
+            if (owner!=null && id!=null) {
+                var town=SettlementSavedData.get(level).findById(owner).orElse(null);
+                if (town!=null && town.building(building.id())==building)
+                    town.ledger().record(TownLedger.Flow.WITHDRAW,id,building.id(),extracted.getItem(),extracted.getCount());
             }
         }
         return extracted;
@@ -502,6 +583,18 @@ public final class WarehouseInventoryService {
     @Nullable
     private static BlockPos reserveInteractionPosition(ServerLevel level, BuildingRecord warehouse,
             SettlementCitizenEntity entity, Predicate<ContainerAt> containerFilter) {
+        if(com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget.hasActiveScope(entity))
+            return reserveInteractionPositionSlice(level,warehouse,entity,containerFilter);
+        try(var scope=com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget.begin(entity,warehouse.id())){
+            return reserveInteractionPositionSlice(level,warehouse,entity,containerFilter);
+        }catch(com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget.Deferred waiting){
+            return null;
+        }
+    }
+
+    @Nullable
+    private static BlockPos reserveInteractionPositionSlice(ServerLevel level, BuildingRecord warehouse,
+            SettlementCitizenEntity entity, Predicate<ContainerAt> containerFilter) {
         if(CampStorageAccess.applies(warehouse))return CampStorageAccess.destination(level,warehouse,entity);
         if(requiresStorageInterior(warehouse)) {
             if(canInteract(level,warehouse,entity))return entity.navigationFeetPosition();
@@ -516,6 +609,37 @@ public final class WarehouseInventoryService {
         return candidates.stream().distinct().filter(position -> canStand(level, position))
                 .sorted(java.util.Comparator.comparingDouble(position -> position.distSqr(entity.blockPosition())))
                 .limit(3).filter(entity::hasReachablePathTo).findFirst().orElse(null);
+    }
+
+    /** Called when the sawyer's actual eye position cannot yet see a workplace loading point. */
+    @Nullable
+    public static BlockPos sawmillWorkPosition(ServerLevel level, BuildingRecord mill,
+            SettlementCitizenEntity entity, Set<BlockPos> failed) {
+        List<BlockPos> stations = new ArrayList<>();
+        for (BlueprintEntrance entrance : entrancesForApproach(level, mill)) {
+            for (int depth = 1; depth <= 3; depth++) {
+                BlockPos front = entrance.position().relative(entrance.outward(), depth);
+                for (int side = -4; side <= 4; side++) {
+                    BlockPos station = front.relative(entrance.outward().getClockWise(), side);
+                    if (canStand(level, station) && CitizenInteractionRange.visibleAt(level, entity, station, entrance.position())) {
+                        stations.add(station);
+                    }
+                }
+            }
+        }
+        for (ContainerAt container : loadedContainers(level, mill)) {
+            stations.addAll(accessibleStandingPositions(level, mill, container.position(), entity));
+        }
+        // A path can end off-center against a shutter. Retarget if the worker is
+        // already beside its endpoint but still cannot interact from there.
+        var candidates = stations.stream().distinct().filter(p -> !failed.contains(p))
+                .filter(p -> entity.distanceToSqr(p.getX() + .5, p.getY(), p.getZ() + .5) > .81)
+                .sorted(java.util.Comparator.comparingDouble(p -> p.distSqr(entity.blockPosition()))).toList();
+        try (var scope = ConstructionPlanningBudget.begin(entity, mill.id())) {
+            return entity.findReachableStation(candidates);
+        } catch (ConstructionPlanningBudget.Deferred waiting) {
+            return null;
+        }
     }
 
     @Nullable
@@ -547,7 +671,7 @@ public final class WarehouseInventoryService {
     }
 
     private static List<BlueprintEntrance> entrancesForApproach(ServerLevel level, BuildingRecord building) {
-        if (!BlueprintTemplates.supports(building.type())) return List.of();
+        if (!BlueprintTemplates.hasTemplate(building)) return List.of();
         var template = BlueprintTemplates.createForBuilding(building);
         if (!template.entrances().isEmpty()) return template.entrances();
         List<BlueprintEntrance> entrances = new ArrayList<>();
@@ -582,6 +706,17 @@ public final class WarehouseInventoryService {
             ServerLevel level, BuildingRecord warehouse, SettlementCitizenEntity entity
     ) {
         if(CampStorageAccess.applies(warehouse))return CampStorageAccess.waiting(level,warehouse,entity);
+        if(com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget.hasActiveScope(entity))return waitingPositionSlice(level,warehouse,entity);
+        try(var scope=com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget.begin(entity,warehouse.id())){
+            return waitingPositionSlice(level,warehouse,entity);
+        }catch(com.hkin.exiledsettlement.citizen.ConstructionPlanningBudget.Deferred waiting){
+            // The caller retains the job and cargo while the pure station query
+            // continues. A spent CPU slice is not a failed inventory access.
+            return null;
+        }
+    }
+    @Nullable
+    private static BlockPos waitingPositionSlice(ServerLevel level,BuildingRecord warehouse,SettlementCitizenEntity entity){
         long gameTime = level.getGameTime();
         List<BlockPos> candidates = entrancesForApproach(level, warehouse).stream()
                 .flatMap(entrance -> java.util.stream.IntStream.rangeClosed(2, 6).boxed()
@@ -618,7 +753,7 @@ public final class WarehouseInventoryService {
     }
 
     /** A camp's bulk inventory is accessed at its barrel, not inside a nonexistent warehouse room. */
-    private static boolean requiresStorageInterior(BuildingRecord building) {
+    public static boolean requiresStorageInterior(BuildingRecord building) {
         return WarehouseStock.applies(building) && building.type()!=BuildingType.WAGON;
     }
 
@@ -626,12 +761,7 @@ public final class WarehouseInventoryService {
         if (!warehouse.active() || !warehouse.operational() && !(WarehouseStock.applies(warehouse) && warehouse.demolitionQueued())) return List.of();
         if(requiresStorageInterior(warehouse)) {
             var p=entity.blockPosition();
-            boolean inside=(warehouse.type()!=BuildingType.MINE || com.hkin.exiledsettlement.blueprint.MineBlueprint.insideStorage(warehouse.position(),warehouse.facing(),entity.blockPosition()))
-                    && p.getX()>warehouse.minCorner().getX() && p.getX()<warehouse.maxCorner().getX()
-                    && p.getZ()>warehouse.minCorner().getZ() && p.getZ()<warehouse.maxCorner().getZ()
-                    && entity.getY()>=warehouse.minCorner().getY() && entity.getY()<warehouse.maxCorner().getY()
-                    && level.hasChunkAt(p) && !(level.getBlockState(p).getBlock() instanceof DoorBlock)
-                    && !(level.getBlockState(p).getBlock() instanceof FenceGateBlock) && level.noCollision(entity);
+            boolean inside=insideCounter(level,warehouse,p) && level.noCollision(entity);
             return inside?loadedContainers(level,warehouse):List.of();
         }
         List<ContainerAt> containers = loadedContainers(level, warehouse);
@@ -762,6 +892,20 @@ public final class WarehouseInventoryService {
                 && position.getZ() <= building.maxCorner().getZ();
     }
 
+    /** A sealed home or a storage facade is not a place to take a meal.
+     * The same horizontal, vertical and doorway rules apply to the
+     * planned stop and the actor when an item actually changes hands. */
+    private static boolean insideCounter(ServerLevel level,BuildingRecord room,BlockPos p) {
+        if(p.getX()<=room.minCorner().getX() || p.getX()>=room.maxCorner().getX()
+                || p.getZ()<=room.minCorner().getZ() || p.getZ()>=room.maxCorner().getZ()
+                || p.getY()<room.minCorner().getY() || p.getY()>=room.maxCorner().getY()
+                || !level.hasChunkAt(p))return false;
+        var state=level.getBlockState(p);
+        return !(state.getBlock() instanceof DoorBlock) && !(state.getBlock() instanceof FenceGateBlock)
+                && (room.type()!=BuildingType.MINE || com.hkin.exiledsettlement.blueprint.MineBlueprint
+                .insideStorage(room.position(),room.facing(),p));
+    }
+
     public static List<BlockPos> interiorPositions(ServerLevel level,BuildingRecord b) {
         if(b.type()==BuildingType.MINE)return com.hkin.exiledsettlement.blueprint.MineBlueprint.storageStations(b.position(),b.facing()).stream()
                 .filter(p->level.hasChunkAt(p) && canStand(level,p)).toList();
@@ -769,7 +913,7 @@ public final class WarehouseInventoryService {
         for(int y=b.minCorner().getY();y<b.maxCorner().getY();y++)
             for(int x=b.minCorner().getX()+1;x<b.maxCorner().getX();x++)
                 for(int z=b.minCorner().getZ()+1;z<b.maxCorner().getZ();z++) {
-                    var p=new BlockPos(x,y,z);if(level.hasChunkAt(p) && canStand(level,p))result.add(p);
+                    var p=new BlockPos(x,y,z);if(insideCounter(level,b,p) && canStand(level,p))result.add(p);
                 }
         return result;
     }

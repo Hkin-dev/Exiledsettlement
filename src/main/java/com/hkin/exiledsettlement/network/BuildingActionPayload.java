@@ -41,6 +41,7 @@ public record BuildingActionPayload(
         SET_WORKER_TARGET,
         SET_WORKSITE_MODE,
         TOGGLE_GROUND,
-        SET_BREW_STOCK_TARGET
+        SET_BREW_STOCK_TARGET,
+        INSPECT_FORTIFICATION
     }
 }

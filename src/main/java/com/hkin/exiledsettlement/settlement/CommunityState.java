@@ -7,6 +7,10 @@ import java.util.*;
 /** Bounded per-settlement record, independent of loaded entity UUIDs. */
 public final class CommunityState {
     public String policy = "normal";
+    public boolean emergencySupply(){return "emergency".equals(policy);}
+    /** A town cannot commission work its residents are forbidden to start.
+     * Existing orders, their owners and already paid goods stay intact. */
+    public boolean constructionPaused(){return evacuation || emergencySupply();}
     public int rulesVersion = 2;
     public int seasonLength = CommunityContent.seasonDays;
     public long calendarOffsetDays;

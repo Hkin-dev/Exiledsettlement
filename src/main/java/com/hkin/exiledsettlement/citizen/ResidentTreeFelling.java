@@ -21,7 +21,7 @@ public final class ResidentTreeFelling {
     private ResidentTreeFelling() {}
     private static final int LIMIT=4096;
     public static boolean vegetation(BlockState state) {
-        return state.is(BlockTags.LOGS) || leaf(state) || state.is(Blocks.MANGROVE_ROOTS) || state.is(Blocks.MUDDY_MANGROVE_ROOTS);
+        return TreeSurvey.candidate(state);
     }
     private static boolean wood(BlockState s){return vegetation(s) && !leaf(s);}
     private static boolean leaf(BlockState s){return s.is(BlockTags.LEAVES) && (!s.hasProperty(LeavesBlock.PERSISTENT) || !s.getValue(LeavesBlock.PERSISTENT));}
@@ -41,15 +41,58 @@ public final class ResidentTreeFelling {
         var citizen=settlement.citizen(CitizenProjectionService.citizenId(worker));
         if(citizen==null)return null;
         var survey=TreeSurvey.fresh(level,at);
+        Map<BlockPos,BlockState> selected=survey.parts();
+        var job=citizen.workState()==CitizenWorkState.TO_FOREST ? null : WorkTaskService.task(settlement,citizen);
+        var order=job==null?null:settlement.blueprint(job.mother());
+        boolean unattended=settlement.natural() && order!=null && order.primaryMaterials();
+        boolean direct=order!=null && order.id().equals(job.child())
+                && citizen.workState()==CitizenWorkState.TO_BLUEPRINT && at.equals(citizen.targetPosition())
+                && WorkTaskService.building(settlement,order);
+        boolean buildingCut=direct && order.hasClearanceTarget(at);
+        // A tree blocking a scheduled soil excavation is resolved before
+        // the soil itself. It receives only the same narrow site context.
+        boolean beforeSoil=direct && survey.tree() && at.equals(survey.root())
+                && order.hasClearanceTarget(at.below()) && settlement.autonomous();
+        boolean naturalStem=survey.tree() && (unattended || buildingCut)
+                && AutonomyWoodland.naturalAtSite(level,settlement,buildingCut || beforeSoil ? order : null,survey);
+        if(unattended) {
+            var state=level.getBlockState(at);
+            if (AutonomyWoodland.trimmable(survey,state) && !order.cancellationQueued()
+                    && BlueprintTemplates.create(order).placementAt(at)!=null) {
+                // Only the intersecting leaf goes through the normal protected
+                // clearance transaction. No neighbouring trunk is a drop source.
+                selected=Map.of(at.immutable(),state);
+            } else if (survey.tree() ? !naturalStem
+                    : survey.kind()==TreeSurvey.Kind.ORDINARY && !leaf(state)) {
+                return failed("PROTECTED_AREA");
+            }
+        }
         if(survey.kind()==TreeSurvey.Kind.ORDINARY)return null;
-        if(!survey.tree())return failed(survey.reason());
-        var parts=new ArrayList<BlockPos>(survey.parts().keySet());
-        var before=parts.stream().map(survey.parts()::get).toList();
+        if(selected.isEmpty())return failed(survey.reason());
+        // Tree identity is needed for protection; it does not make every part
+        // of the living tree a removal target. A direct building clearance may
+        // reuse posts already in place. Never apply this to a road, an access
+        // cut, a forestry task or a neighbouring blueprint.
+        var parts=new ArrayList<>(selected.keySet());
+        var retained=new LinkedHashMap<BlockPos,BlockState>();
+        if (buildingCut && naturalStem) {
+            var template=BlueprintTemplates.create(order);
+            for (var it=parts.iterator();it.hasNext();) {
+                var pos=it.next();
+                if (pos.equals(at) || !wood(selected.get(pos))
+                        || !BlueprintService.retainsStandingLog(level,settlement,order,template,pos)) continue;
+                if (!permittedAtLocation(level,settlement,citizen,pos)) return failed("PROTECTED_AREA");
+                retained.put(pos,selected.get(pos));
+                it.remove();
+            }
+        }
+        var before=parts.stream().map(selected::get).toList();
         // Complete preflight before any mutation, then stage without physics/drop side effects.
         for(int i=0;i<parts.size();i++) {var p=parts.get(i);var state=before.get(i);
             if(!allowed.test(p) || !permitted(level,settlement,citizen,p) || state.getDestroySpeed(level,p)<0
                     || !CommonHooks.canEntityDestroy(level,p,worker))return failed("PROTECTED_AREA");
         }
+        if (retainedChanged(level,retained)) return failed("CONSTRUCTION_TARGET_CHANGED");
         int flags=Block.UPDATE_CLIENTS|Block.UPDATE_KNOWN_SHAPE|Block.UPDATE_SUPPRESS_DROPS;
         var snapshots=parts.stream().map(p->BlockSnapshot.create(level.dimension(),level,p,flags)).toList();
         var drops=new ArrayList<ItemStack>();
@@ -62,18 +105,52 @@ public final class ResidentTreeFelling {
                 return failed("PROTECTED_AREA");
             }
         }
-        TreeSurvey.invalidate(level);
+        if (retainedChanged(level,retained)) {
+            for(int j=snapshots.size()-1;j>=0;j--) snapshots.get(j).restore(flags);
+            return failed("CONSTRUCTION_TARGET_CHANGED");
+        }
+        TreeSurvey.terrainChanged(level);
         for(int i=0;i<parts.size();i++)level.updateNeighborsAt(parts.get(i),before.get(i).getBlock());
         return new SiteClearance.Result(List.copyOf(drops),List.copyOf(parts),"");
+    }
+    private static boolean retainedChanged(ServerLevel level,Map<BlockPos,BlockState> posts) {
+        for (var post:posts.entrySet())
+            if (!level.hasChunkAt(post.getKey()) || !level.getBlockState(post.getKey()).equals(post.getValue())) return true;
+        return false;
     }
     /** Permission preview for automatic road preparation. External events run only during execution. */
     public static boolean plannable(ServerLevel level,SettlementRecord s,BlockPos at) {
         if(!level.hasChunkAt(at) || !TreeSurvey.candidate(level.getBlockState(at)))return false;
-        var tree=TreeSurvey.inspect(level,at);
-        return tree.tree() && tree.parts().entrySet().stream().allMatch(e->permitted(level,s,null,e.getKey())
-                && e.getValue().getDestroySpeed(level,e.getKey())>=0 && e.getValue().getFluidState().isEmpty());
+        return plannable(level,s,TreeSurvey.inspect(level,at));
     }
-    static boolean permitted(ServerLevel level,SettlementRecord settlement,CitizenRecord citizen,BlockPos p) {
+    public static boolean plannable(ServerLevel level, SettlementRecord s, TreeSurvey.Result tree) {
+        return tree.tree() && plannable(level,s,tree.parts());
+    }
+    public static boolean plannableLeaf(ServerLevel level, SettlementRecord s, BlockPos at, TreeSurvey.Result tree) {
+        if (!s.natural() || !level.hasChunkAt(at)) return false;
+        var state=level.getBlockState(at);
+        return AutonomyWoodland.trimmable(tree,state) && plannable(level,s,Map.of(at.immutable(),state));
+    }
+    private static boolean plannable(ServerLevel level, SettlementRecord s, Map<BlockPos,BlockState> parts) {
+        for (var part : parts.entrySet()) {
+            var pos = part.getKey();
+            var state = part.getValue();
+            if (!permittedAtLocation(level,s,null,pos) || state.getDestroySpeed(level,pos) < 0
+                    || !state.getFluidState().isEmpty()) return false;
+        }
+        // Road planning is a synchronous, read-only preview. Resolve each current blueprint
+        // once for the entire tree. Felling still rechecks the live permissions and events.
+        for (var blueprint : s.formalBlueprints()) {
+            if (blueprint.cancellationQueued()) continue;
+            var template = BlueprintTemplates.create(blueprint);
+            for (var pos : parts.keySet()) {
+                if (protectsStructure(template.placementAt(pos))
+                        || FoundationFootprint.standingSupport(level,s,blueprint,template,pos)) return false;
+            }
+        }
+        return true;
+    }
+    private static boolean permittedAtLocation(ServerLevel level,SettlementRecord settlement,CitizenRecord citizen,BlockPos p) {
         var site=BuildingWorkPolicy.assigned(settlement,citizen);
         if(!settlement.contains(p) || settlement.community().danger(p) || BuildingWorkPolicy.automaticForbidden(settlement,site,p)
                 || BuildingWorkPolicy.suppressed(settlement,site,p) || level.getBlockEntity(p)!=null)return false;
@@ -82,10 +159,19 @@ public final class ResidentTreeFelling {
                 if(citizen==null || citizen.workState()!=CitizenWorkState.TO_FOREST || !b.id().equals(citizen.targetBuildingId()))return false;
             } else if(b.contains(p))return false;
         }
+        return true;
+    }
+    private static boolean protectsStructure(BlueprintPlacement goal) {
+        return goal != null && goal.mode().isFinalStructure() && !goal.state().isAir();
+    }
+    static boolean permitted(ServerLevel level,SettlementRecord settlement,CitizenRecord citizen,BlockPos p) {
+        if (!permittedAtLocation(level,settlement,citizen,p)) return false;
         var task=citizen==null?null:WorkTaskService.task(settlement,citizen);
         for(var b:settlement.formalBlueprints())if(!b.cancellationQueued()) {
-            var goal=BlueprintTemplates.create(b).placementAt(p);
-            if(goal!=null && goal.mode().isFinalStructure() && !goal.state().isAir()
+            var template=BlueprintTemplates.create(b);
+            var goal=template.placementAt(p);
+            if(FoundationFootprint.standingSupport(level,settlement,b,template,p))return false;
+            if(protectsStructure(goal)
                     && (BlueprintService.matchesPlacedState(level.getBlockState(p),goal.state())
                         || task==null || !b.id().equals(task.mother())))return false;
         }

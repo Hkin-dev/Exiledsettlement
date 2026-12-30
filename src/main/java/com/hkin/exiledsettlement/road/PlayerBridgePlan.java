@@ -9,6 +9,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Half;
 import java.util.*;
 
 /** Frozen geometry, separately admitted work. No planner operation places a world block. */
@@ -19,13 +20,16 @@ public final class PlayerBridgePlan {
     public int surface;
     public final boolean automaticHeight;
     public final boolean buildingModel;
+    private boolean categoryPrice=true;
     public int workBottom;
+    private int workTop;
     private BridgeBankSurvey bankSurvey;
     private int nearRampStart,farRampStart;
     public final List<TerrainProject.Step> steps=new ArrayList<>();
     public final List<Integer> phases=new ArrayList<>(),rows=new ArrayList<>();
     public final Set<BlockPos> beams=new LinkedHashSet<>(),anchors=new LinkedHashSet<>(),deck=new LinkedHashSet<>(),rails=new LinkedHashSet<>(),walk=new LinkedHashSet<>();
     public final BitSet admitted=new BitSet();
+    public final BridgeExcavation excavation=new BridgeExcavation();
     public int frontier,phase,suggestedSurface;
     public boolean paused;
     public BridgeConstructionSequence sequence;
@@ -36,6 +40,11 @@ public final class PlayerBridgePlan {
     public boolean ready;
     public String problem="";
     public BlockPos conflict;
+    // A preview reads more cells than it writes. Empty headroom and
+    // the rock under a pier are not paid steps, but both must still exist
+    // at confirmation. Discard the read set once the order is published.
+    private final Map<BlockPos,BlockState> surveyed=new LinkedHashMap<>();
+    private final Set<BlockPos> bearing=new LinkedHashSet<>();
     public PlayerBridgePlan(BlockPos a,BlockPos b,boolean alongX,int surface){
         this(a,b,alongX,surface,true);
     }
@@ -43,6 +52,7 @@ public final class PlayerBridgePlan {
         this.buildingModel=buildingModel;
         suggestedSurface=surface;first=a.immutable();second=b.immutable();this.alongX=alongX;automaticHeight=surface==Integer.MIN_VALUE;this.surface=automaticHeight?(buildingModel?a.getY()+1:Math.max(a.getY(),b.getY())+1):surface;
         workBottom=this.surface-2;
+        workTop=this.surface;
         suggestedSurface=this.surface;
         nearRampStart=alongX?Math.min(a.getX(),b.getX()):Math.min(a.getZ(),b.getZ());farRampStart=alongX?Math.max(a.getX(),b.getX()):Math.max(a.getZ(),b.getZ());
         start=Math.min(longitudinal(a),longitudinal(b));end=Math.max(longitudinal(a),longitudinal(b));
@@ -80,7 +90,7 @@ public final class PlayerBridgePlan {
             column++;
         }
         if(column==columnCount()){
-            // All cuts in a row precede its beams; phases never publish distant deck/rails early.
+            // Stable IDs for the ordered foundation, deck and rail streams.
             var order=new ArrayList<Integer>();for(int i=0;i<steps.size();i++)order.add(i);
             order.sort(Comparator.comparingInt((Integer i)->phases.get(i)).thenComparingInt(i->direction()*rows.get(i))
                     .thenComparingInt(i->steps.get(i).fill()?1:0)
@@ -92,6 +102,14 @@ public final class PlayerBridgePlan {
         }
     }
     private boolean permitted(ServerLevel l,SettlementRecord s,BlockPos p){return obstruction(l,s,p).isEmpty();}
+    static int dryHeight(ServerLevel level,BlockPos water) {
+        int top=water.getY();
+        while(top+1<level.getMaxBuildHeight() && TerrainService.replaceableWater(level.getBlockState(water.atY(top+1))))top++;
+        return top+1;
+    }
+    boolean floodedAt(int y) {
+        return surveyed.entrySet().stream().anyMatch(e->e.getKey().getY()>=y && !e.getValue().getFluidState().isEmpty());
+    }
     private String obstruction(ServerLevel l,SettlementRecord s,BlockPos p){
         if(!s.contains(p))return "超出聚落领地";
         if(!l.hasChunkAt(p))return "地形尚未加载";
@@ -101,7 +119,12 @@ public final class PlayerBridgePlan {
                 || s.formalBlueprints().stream().anyMatch(b->!b.cancellationQueued() && b.containsColumn(p)))return "占用已有建筑或建筑预留范围";
         if(BridgeService.column(s,p))return "占用已有桥梁";
         var v=l.getBlockState(p);var name=net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(v.getBlock()).toString();
-        if(!v.getFluidState().isEmpty() && !(buildingModel && p.getY()<surface && TerrainService.replaceableWater(v)))return "桥面通行空间进入水体，请提高桥面（"+name+"）";
+        if(!v.getFluidState().isEmpty()){
+            if(!TerrainService.replaceableWater(v))return "遇到熔岩或不可置换的含水方块，请绕开该位置（"+name+"）";
+            if(!buildingModel || p.getY()>=surface){
+                return "通道被水淹没，站立高度须升至至少 "+dryHeight(l,p)+" 格后复查";
+            }
+        }
         // Player explicitly authorizes non-building clearance in the confirmed
         // bridge volume. SiteClearance performs real breaking and captures
         // container contents; its item conservation has an independent GameTest.
@@ -119,7 +142,28 @@ public final class PlayerBridgePlan {
         return null;
     }
     private void add(ServerLevel l,BlockPos p,BlockState target,int phase,int row,BlockState original){
-        if(!target.isAir() || !original.isAir()){steps.add(new TerrainProject.Step(p,target,original));phases.add(phase);rows.add(row);}
+        surveyed.putIfAbsent(p.immutable(),l.getBlockState(p));
+        if(!target.isAir() || !original.isAir()){
+            steps.add(new TerrainProject.Step(p,target,original));phases.add(phase);rows.add(row);
+            workTop=Math.max(workTop,p.getY());
+        }
+    }
+    private boolean pierRow(int row){return row==end || (row-start)%6==0;}
+
+    /** The cap on a shallow bank can rest on the bank itself, with zero
+     * masonry courses. That is still a structural bearing after reload. */
+    boolean onPier(BlockPos p){
+        if(!buildingModel || p.getY()>surface-2 || !pierRow(longitudinal(p)))return false;
+        int side=alongX?p.getZ():p.getX();
+        return (side==sideMin || side==sideMin+width-1)
+                && (p.getY()==surface-2 || anchors.contains(p));
+    }
+    static boolean soundBearing(ServerLevel level,BlockPos bed){
+        if(level.isOutsideBuildHeight(bed) || !level.hasChunkAt(bed))return false;
+        var state=level.getBlockState(bed);
+        return com.hkin.exiledsettlement.terrain.TerrainSurface.bearing(level,bed)
+                && !state.is(net.minecraft.tags.BlockTags.LOGS) && !state.is(net.minecraft.tags.BlockTags.LEAVES)
+                && !state.hasBlockEntity();
     }
     /** Selected rectangle is the complete deck. Only sparse edge pillars reach the ground. */
     private boolean surveyBuildingColumn(ServerLevel l,SettlementRecord s,int row,int lateral,int y){
@@ -128,26 +172,36 @@ public final class PlayerBridgePlan {
             var p=beam.atY(h);var why=obstruction(l,s,p);
             if(!why.isEmpty()){fail(why,p);return false;}
         }
-        boolean pillar=(lateral==sideMin || lateral==sideMin+width-1)
-                && (row==start || row==end || (row-start)%6==0);
+        boolean edge=lateral==sideMin || lateral==sideMin+width-1;
+        boolean pierRow=pierRow(row);
+        boolean pillar=edge && pierRow;
+        boolean detailed=BridgePalette.timberDetails;
+        BlockState masonry=(detailed?Blocks.STONE_BRICKS:BridgePalette.abutment).defaultBlockState();
         if(pillar){
             int bottom=y-3;
             for(;bottom>=l.getMinBuildHeight();bottom--){
                 var p=beam.atY(bottom);var why=obstruction(l,s,p);
                 if(!why.isEmpty()){fail(why,p);return false;}
-                var state=l.getBlockState(p);
-                if(state.getFluidState().isEmpty() && state.isFaceSturdy(l,p,Direction.UP)
-                        && !state.is(net.minecraft.tags.BlockTags.LOGS) && !state.is(net.minecraft.tags.BlockTags.LEAVES)
-                        && !state.hasBlockEntity())break;
+                if(soundBearing(l,p))break;
             }
             if(bottom<l.getMinBuildHeight()){fail("支撑柱下方在世界高度内没有地面",beam);return false;}
+            var bed=beam.atY(bottom);
+            // These strata carry the load but are not part of the order.
+            // Include them in the read set so a changed base invalidates the
+            // quote even if the top layer still appears to be in place.
+            var base=com.hkin.exiledsettlement.terrain.TerrainSurface.bearingBase(l,bed);
+            if(base==null){fail("支撑柱下方的承重层不稳定",bed);return false;}
+            for(var at=bed;at.getY()>=base.getY();at=at.below()){
+                bearing.add(at);
+                surveyed.put(at,l.getBlockState(at));
+            }
             workBottom=Math.min(workBottom,bottom+1);
             for(int h=bottom+1;h<y-2;h++){
                 var p=beam.atY(h);var original=l.getBlockState(p);
-                if(TerrainService.replaceableWater(original))add(l,p,BridgePalette.abutment.defaultBlockState(),0,row,original);
+                if(TerrainService.replaceableWater(original))add(l,p,masonry,0,row,original);
                 else {
                     if(!original.isAir())add(l,p,Blocks.AIR.defaultBlockState(),0,row,original);
-                    add(l,p,BridgePalette.abutment.defaultBlockState(),0,row,Blocks.AIR.defaultBlockState());
+                    add(l,p,masonry,0,row,Blocks.AIR.defaultBlockState());
                 }
                 anchors.add(p);beams.add(p);
             }
@@ -156,14 +210,42 @@ public final class PlayerBridgePlan {
             if(!TerrainService.replaceableWater(existing))add(l,p,Blocks.AIR.defaultBlockState(),0,row,existing);}
         var original=l.getBlockState(beam);
         if(!original.isAir() && !TerrainService.replaceableWater(original))add(l,beam,Blocks.AIR.defaultBlockState(),0,row,original);
-        var timber=BridgePalette.beam.defaultBlockState();
-        if(timber.hasProperty(RotatedPillarBlock.AXIS))timber=timber.setValue(RotatedPillarBlock.AXIS,alongX?Direction.Axis.X:Direction.Axis.Z);
+        Direction forward=alongX?Direction.EAST:Direction.SOUTH;
+        var timber=(detailed && pierRow?Blocks.STRIPPED_SPRUCE_LOG:BridgePalette.beam).defaultBlockState();
+        if(timber.hasProperty(RotatedPillarBlock.AXIS))timber=timber.setValue(RotatedPillarBlock.AXIS,
+                detailed && pierRow?forward.getClockWise().getAxis():forward.getAxis());
         add(l,beam,timber,0,row,TerrainService.replaceableWater(original)?original:Blocks.AIR.defaultBlockState());beams.add(beam);
         var top=beam.above();var topOriginal=l.getBlockState(top);
-        add(l,top,BridgePalette.deck.defaultBlockState(),1,row,TerrainService.replaceableWater(topOriginal)?topOriginal:Blocks.AIR.defaultBlockState());deck.add(top);
-        if(lateral==sideMin || lateral==sideMin+width-1){var rail=top.above();add(l,rail,BridgePalette.rail.defaultBlockState(),2,row,Blocks.AIR.defaultBlockState());rails.add(rail);}
+        var runningBoard=detailed && (lateral==sideMin+1 || lateral==sideMin+width-2);
+        add(l,top,(runningBoard?Blocks.SPRUCE_PLANKS:BridgePalette.deck).defaultBlockState(),1,row,TerrainService.replaceableWater(topOriginal)?topOriginal:Blocks.AIR.defaultBlockState());deck.add(top);
+        if(edge){
+            var rail=top.above();
+            Block railBlock=detailed?(pillar?Blocks.STRIPPED_SPRUCE_LOG:Blocks.SPRUCE_FENCE):BridgePalette.rail;
+            addRail(l,rail,railBlock,row);
+            if(detailed && pillar){
+                boolean terminal=row==start || row==end;
+                addRail(l,rail.above(),terminal?Blocks.POLISHED_ANDESITE_SLAB:Blocks.STRIPPED_SPRUCE_LOG,row);
+                if(!terminal)addRail(l,rail.above(2),Blocks.LANTERN,row);
+            }
+            if(detailed && !pillar){
+                int fromPrevious=(row-start)%6,toNext=Math.min(6-fromPrevious,end-row);
+                int distance=Math.min(fromPrevious,toNext);
+                var brace=beam.below();
+                if(distance<=2 && l.getBlockState(brace).isAir() && permitted(l,s,brace)){
+                    Direction facing=fromPrevious<=toNext?forward.getOpposite():forward;
+                    var target=distance==1?Blocks.STRIPPED_SPRUCE_LOG.defaultBlockState().setValue(RotatedPillarBlock.AXIS,forward.getAxis()):
+                            Blocks.SPRUCE_STAIRS.defaultBlockState().setValue(StairBlock.HALF,Half.TOP).setValue(StairBlock.FACING,facing);
+                    add(l,brace,target,0,row,Blocks.AIR.defaultBlockState());beams.add(brace);
+                    workBottom=Math.min(workBottom,brace.getY());
+                }
+            }
+        }
         else walk.add(top);
         return true;
+    }
+    private void addRail(ServerLevel level,BlockPos position,Block block,int row){
+        add(level,position,block.defaultBlockState(),2,row,Blocks.AIR.defaultBlockState());
+        rails.add(position);
     }
     private boolean surveyColumn(ServerLevel l,SettlementRecord s,int row,int lateral,int y){
         var beam=at(row,lateral,y-2);
@@ -214,10 +296,11 @@ public final class PlayerBridgePlan {
         if(row>farRampStart)return surface+Integer.signum(farGround-surface)*Math.min(Math.abs(farGround-surface),(row-farRampStart)/2);
         return surface;
     }
+    static final int WORK_MARGIN=4;
     public boolean inWorkArea(BlockPos feet){
-        if(buildingModel)return longitudinal(feet)>=start-4 && longitudinal(feet)<=end+4
-                && side(feet)>=sideMin-4 && side(feet)<=sideMin+width+3
-                && feet.getY()>=workBottom-4 && feet.getY()<=surface+4;
+        if(buildingModel)return longitudinal(feet)>=start-WORK_MARGIN && longitudinal(feet)<=end+WORK_MARGIN
+                && side(feet)>=sideMin-WORK_MARGIN && side(feet)<=sideMin+width-1+WORK_MARGIN
+                && feet.getY()>=workBottom-WORK_MARGIN && feet.getY()<=workTop+WORK_MARGIN;
         int distance=direction()*(longitudinal(feet)-(originHigh()?maxRow():minRow()));
         return distance>=-5 && distance<=-1 && side(feet)>=sideMin-2 && side(feet)<=sideMin+width+1
                 && Math.abs(feet.getY()-shore(originHigh()).getY())<=2;
@@ -237,24 +320,30 @@ public final class PlayerBridgePlan {
         return batch.workArea();
     }
     public BlockPos shore(boolean high){int row=high?maxRow()+1:minRow()-1;return at(row,sideMin+width/2,high?farGround:nearGround);}
-    public Map<net.minecraft.world.item.Item,Integer> requirements(){var out=new LinkedHashMap<net.minecraft.world.item.Item,Integer>();for(var step:steps)if(step.fill())out.merge(step.target().getBlock().asItem(),1,Integer::sum);return out;}
-    public String description(){if(buildingModel)return "所选范围就是桥面：长"+(end-start+1)+"格，净宽"+(width-2)+"格（含护栏"+width+"格），桥面站立高度"+surface
-            +"；支撑柱在桥面两侧下方自动规划，不外延桥头或接坡。工人到工地附近后计时施工，无指定桥头站位；从可用仓库真实领料。";
+    public Map<net.minecraft.world.item.Item,Integer> requirements(){var out=new LinkedHashMap<net.minecraft.world.item.Item,Integer>();for(var step:steps)if(step.fill())out.merge(categoryPrice?com.hkin.exiledsettlement.blueprint.CivilMaterials.charge(step.target(),true):step.target().getBlock().asItem(),1,Integer::sum);return out;}
+    public String description(){if(buildingModel)return
+            "沿"+(alongX?"东西":"南北")+"方向通行，桥长"+(end-start+1)+"格，净宽"+(width-2)+"格（含护栏"+width+"格），桥面站立高度"+surface
+            +(end-start+1==width?"。正方形选区可切换方向，护栏与接路随之转向":"")
+            +"。框内为桥面，支撑柱设在两侧下方。桥头不外延，两岸接路另行施工。确认后从仓库扣料。";
         return "所选桥体长"+(end-start+1)+"格，净宽"+(width-2)+"格（含护栏"+width+"格），桥面站立高度"+surface
             + (initialized || ready?"；自动接岸范围向两端延伸"+nearLength+" / "+farLength+"格（黄色预览）":"；桥头尚未适配成功，最终延伸范围未确定")
-            +"；无需框选岸基。首个选点方向为施工起岸；工人到桥头工作区后按时间推进整桥，真实领料并消耗。";}
+            +"；无需框选岸基。首个选点方向为施工起岸；确认后从仓库扣料，工人到桥头逐排施工。";}
     public CompoundTag save(){var t=new CompoundTag();t.putLong("First",first.asLong());t.putLong("Second",second.asLong());t.putBoolean("X",alongX);t.putInt("Surface",surface);
         t.putBoolean("BuildingModel",buildingModel);t.putInt("WorkBottom",workBottom);
-        t.putBoolean("Paused",paused);t.putInt("SequenceVersion",buildingModel?4:3);t.putInt("NearRampStart",nearRampStart);t.putInt("FarRampStart",farRampStart);t.putInt("NearGround",nearGround);t.putInt("FarGround",farGround);t.putInt("Near",nearLength);t.putInt("Far",farLength);t.putIntArray("Phases",phases);t.putIntArray("Rows",rows);t.putLongArray("Admitted",admitted.toLongArray());t.putInt("Frontier",frontier);t.putInt("Phase",phase);return t;}
+        t.putBoolean("Paused",paused);t.putInt("SequenceVersion",buildingModel?4:3);t.putInt("NearRampStart",nearRampStart);t.putInt("FarRampStart",farRampStart);t.putInt("NearGround",nearGround);t.putInt("FarGround",farGround);t.putInt("Near",nearLength);t.putInt("Far",farLength);t.putIntArray("Phases",phases);t.putIntArray("Rows",rows);excavation.save(t);t.putLongArray("Admitted",admitted.toLongArray());t.putInt("Frontier",frontier);t.putInt("Phase",phase);return t;}
     public static PlayerBridgePlan load(CompoundTag t,TerrainProject p){var b=new PlayerBridgePlan(BlockPos.of(t.getLong("First")),BlockPos.of(t.getLong("Second")),t.getBoolean("X"),t.getInt("Surface"),t.getBoolean("BuildingModel"));
-        b.workBottom=t.contains("WorkBottom")?t.getInt("WorkBottom"):b.surface-2;
+        b.categoryPrice=p.categoryPrice();b.workBottom=t.contains("WorkBottom")?t.getInt("WorkBottom"):b.surface-2;
         b.nearRampStart=t.contains("NearRampStart")?t.getInt("NearRampStart"):b.start;b.farRampStart=t.contains("FarRampStart")?t.getInt("FarRampStart"):b.end;
-        b.paused=t.getBoolean("Paused");b.nearGround=t.getInt("NearGround");b.farGround=t.getInt("FarGround");b.nearLength=t.getInt("Near");b.farLength=t.getInt("Far");b.steps.addAll(p.steps);for(int n:t.getIntArray("Phases"))b.phases.add(n);for(int n:t.getIntArray("Rows"))b.rows.add(n);
+        b.paused=t.getBoolean("Paused");b.nearGround=t.getInt("NearGround");b.farGround=t.getInt("FarGround");b.nearLength=t.getInt("Near");b.farLength=t.getInt("Far");b.steps.addAll(p.steps);
+        // Derive both old and new orders' upper work boundary from
+        // real clearance, rail and lighting rows, as for any worksite.
+        for(var step:p.steps)b.workTop=Math.max(b.workTop,step.position().getY());
+        for(int n:t.getIntArray("Phases"))b.phases.add(n);for(int n:t.getIntArray("Rows"))b.rows.add(n);
         b.beams.addAll(p.bridgeBeams);b.anchors.addAll(p.bridgeAnchors);b.deck.addAll(p.bridgeDeck);b.rails.addAll(p.bridgeRails);b.walk.addAll(p.accessSurfaces);
-        b.admitted.or(BitSet.valueOf(t.getLongArray("Admitted")));b.frontier=t.getInt("Frontier");b.phase=t.getInt("Phase");b.ready=true;b.sequence=new BridgeConstructionSequence(b);return b;}
+        b.excavation.load(t,p.steps.size());b.admitted.or(BitSet.valueOf(t.getLongArray("Admitted")));b.frontier=t.getInt("Frontier");b.phase=t.getInt("Phase");b.ready=true;b.sequence=new BridgeConstructionSequence(b);return b;}
     public void refresh(TerrainProject p){
         int progress=p.finished.cardinality();if(cachedProgress==progress && frontier>=p.cursor)return;cachedProgress=progress;
-        frontier=p.cursor;while(frontier<p.steps.size() && p.finished.get(frontier))frontier++;phase=frontier>=phases.size()?3:phases.get(frontier);
+        frontier=sequence.next(this,p.finished,p.cursor);phase=frontier>=phases.size()?3:phases.get(frontier);
     }
     public boolean current(TerrainProject p,int i){refresh(p);return sequence.forAction(i)!=null && sequence.forAction(i)==sequence.forAction(frontier);}
     private static boolean transferable(TerrainProject p){
@@ -262,15 +351,19 @@ public final class PlayerBridgePlan {
     }
     private String orderConflict(SettlementRecord s){
         // Inspect every owner: the primary cell index can hide a formal/region order.
-        for(var at:steps.stream().map(TerrainProject.Step::position).distinct().toList())
-            for(var old:s.terrain().projectsAt(at))if(!old.cancelled && !transferable(old)
-                    && old.indices(at).stream().anyMatch(i->!old.abandoned.get(i)))
+        for(var at:surveyed.keySet()){
+            for(var old:s.terrain().projectsAt(at))if(!old.cancelled
+                    && old.indices(at).stream().anyMatch(i->!old.abandoned.get(i)
+                    && (!transferable(old) || bearing.contains(at) && !old.finished.get(i)))){
+                conflict=at;
                 return "正式建筑或独立工程占用："+old.name+" @ "+at.toShortString();
+            }
+        }
         return "";
     }
     private void transferPublicTargets(SettlementRecord s){
         var affected=new LinkedHashSet<TerrainProject>();
-        for(var at:steps.stream().map(TerrainProject.Step::position).distinct().toList())
+        for(var at:surveyed.keySet())if(!bearing.contains(at))
             for(var old:s.terrain().projectsAt(at))if(!old.cancelled && transferable(old)){
                 for(int i:old.indices(at))if(!old.abandoned.get(i)){
                     // Only actual completed fills carry payment evidence. No blocks or cargo move here.
@@ -282,18 +375,33 @@ public final class PlayerBridgePlan {
         for(var old:affected){old.connectionWarning="重叠位置已转交玩家桥梁，范围外工程继续";s.terrain().index(old);}
     }
     public static BlueprintRecord publish(ServerLevel l,SettlementRecord s,PlayerBridgePlan plan){
+        if(!s.construction.clear())throw new IllegalStateException(s.construction.issue());
         if(!plan.ready || !plan.problem.isEmpty())throw new IllegalStateException("Bridge survey incomplete");
-        // Confirmation must compare every surveyed original cell; no mutations before all checks pass.
-        var seen=new HashSet<BlockPos>();for(var step:plan.steps)if(seen.add(step.position())){
-            var reason=plan.obstruction(l,s,step.position());
-            if(!reason.isEmpty())throw new IllegalStateException(reason+"："+step.position().toShortString());
-            if(!l.getBlockState(step.position()).equals(step.original()))throw new IllegalStateException("预览地形已改变："+step.position().toShortString()+"（原来 "+step.original()+"，现在 "+l.getBlockState(step.position())+"）");}
+        if(plan.surveyed.isEmpty())throw new IllegalStateException("桥梁勘察已失效，请重新框选");
+        for(var entry:plan.surveyed.entrySet()){
+            var at=entry.getKey();
+            var reason=plan.obstruction(l,s,at);
+            if(reason.isEmpty() && !l.getBlockState(at).equals(entry.getValue()))
+                reason=plan.bearing.contains(at)?"桥墩承重面已改变":"勘察后桥面或施工净空已改变";
+            if(!reason.isEmpty()){
+                plan.fail(reason,at);
+                throw new IllegalStateException(plan.problem);
+            }
+        }
         var error=plan.orderConflict(s);if(!error.isEmpty())throw new IllegalStateException(error);
-        plan.transferPublicTargets(s);
         var anchor=plan.at(plan.minRow(),plan.sideMin+plan.width/2,plan.surface-2);var marker=anchor.above(96);while(s.blueprintAt(marker)!=null)marker=marker.above();
-        var b=s.addBlueprint(BuildingType.HOUSE,anchor,marker,Direction.NORTH,s.ownerId(),false,1,Map.of());
+        var b=BlueprintRecord.create(BuildingType.HOUSE,anchor,marker,Direction.NORTH,s.ownerId(),false,1,Map.of());
+        var supplies=b.materials();
+        var missing=com.hkin.exiledsettlement.building.ConstructionOrder.withdraw(l,s,plan.requirements(),supplies);
+        if (!missing.isEmpty()) throw new IllegalStateException("仓库建材不足，未登记桥梁："+com.hkin.exiledsettlement.blueprint.CivilMaterials.describe(missing));
+        plan.transferPublicTargets(s);
+        plan.surveyed.clear();
+        plan.bearing.clear();
         var p=new TerrainProject(b.id(),plan.buildingModel?"玩家桥梁：桥面与自动支撑柱":"玩家桥梁：单岸连续施工",anchor,plan.steps);p.bridge=true;p.explicit=true;p.playerBridge=plan;
         p.bridgeBeams.addAll(plan.beams);p.bridgeAnchors.addAll(plan.anchors);p.bridgeDeck.addAll(plan.deck);p.bridgeRails.addAll(plan.rails);p.accessSurfaces.addAll(plan.walk);
-        b.withTerrainProject(p);s.terrain().index(p);SettlementSavedData.get(l).touch();return b;
+        b.materials().markOrdered();
+        b.withTerrainProject(p);s.publishConstruction(b);s.terrain().index(p);
+        com.hkin.exiledsettlement.terrain.PublicGroundService.requestReview(s);
+        SettlementSavedData.get(l).touch();return b;
     }
 }

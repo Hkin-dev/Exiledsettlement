@@ -37,7 +37,9 @@ public final class FarmConstructionSequence {
         if(action.mode()==BlueprintPlacementMode.FARM_TILL)return 3;
         if(action.state().getBlock() instanceof CropBlock || action.state().getBlock() instanceof StemBlock)return 4;
         if(action.state().getBlock() instanceof FenceBlock || action.state().getBlock() instanceof FenceGateBlock)return 2;
-        if(action.material()==Items.WATER_BUCKET || action.mode()==BlueprintPlacementMode.FARM_WATER)return 1;
+        if(action.material()==Items.WATER_BUCKET || action.mode()==BlueprintPlacementMode.FARM_WATER
+                || action.state().getBlock() instanceof SlabBlock
+                   && action.state().getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED))return 1;
         return 0; // Soil, paths and dry irrigation lining form the construction layer.
     }
 

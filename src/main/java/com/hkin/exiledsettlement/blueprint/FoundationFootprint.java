@@ -1,10 +1,19 @@
 package com.hkin.exiledsettlement.blueprint;
 
 import com.hkin.exiledsettlement.building.BuildingType;
+import com.hkin.exiledsettlement.settlement.SettlementRecord;
+import com.hkin.exiledsettlement.terrain.BuriedFillMaterials;
+import com.hkin.exiledsettlement.terrain.TerrainService;
+import com.hkin.exiledsettlement.terrain.TerrainSurface;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
 import com.hkin.exiledsettlement.region.ProductionRegion;
 import com.hkin.exiledsettlement.region.ProductionSiteSnapshot;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import it.unimi.dsi.fastutil.longs.LongSets;
 import java.util.*;
 
 /** Planned bearing columns, shared by survey and P0 scheduling. No world edits or completed-building scans. */
@@ -42,6 +51,36 @@ public final class FoundationFootprint {
     }
     /** Air entries below a new ground cap are temporary work bounds, not permanent holes. */
     public static boolean groundClearance(BuildingBlueprintTemplate t,BlockPos at) {
+        if(t.terrainWork())return false;
+        if(!t.hasImmutableFootprintGeometry())return groundClearanceUncached(t,at);
+        int floor=t.groundClearanceFloor();
+        if(at.getY()>floor || functionalOpening(t,at))return false;
+        if(at.getX()<t.minCorner().getX() || at.getX()>t.maxCorner().getX()
+                || at.getZ()<t.minCorner().getZ() || at.getZ()>t.maxCorner().getZ())return false;
+        var geometry=t.groundClearanceGeometry();
+        if(geometry.lowerStructureColumns().contains(clearanceColumn(at)))return false;
+        // Preserve placementAt's final-over-preparation selection, including
+        // non-final floor targets. A set of all solid placements is not equivalent.
+        var atFloor=t.placementAt(at.atY(floor));
+        return atFloor==null || atFloor.state().isAir();
+    }
+    /** No template reference: this index lives only as long as its owning template. */
+    record ClearanceGeometry(int floor,LongSet lowerStructureColumns) {}
+    static ClearanceGeometry clearanceGeometry(BuildingBlueprintTemplate t) {
+        int floor=t.groundClearanceFloor();
+        LongOpenHashSet lower=null;
+        for(var p:t.placements())if(!p.state().isAir() && p.mode().isFinalStructure()
+                && p.position().getY()<floor) {
+            if(lower==null)lower=new LongOpenHashSet();
+            lower.add(clearanceColumn(p.position()));
+        }
+        return new ClearanceGeometry(floor,lower==null?LongSets.EMPTY_SET:LongSets.unmodifiable(lower));
+    }
+    private static long clearanceColumn(BlockPos at) {
+        // Keep all 32 bits of each coordinate; BlockPos.asLong packs narrower axes.
+        return ((long)at.getX()<<32) | (at.getZ() & 0xffffffffL);
+    }
+    private static boolean groundClearanceUncached(BuildingBlueprintTemplate t,BlockPos at) {
         if(t.terrainWork() || at.getY()>floor(t) || functionalOpening(t,at))return false;
         if(at.getX()<t.minCorner().getX() || at.getX()>t.maxCorner().getX()
                 || at.getZ()<t.minCorner().getZ() || at.getZ()>t.maxCorner().getZ())return false;
@@ -110,6 +149,56 @@ public final class FoundationFootprint {
             return entry.columns();
         }
     }
+    /** Only a committed, current, fixed building owns its foundation. A
+     * prospective survey, an unrelated public task or an obsolete order
+     * cannot treat masonry next to a tree as its own work. */
+    private static boolean committed(SettlementRecord town, BlueprintRecord site) {
+        return town != null && site != null && town.blueprint(site.id()) == site
+                && BuildingWorkPolicy.building(town,site) && site.primaryMaterials() && site.materials().ordered()
+                && site.region() == null && !site.type().isDynamicArea() && site.customTemplate() == null;
+    }
+
+    /** Terrain survey accepts dry, solid ground below the lowest base without
+     * ordering a fill. If a standing stem supplies that ground, clearing the
+     * room must not excavate it or count it as timber. The exclusion is for
+     * actual bearing columns only, never a walking surface or a pending dig. */
+    public static boolean standingSupport(ServerLevel level, SettlementRecord town, BlueprintRecord site,
+                                            BuildingBlueprintTemplate template, BlockPos at) {
+        if (!level.hasChunkAt(at) || !level.getBlockState(at).is(BlockTags.LOGS)
+                || !committed(town,site) || site.hasTemporaryFooting(at) || site.hasClearanceTarget(at)
+                || template.placementAt(at) != null) return false;
+        var column=columns(site,template).get(BlockPos.asLong(at.getX(),0,at.getZ()));
+        if (column==null || column.surface() || at.getY()>column.top().getY()) return false;
+        // A matching X/Z alone cannot turn a tree in a cavern into a post.
+        for (int y=at.getY();y<=column.top().getY();y++)
+            if (!TerrainSurface.ground(level,at.atY(y))) return false;
+        return true;
+    }
+
+    /** Recognise the actual final step in the same building's live foundation
+     * history, including a completed child whose task has already closed.
+     * This evidence only explains a neighbouring block; it never grants
+     * permission to replace that block. */
+    public static boolean registeredFill(ServerLevel level, SettlementRecord town, BlueprintRecord site,
+                                          BlockPos at, BlockState actual) {
+        if (!committed(town,site) || site.hasTemporaryFooting(at) || !belowBase(site,at)
+                || !BuriedFillMaterials.ordinary(level,at,actual)) return false;
+        return town.terrain().projectsAtStream(at).anyMatch(project -> {
+            if (project.cancelled || project.heightSuperseded || project.publicGround || project.road
+                    || project.roadReclaim || project.bridge || project.areaClearance || project.pitFill
+                    || project.escapeFor!=null || project.entranceAccess || !project.dependencies.contains(site.id()))
+                return false;
+            var child=town.blueprint(project.id);
+            if (child!=null && (child.cancellationQueued() || child.terrainProject()!=project)) return false;
+            var steps=project.indices(at);
+            int last=steps.getLast();
+            var step=project.steps.get(last);
+            return project.finished.get(last) && !project.abandoned.get(last) && !project.retiredPaid.get(last)
+                    && step.fill() && step.target().equals(actual)
+                    && (step.original().isAir() || TerrainService.replaceableWater(step.original()));
+        });
+    }
+
     public static boolean belowBase(BlueprintRecord site,BlockPos at) {
         if(site==null || at==null)return false;
         var column=columns(site,BlueprintTemplates.create(site)).get(BlockPos.asLong(at.getX(),0,at.getZ()));

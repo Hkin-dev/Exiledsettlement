@@ -27,15 +27,15 @@ public final class Inventory105Checks {
             c.insertIntoInventory(new ItemStack(Items.IRON_SHOVEL));
             c.reservePitBlocks(st->st.is(Items.DIRT),16);
             int before=c.inventory().stream().mapToInt(ItemStack::getCount).sum();
-            check(CitizenWorkService.constructionDeliveryCount(s,c,0)==0,"one real scaffold stack stays reserved",checks);
+            check(CitizenWorkService.constructionDeliveryCount(s,c,0)==64,"loose scaffolding is returned in full",checks);
             check(CitizenWorkService.constructionDeliveryCount(s,c,1)==64 && CitizenWorkService.constructionDeliveryCount(s,c,2)==19,"duplicate scaffold stacks become real deliverable cargo",checks);
             int dirt=0;for(int i=0;i<CitizenRecord.INVENTORY_SIZE;i++)if(c.inventoryItem(i).is(Items.DIRT))dirt+=CitizenWorkService.constructionDeliveryCount(s,c,i);
-            check(dirt==48,"retain normal fill stack plus separate 16 paid stepping blocks",checks);
+            check(dirt==112,"only the 16 emergency blocks remain reserved",checks);
             check(c.pitReserve().getCount()==16 && java.util.stream.IntStream.range(0,CitizenRecord.INVENTORY_SIZE).filter(c::pitReserveSlot).allMatch(slot->CitizenWorkService.constructionDeliveryCount(s,c,slot)==0),"reserved stepping slot never becomes cargo",checks);
             check(CitizenWorkService.constructionDeliveryCount(s,c,5)==0,"actual construction tool stays reserved",checks);
             check(before==c.inventory().stream().mapToInt(ItemStack::getCount).sum() && !b.cancellationQueued(),"delivery classification neither removes stock nor cancels any project",checks);
             c.extractInventoryItem(stack->stack.is(Items.SCAFFOLDING),32);
-            check(CitizenWorkService.constructionDeliveryCount(s,c,1)==32,"partial first stack reserves only the remaining useful amount",checks);
+            check(CitizenWorkService.constructionDeliveryCount(s,c,0)==32 && CitizenWorkService.constructionDeliveryCount(s,c,1)==64,"partial first stack cannot reserve unrelated units",checks);
             return "PASS "+checks.size()+": "+String.join("; ",checks)+"; explicit inputs, autonomous delivery separate";
         } finally {s.deactivate();data.touch();}
     }

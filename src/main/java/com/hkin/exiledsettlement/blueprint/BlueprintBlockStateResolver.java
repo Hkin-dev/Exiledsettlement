@@ -1,5 +1,7 @@
 package com.hkin.exiledsettlement.blueprint;
 
+import com.hkin.exiledsettlement.building.BuildingRecord;
+import java.util.function.Function;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -20,7 +22,11 @@ public final class BlueprintBlockStateResolver {
     }
 
     public static BlockState resolve(ServerLevel level, BlueprintPlacement placement) {
-        return connected(placement.state().getBlock()) ? resolveConnections(level,placement.position(),placement.state()) : placement.state();
+        return resolve(level,placement.position(),placement.state());
+    }
+
+    public static BlockState resolve(ServerLevel level,BlockPos at,BlockState state) {
+        return connected(state.getBlock()) ? resolveConnections(level,at,state) : state;
     }
 
     public static boolean refreshExisting(ServerLevel level, BlueprintPlacement placement) {
@@ -65,18 +71,58 @@ public final class BlueprintBlockStateResolver {
         // Only the block's own vanilla connection update runs; no break/place or material charge.
         return !resolved.equals(current) && level.setBlock(at,resolved,Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
     }
-    public static void refreshCompleted(ServerLevel level,BuildingBlueprintTemplate template) {
-        var placements=CONNECTIONS.computeIfAbsent(template,t->t.placements().stream()
-                .filter(p->p.mode().isFinalStructure() && (connected(p.state().getBlock()) || p.state().getBlock() instanceof ChestBlock)).toList());
+    private record FixedConnections(List<BlueprintPlacement> placements, Map<BlockPos, BlueprintPlacement> chestPartners) {}
+    private static final Map<BuildingRecord, FixedConnections> FIXED_CONNECTIONS = Collections.synchronizedMap(new WeakHashMap<>());
+
+    private static List<BlueprintPlacement> connections(BuildingBlueprintTemplate template) {
+        return CONNECTIONS.computeIfAbsent(template, t -> t.placements().stream()
+                .filter(p -> p.mode().isFinalStructure() && (connected(p.state().getBlock()) || p.state().getBlock() instanceof ChestBlock)).toList());
+    }
+
+    public static void refreshCompleted(ServerLevel level, BuildingRecord building) {
+        if (!BlueprintTemplates.hasFixedLayout(building)) {
+            refreshCompleted(level, BlueprintTemplates.createForBuilding(building));
+            return;
+        }
+        var fixed = FIXED_CONNECTIONS.get(building);
+        if (fixed == null) {
+            var template = BlueprintTemplates.createForBuilding(building);
+            if (!template.hasImmutableFootprintGeometry()) {
+                refreshCompleted(level, template);
+                return;
+            }
+            var placements = connections(template);
+            var partners = new HashMap<BlockPos, BlueprintPlacement>();
+            for (var p : placements) {
+                if (!(p.state().getBlock() instanceof ChestBlock) || p.state().getValue(ChestBlock.TYPE) == ChestType.SINGLE) continue;
+                var neighbor = p.position().relative(ChestBlock.getConnectedDirection(p.state()));
+                var partner = template.placementAt(neighbor);
+                if (partner != null) partners.put(neighbor, partner);
+            }
+            fixed = new FixedConnections(placements, Map.copyOf(partners));
+            FIXED_CONNECTIONS.put(building, fixed);
+        }
+        refreshConnections(level, fixed.placements(), fixed.chestPartners()::get);
+    }
+
+    public static void refreshCompleted(ServerLevel level, BuildingBlueprintTemplate template) {
+        refreshConnections(level, connections(template), template::placementAt);
+    }
+
+    private static void refreshConnections(ServerLevel level, List<BlueprintPlacement> placements, Function<BlockPos, BlueprintPlacement> lookup) {
         for(var p:placements) {
             if(!level.hasChunkAt(p.position()) || level.getBlockState(p.position()).getBlock()!=p.state().getBlock())continue;
-            refreshExisting(level,template,p);
+            refreshExisting(level,lookup,p);
             for(var direction:Direction.values())refreshConnections(level,p.position().relative(direction));
         }
     }
 
     /** Repair only a pair explicitly declared by the same versioned template. Inventories stay in place. */
     public static boolean refreshExisting(ServerLevel level, BuildingBlueprintTemplate template, BlueprintPlacement placement) {
+        return refreshExisting(level, template::placementAt, placement);
+    }
+
+    private static boolean refreshExisting(ServerLevel level, Function<BlockPos, BlueprintPlacement> lookup, BlueprintPlacement placement) {
         BlockState expected = placement.state();
         if (!(expected.getBlock() instanceof ChestBlock)) return refreshExisting(level, placement);
         BlockState current = level.getBlockState(placement.position());
@@ -85,7 +131,7 @@ public final class BlueprintBlockStateResolver {
             return !current.equals(expected) && level.setBlock(placement.position(), expected, Block.UPDATE_CLIENTS);
         }
         BlockPos neighborPos = placement.position().relative(ChestBlock.getConnectedDirection(expected));
-        BlueprintPlacement partner = template.placementAt(neighborPos);
+        BlueprintPlacement partner = lookup.apply(neighborPos);
         if (partner == null || partner.state().getBlock() != expected.getBlock()
                 || partner.state().getValue(ChestBlock.FACING) != expected.getValue(ChestBlock.FACING)
                 || partner.state().getValue(ChestBlock.TYPE) != expected.getValue(ChestBlock.TYPE).getOpposite()

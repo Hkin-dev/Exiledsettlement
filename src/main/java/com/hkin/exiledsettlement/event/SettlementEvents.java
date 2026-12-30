@@ -18,7 +18,15 @@ import com.hkin.exiledsettlement.settlement.SettlementChunkLoadingService;
 import com.hkin.exiledsettlement.settlement.SettlementInventoryLedgerService;
 import com.hkin.exiledsettlement.settlement.TownHallProductionService;
 import com.hkin.exiledsettlement.settlement.TravelingMerchantService;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.levelgen.feature.configurations.TreeConfiguration;
+import net.minecraft.world.level.levelgen.feature.trunkplacers.DarkOakTrunkPlacer;
+import net.minecraft.world.level.levelgen.feature.trunkplacers.GiantTrunkPlacer;
+import net.minecraft.world.phys.AABB;
+import net.neoforged.neoforge.event.level.BlockGrowFeatureEvent;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.neoforged.neoforge.event.entity.living.BabyEntitySpawnEvent;
@@ -37,6 +45,49 @@ import java.util.List;
 public final class SettlementEvents {
     private static final int PROJECTION_CHECK_INTERVAL_TICKS = 100;
 
+    /**
+     * Saplings are walkable. A tree can grow between two pathfinding ticks, even
+     * while an unrelated resident is crossing the plot. Defer just this attempt
+     * before the tree consumes its sapling(s). Normal random ticks can retry.
+     */
+    public void onTreeGrowth(BlockGrowFeatureEvent event) {
+        if (!(event.getLevel() instanceof ServerLevel level) || event.getFeature() == null
+                || !(event.getFeature().value().config() instanceof TreeConfiguration tree)) return;
+        BlockPos root = event.getPos();
+        var state = level.getBlockState(root);
+        if (!state.is(BlockTags.SAPLINGS)) return;
+
+        // TreeGrower announces the large feature before checking the four
+        // saplings. Match its anchor order. A lone spruce may still grow small.
+        boolean wide = tree.trunkPlacer instanceof GiantTrunkPlacer
+                || tree.trunkPlacer instanceof DarkOakTrunkPlacer;
+        if (wide) {
+            root = largeTreeRoot(level, root, state.getBlock());
+            if (root == null) return;
+        }
+        // Include residents crossing a plot edge or stepping down onto the
+        // sapling. Test the actual body, not its feet or its job assignment.
+        int side = wide ? 2 : 1;
+        AABB base = new AABB(root.getX(), root.getY(), root.getZ(),
+                root.getX() + side, root.getY() + 3, root.getZ() + side);
+        if (!level.getEntitiesOfClass(SettlementCitizenEntity.class, base, Entity::isAlive).isEmpty())
+            event.setCanceled(true);
+    }
+
+    private static BlockPos largeTreeRoot(ServerLevel level, BlockPos sapling, Block type) {
+        for (int dx = 0; dx >= -1; dx--) {
+            for (int dz = 0; dz >= -1; dz--) {
+                BlockPos corner = sapling.offset(dx, 0, dz);
+                if (level.hasChunkAt(corner) && level.hasChunkAt(corner.south())
+                        && level.hasChunkAt(corner.east()) && level.hasChunkAt(corner.south().east())
+                        && level.getBlockState(corner).is(type) && level.getBlockState(corner.south()).is(type)
+                        && level.getBlockState(corner.east()).is(type)
+                        && level.getBlockState(corner.south().east()).is(type)) return corner;
+            }
+        }
+        return null;
+    }
+
     public void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
         com.hkin.exiledsettlement.debug.WorkTargetDebugService.shutdown(event.getServer());
         com.hkin.exiledsettlement.debug.Engineering91RoadWalk.stop();
@@ -45,6 +96,7 @@ public final class SettlementEvents {
         com.hkin.exiledsettlement.region.PastureResidentService.releaseAll();
         for (ServerLevel level : event.getServer().getAllLevels())
             com.hkin.exiledsettlement.road.ManualRoadPlacementService.abortLevel(level);
+        com.hkin.exiledsettlement.settlement.AutonomyTickets.stop(event.getServer());
     }
 
     public void onServerTick(ServerTickEvent.Post event) {
@@ -65,6 +117,12 @@ public final class SettlementEvents {
         com.hkin.exiledsettlement.debug.BuildingEditBridge.tick(event.getServer());
         com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(0);
         for (ServerLevel level : event.getServer().getAllLevels()) {
+            if (event.getServer().tickRateManager().runsNormally()) {
+                com.hkin.exiledsettlement.settlement.ConstructionJournal.inspectLoaded(level);
+                com.hkin.exiledsettlement.settlement.NaturalSettlements.tick(level);
+                com.hkin.exiledsettlement.settlement.AutonomyTickets.tick(level);
+                com.hkin.exiledsettlement.settlement.AutonomyService.tick(level);
+            }
             com.hkin.exiledsettlement.settlement.SettlementWildlifeService.tickLevel(level);
             com.hkin.exiledsettlement.building.MobRecoveryService.tick(level);
             com.hkin.exiledsettlement.road.PlayerRoadEdits.flush(level);
@@ -76,6 +134,7 @@ public final class SettlementEvents {
             com.hkin.exiledsettlement.settlement.BlizzardData.tick(level);
             com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(4);
             com.hkin.exiledsettlement.blueprint.CustomProjectionService.tick(level);
+            com.hkin.exiledsettlement.fortification.WallJunctions.tick(level);
             com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(5);
             com.hkin.exiledsettlement.decoration.DecorationService.flushPlayerRemovals(level);
             com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(6);
@@ -102,9 +161,13 @@ public final class SettlementEvents {
                 com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(16);
                 CitizenProjectionService.tickLevel(level);
                 com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(17);
-                BuildingFunctionService.tickLevel(level);
-                com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(18);
+            }
+            BuildingFunctionService.tickScheduled(level, tick);
+            com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(18);
+            if (tick % SettlementInventoryLedgerService.RECEPTION_INTERVAL == 0) {
                 SettlementInventoryLedgerService.tickLevel(level);
+            }
+            if (tick % PROJECTION_CHECK_INTERVAL_TICKS == 0) {
                 com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(19);
                 TownHallProductionService.tickLevel(level);
                 com.hkin.exiledsettlement.debug.TickPhaseProfiler.mark(20);
@@ -166,6 +229,8 @@ public final class SettlementEvents {
         if (allowed && !event.isCanceled()) com.hkin.exiledsettlement.terrain.TerrainService.notePlayerRemoval(level, event.getPos());
         if(allowed && !event.isCanceled() && !(event.getPlayer() instanceof net.neoforged.neoforge.common.util.FakePlayer))
             com.hkin.exiledsettlement.building.MineExpansionService.playerEdit(level,event.getPos());
+        if(allowed && !event.isCanceled() && !com.hkin.exiledsettlement.settlement.FoundingCampService.ownSurvey(event.getPlayer()))
+            com.hkin.exiledsettlement.settlement.NaturalSettlements.changed(level,event.getPos());
         if(allowed && !event.isCanceled() && !(event.getPlayer() instanceof net.neoforged.neoforge.common.util.FakePlayer))
             com.hkin.exiledsettlement.road.PlayerRoadEdits.note(level,event.getPos(),event.getState());
         if (!allowed) {
@@ -208,7 +273,7 @@ public final class SettlementEvents {
             var data=SettlementSavedData.get(level);var s=data.findContaining(falling.getStartPos()).orElse(null);
             if(s==null)return;var incident=s.mobRecovery().owner(falling.getStartPos());if(incident==null)return;
             var cell=incident.cells.get(falling.getStartPos());
-            cell.status=com.hkin.exiledsettlement.building.MobRecoveryState.Status.UNSUPPORTED;
+            cell.status(com.hkin.exiledsettlement.building.MobRecoveryState.Status.UNSUPPORTED);
             cell.reason="RECOVERY_FALLING_DEBRIS";data.touch();
         }
     }

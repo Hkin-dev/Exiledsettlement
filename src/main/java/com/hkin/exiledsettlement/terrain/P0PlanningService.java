@@ -2,6 +2,7 @@ package com.hkin.exiledsettlement.terrain;
 
 import com.hkin.exiledsettlement.blueprint.*;
 import com.hkin.exiledsettlement.citizen.WorkTaskService;
+import com.hkin.exiledsettlement.fortification.FortificationService;
 import com.hkin.exiledsettlement.road.*;
 import com.hkin.exiledsettlement.settlement.*;
 import net.minecraft.core.BlockPos;
@@ -25,7 +26,18 @@ public final class P0PlanningService {
         var entries=new HashSet<Long>();
         if(template!=null)for(var entry:template.entrances())for(int x=-1;x<=1;x++)for(int z=-1;z<=1;z++)
             entries.add(column(RoadEntranceService.outside(template,entry).offset(x,0,z)));
-        java.util.function.Predicate<BlockPos> nearby=p->p.getX()>=min.getX()-1 && p.getX()<=max.getX()+1
+        java.util.function.Predicate<BlockPos> nearby;
+        if(template!=null && FortificationService.type(template.type())) {
+            // A long or closed wall affects only its built columns and their immediate approaches.
+            // Its bounding rectangle can contain an entire town with unrelated public work.
+            var affected=new HashSet<>(entries);
+            affected.addAll(com.hkin.exiledsettlement.fortification.FortificationGroundContract.shoulders(template).keySet());
+            for(long key:FortificationService.columns(template)) {
+                var at=BlockPos.of(key);
+                for(int x=-1;x<=1;x++)for(int z=-1;z<=1;z++)affected.add(column(at.offset(x,0,z)));
+            }
+            nearby=p->affected.contains(column(p));
+        } else nearby=p->p.getX()>=min.getX()-1 && p.getX()<=max.getX()+1
                 && p.getZ()>=min.getZ()-1 && p.getZ()<=max.getZ()+1 || entries.contains(column(p));
         int revoked=0;
         for(var carrier:List.copyOf(s.blueprints()))if(carrier!=site && optional(s,carrier)) {

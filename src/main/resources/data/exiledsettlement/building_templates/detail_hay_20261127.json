@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_hay_20261127",
+  "building_type": "woodshed",
+  "source_interior_facing": "north",
+  "size": [
+    3,
+    3,
+    2
+  ],
+  "anchor": [
+    1,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        1,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        0,
+        0,
+        0
+      ],
+      "block": "minecraft:spruce_planks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        0,
+        0
+      ],
+      "block": "minecraft:spruce_planks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        0,
+        0
+      ],
+      "block": "minecraft:spruce_planks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        0,
+        1
+      ],
+      "block": "minecraft:spruce_planks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        1,
+        0,
+        1
+      ],
+      "block": "minecraft:spruce_planks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        2,
+        0,
+        1
+      ],
+      "block": "minecraft:spruce_planks",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        0
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        1,
+        1,
+        0
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        2,
+        1,
+        0
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        0,
+        1,
+        1
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        1,
+        1,
+        1
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        2,
+        1,
+        1
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "x"
+      }
+    },
+    {
+      "pos": [
+        1,
+        2,
+        0
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "z"
+      }
+    },
+    {
+      "pos": [
+        1,
+        2,
+        1
+      ],
+      "block": "minecraft:hay_block",
+      "role": "decoration",
+      "state": {
+        "axis": "z"
+      }
+    }
+  ]
+}

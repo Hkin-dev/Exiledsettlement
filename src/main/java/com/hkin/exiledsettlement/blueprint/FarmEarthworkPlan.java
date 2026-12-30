@@ -48,8 +48,7 @@ public final class FarmEarthworkPlan {
         return s.is(Blocks.DIRT)||s.is(Blocks.GRASS_BLOCK)||s.is(Blocks.COARSE_DIRT)||s.is(Blocks.ROOTED_DIRT)||s.is(Blocks.FARMLAND);
     }
     public static boolean support(Level level, BlockPos p) {
-        var s=level.getBlockState(p);
-        return s.getFluidState().isEmpty() && s.isFaceSturdy(level,p,Direction.UP);
+        return com.hkin.exiledsettlement.terrain.TerrainSurface.bearing(level,p);
     }
     public static BlockPos missingSupport(Level level, BuildingBlueprintTemplate t) {
         int y=t.anchor().getY()-1;

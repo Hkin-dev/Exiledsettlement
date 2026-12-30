@@ -59,6 +59,52 @@ public final class ConstructionPlanningBudget {
         return scope;
     }
 
+    /** All workface searches in a level share the same time budget.
+     * A repeated visit by a resident who already had a turn is optional
+     * for this round. Only unserved actors carry a claim to the next tick.
+     * A late second visit must never turn the same worker into a competitor
+     * for their own next turn. */
+    private static final class WorkfaceRound {
+        private static final long BUDGET_NS = 4_000_000L;
+        private static final long ABSENT_TICKS = 40L;
+        private final Map<UUID, Long> waiting = new HashMap<>();
+        private final java.util.Set<UUID> served = new java.util.HashSet<>();
+        private long nanos;
+
+        void tick(long now) {
+            nanos = 0;
+            waiting.values().removeIf(requested -> now - requested > ABSENT_TICKS);
+            if (waiting.isEmpty()) served.clear();
+        }
+
+        boolean admit(UUID actor, long now) {
+            if (served.contains(actor)) return waiting.isEmpty() && nanos < BUDGET_NS;
+            if (nanos >= BUDGET_NS) {
+                waiting.put(actor, now);
+                return false;
+            }
+            waiting.remove(actor);
+            served.add(actor);
+            return true;
+        }
+
+        void forget(UUID actor) {
+            waiting.remove(actor);
+            served.remove(actor);
+        }
+    }
+
+    public static Scope beginWorkface(SettlementCitizenEntity entity, @Nullable UUID task) {
+        var scope = begin(entity, task);
+        if (!scope.budget.workfaces.admit(entity.getUUID(), entity.level().getGameTime())) {
+            scope.yielded = true;
+            scope.close();
+            throw Deferred.INSTANCE;
+        }
+        scope.workfaceStarted = System.nanoTime();
+        return scope;
+    }
+
     /** Only planning scopes are intercepted; all ordinary profession navigation is unchanged. */
     @Nullable
     public static Path probe(SettlementCitizenEntity entity, BlockPos target, Supplier<Path> calculation) {
@@ -103,9 +149,17 @@ public final class ConstructionPlanningBudget {
     }
 
     /** Charge actual committed searches too, but never cache or replace the live route. */
-    public static void beforeNavigationCommit(SettlementCitizenEntity entity) {
+    @Nullable
+    public static Path commitNavigationPath(SettlementCitizenEntity entity, Supplier<Path> calculation) {
         Scope scope = current(entity);
-        if (scope != null) scope.consume(false);
+        if (scope == null) return calculation.get();
+        scope.consume(false);
+        long started = System.nanoTime();
+        try {
+            return calculation.get();
+        } finally {
+            scope.budget.nanos += System.nanoTime() - started;
+        }
     }
 
     public static boolean egress(Level level, Object key, BlockPos start,
@@ -128,6 +182,20 @@ public final class ConstructionPlanningBudget {
         try {result=calculation.get();} finally {scope.budget.nanos+=System.nanoTime()-started;}
         scope.remember(wrapped, result);
         return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static <T> T egressGeometry(SettlementCitizenEntity entity,Object key,BlockPos start,
+            BlockPos minimum,BlockPos maximum,Supplier<T> calculation) {
+        Scope scope=current(entity);if(scope==null)return calculation.get();
+        scope.refreshIfDirty();scope.watch(start);scope.watch(minimum);scope.watch(maximum);
+        GeometryKey wrapped=new GeometryKey(key);Object cached=scope.resident.memo.get(wrapped);
+        if(cached!=null){scope.budget.cacheHits++;scope.resident.cacheHits++;return (T)cached;}
+        // Admission happens before the complete safety query. Its real search,
+        // not a no-op marker, consumes the existing egress time/count budget.
+        scope.consume(true);long started=System.nanoTime();T result;
+        try{result=calculation.get();}finally{scope.budget.nanos+=System.nanoTime()-started;}
+        scope.remember(wrapped,result);return result;
     }
 
     @SuppressWarnings("unchecked")
@@ -167,6 +235,7 @@ public final class ConstructionPlanningBudget {
         LevelBudget budget = LEVELS.get(server);
         if (budget != null) {
             budget.residents.remove(entityId);
+            budget.workfaces.forget(entityId);
             budget.waiters.remove(entityId);
         }
     }
@@ -192,6 +261,7 @@ public final class ConstructionPlanningBudget {
     private static Scope current(SettlementCitizenEntity entity) {
         return active != null && active.entity == entity ? active : null;
     }
+    public static boolean hasActiveScope(SettlementCitizenEntity entity){return current(entity)!=null;}
 
     public static final class Scope implements AutoCloseable {
         private final SettlementCitizenEntity entity;
@@ -199,6 +269,7 @@ public final class ConstructionPlanningBudget {
         private final ResidentBudget resident;
         @Nullable private final Scope previous;
         private boolean yielded;
+        private long workfaceStarted;
 
         private Scope(SettlementCitizenEntity entity, LevelBudget budget, ResidentBudget resident,
                       @Nullable Scope previous) {
@@ -255,6 +326,7 @@ public final class ConstructionPlanningBudget {
 
         @Override
         public void close() {
+            if(workfaceStarted!=0L){budget.workfaces.nanos+=Math.max(0,System.nanoTime()-workfaceStarted);workfaceStarted=0L;}
             resident.waiting = yielded;
             if (yielded) resident.completedAt = -1L;
             else {
@@ -276,6 +348,7 @@ public final class ConstructionPlanningBudget {
         int paths;
         int egress;
         long nanos;
+        final WorkfaceRound workfaces = new WorkfaceRound();
         long totalPaths;
         long cacheHits;
         final Map<UUID, ResidentBudget> residents = new HashMap<>();
@@ -286,6 +359,7 @@ public final class ConstructionPlanningBudget {
             paths = 0;
             egress = 0;
             nanos = 0;
+            workfaces.tick(now);
             residents.entrySet().removeIf(entry -> now - entry.getValue().lastSeen > ABANDONED_PLAN_TICKS);
             waiters.removeIf(id -> !residents.containsKey(id));
         }

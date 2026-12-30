@@ -33,6 +33,12 @@ public final class RoadEarthworkService {
                 || s.formalBlueprints().stream().anyMatch(b->!b.cancellationQueued() && b.containsColumn(p));
     }
     public static boolean permitted(ServerLevel level,SettlementRecord s,BlockPos p) {
+        // Even before the bridge is built, the walking deck fixes this
+        // column. A raised shoulder in the air above it would sever the
+        // crossing when the real stairs arrive from the bank.
+        if(BridgeService.column(s,p) && s.terrain().bridgeSurface(p)==null)return false;
+        if(com.hkin.exiledsettlement.fortification.FortificationService.passage(s,p))return com.hkin.exiledsettlement.fortification.FortificationService.roadReady(level,s,p);
+        var wall=PublicGroundService.wallTargetAt(s,p);if(wall!=null&&wall!=p.getY())return false;
         if(InstantTerrainService.active(s)){
             if(p.getY()<=level.getMinBuildHeight() || p.getY()+ROAD_CLEARANCE_HEIGHT>=level.getMaxBuildHeight()
                     || !level.hasChunkAt(p) || !s.contains(p) || InstantTerrainService.reserved(s,p))return false;
@@ -68,7 +74,16 @@ public final class RoadEarthworkService {
         }
         return true;
     }
+    /** Naturally spreading plants that a road crew may clear above an
+     * authorised road. This scope never extends to a structure or a crop. */
+    public static boolean undergrowth(BlockState state){
+        return (TerrainService.soft(state) || state.is(Blocks.VINE))
+                && !state.hasBlockEntity() && state.getFluidState().isEmpty()
+                && !(state.getBlock() instanceof CropBlock || state.getBlock() instanceof StemBlock
+                || state.getBlock() instanceof AttachedStemBlock);
+    }
     public static boolean plannable(ServerLevel level,SettlementRecord s,BlockPos p) {
+        if(com.hkin.exiledsettlement.fortification.FortificationService.passage(s,p))return com.hkin.exiledsettlement.fortification.FortificationService.roadReady(level,s,p);
         if(!permitted(level,s,p))return false;
         if(InstantTerrainService.active(s))return true;
         var bridge=BridgeService.owner(s,p);
@@ -76,19 +91,41 @@ public final class RoadEarthworkService {
         boolean bridgeApproach=BridgeRoadConnections.approachGap(level,s,p);
         if(BridgeService.waterSpan(level,p) && !bridgeApproach)return false;
         if(AdaptiveRoadService.paidPassage(level,s,p) && AdaptiveRoadService.walkSurface(level,p)){
-            for(int h=1;h<=ROAD_CLEARANCE_HEIGHT;h++){var cover=level.getBlockState(p.above(h));if(!cover.isAir() && !TerrainService.soft(cover) && !ResidentTreeFelling.plannable(level,s,p.above(h)) && !ownedPublicObstacle(level,s,p.above(h)))return false;}
+            for(int h=1;h<=ROAD_CLEARANCE_HEIGHT;h++){var cover=level.getBlockState(p.above(h));if(!cover.isAir() && !undergrowth(cover) && !ResidentTreeFelling.plannable(level,s,p.above(h)) && !ownedPublicObstacle(level,s,p.above(h)))return false;}
             return true;
         }
+        // Cutting the highest soil also entails felling its tree, even
+        // when the entire trunk is outside the headroom of the road.
+        var roof = p.above(clearanceHeight(s,p));
+        var tree = TreeSurvey.supportedTree(level, roof, level.getBlockState(roof));
+        if (tree != null && !ResidentTreeFelling.plannable(level,s,tree)) return false;
         for(int y=0;y<=clearanceHeight(s,p);y++) {
             var state=level.getBlockState(p.above(y));
-            if(TerrainService.replaceableWater(state))return false;
-            if(!state.getFluidState().isEmpty() || !TerrainService.natural(state) && !ResidentTreeFelling.plannable(level,s,p.above(y)) && !state.is(Blocks.DIRT_PATH)
+            // Only the measured bridge-to-shore gap can displace water,
+            // and only up to the finished plane. Never drain headroom.
+            if(TerrainService.replaceableWater(state)
+                    || com.hkin.exiledsettlement.terrain.TerrainSurface.frozenWater(level,p.above(y))){
+                if(y==0 && bridgeApproach)continue;
+                return false;
+            }
+            // A nominal four-block opening below a spring would break
+            // its only seal. Search for a lower grade or another column.
+            if(y>0 && !state.isAir() && !com.hkin.exiledsettlement.terrain.TerrainSurface.dryOpening(level,p.above(y)))return false;
+            // An existing village path may carry a new route at its own
+            // height. A planned crossing does not authorize excavating it.
+            if(!state.getFluidState().isEmpty() || !TerrainService.natural(state) && !(y>0 && undergrowth(state)) && !ResidentTreeFelling.plannable(level,s,p.above(y))
+                    && !(y==0 && state.is(Blocks.DIRT_PATH))
                     && !AdaptiveRoadService.editableSurface(level,s,p.above(y))
                     && !s.terrain().supersededPaid(p.above(y),state) && !ownedPublicObstacle(level,s,p.above(y)))return false;
         }
         int bottom=p.getY()-1;
         while(bottom>=level.getMinBuildHeight() && (!com.hkin.exiledsettlement.terrain.TerrainSurface.ground(level,p.atY(bottom)) || TreeSurvey.candidate(level.getBlockState(p.atY(bottom))))) {
             var state=level.getBlockState(p.atY(bottom));
+            if(com.hkin.exiledsettlement.terrain.TerrainSurface.frozenWater(level,p.atY(bottom))){
+                if(!bridgeApproach)return false;
+                bottom--;
+                continue;
+            }
             if(TerrainService.replaceableWater(state) && !bridgeApproach)return false;
             if(!state.getFluidState().isEmpty() && !(bridgeApproach && TerrainService.replaceableWater(state)) || !TerrainService.natural(state) && !TerrainService.replaceableWater(state) && !ResidentTreeFelling.plannable(level,s,p.atY(bottom))
                     && !AdaptiveRoadService.editableSurface(level,s,p.atY(bottom)))return false;
@@ -97,8 +134,18 @@ public final class RoadEarthworkService {
         return bottom>=level.getMinBuildHeight();
     }
     public static double effort(ServerLevel level,SettlementRecord s,BlockPos p) {
-        if(BridgeService.span(level,s,p))return BridgeService.ready(level,s,p)?0:6;
-        var target=PublicGroundService.planningTargetAt(s,p);double cost=target==null?0:Math.abs(target-p.getY())*48D;
+        return effort(level,s,p,true);
+    }
+    /** Terrain feasibility prices the actual excavation and supports.
+     * The preference for a proposed public plane belongs to grading and
+     * comparison. Recharging it per search edge repels every path from
+     * an unbuilt plateau, even when a ramp is physically possible. */
+    static double constructionEffort(ServerLevel level,SettlementRecord s,BlockPos p) {
+        return effort(level,s,p,false);
+    }
+    private static double effort(ServerLevel level,SettlementRecord s,BlockPos p,boolean compareGrade) {
+        if(BridgeService.span(level,s,p))return 0; // already funded, independent of construction progress
+        var target=compareGrade?PublicGroundService.planningTargetAt(s,p):null;double cost=target==null?0:Math.abs(target-p.getY())*48D;
         if(AutoRoadService.safeCell(level,s,p))return cost;
         if(FarmEarthworkPlan.soil(level.getBlockState(p)) || level.getBlockState(p).is(Blocks.DIRT_PATH)){
             boolean open=true;
@@ -110,12 +157,17 @@ public final class RoadEarthworkService {
         int bottom=p.getY()-1;while(bottom>=level.getMinBuildHeight() && (!com.hkin.exiledsettlement.terrain.TerrainSurface.ground(level,p.atY(bottom)) || TreeSurvey.candidate(level.getBlockState(p.atY(bottom))))){cost++;bottom--;}
         return cost;
     }
-    /** A recorded paid public barrier may be removed for a road; unowned/player replacements may not. */
+    /** Public clearance owns recorded soil and retaining blocks as well
+     * as the parapet. Require a matching live receipt and never clear
+     * an independent structure, player edit or another road's surface. */
     public static boolean ownedPublicObstacle(ServerLevel level,SettlementRecord s,BlockPos at){
         if(!level.hasChunkAt(at) || s.terrain().suppressed.contains(at.asLong()) || PlayerRoadEdits.retained(level,at)
                 || PlayerRoadEdits.holding(level,at) || BridgeService.column(s,at))return false;
         var state=level.getBlockState(at);
-        return TerrainSurface.barrier(state) && state.getFluidState().isEmpty()
+        if(!state.getFluidState().isEmpty() || state.hasBlockEntity() || state.getDestroySpeed(level,at)<0
+                || PublicGroundService.fixedRoad(level,s,at))return false;
+        boolean ground=TerrainSurface.ground(level,at,state) && !s.terrain().escapeSupport(at,state);
+        return (TerrainSurface.barrier(state) || ground)
                 && (s.terrain().registeredPublicPaid(at,state)||s.terrain().supersededPaid(at,state));
     }
     /** Recorded obsolete caps and their paid bases above a new road plane, including above headroom. */
@@ -130,7 +182,29 @@ public final class RoadEarthworkService {
         }
         steps.sort(Comparator.comparingInt((TerrainProject.Step x)->x.position().getY()).reversed());return steps;
     }
+    /** A path met in the world is a usable road. Only an owned,
+     * editable one may be reshaped to take a stair. */
+    static boolean retainedPath(ServerLevel level,SettlementRecord s,BlockPos p){
+        return level.hasChunkAt(p) && level.getBlockState(p).is(Blocks.DIRT_PATH)
+                && !AdaptiveRoadService.editableSurface(level,s,p);
+    }
+
+    static boolean fitsStair(ServerLevel level,SettlementRecord s,BlockPos low,BlockPos high){
+        var d=Direction.fromDelta(high.getX()-low.getX(),0,high.getZ()-low.getZ());
+        if(d==null || d.getAxis().isVertical())return false;
+        for(int side=-1;side<=1;side++)
+            if(retainedPath(level,s,high.relative(d.getClockWise(),side)))return false;
+        return true;
+    }
+
+    static boolean pathConflict(ServerLevel level,SettlementRecord s,AutoRoadState.Route route){
+        for(var p:route.cells)if(retainedPath(level,s,p)
+                && routeSurfaceTarget(level,route,p).getBlock() instanceof StairBlock)return true;
+        return false;
+    }
+
     public static BlockState surfaceTarget(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos p){
+        if(com.hkin.exiledsettlement.fortification.FortificationService.passage(s,p))return null;
         var bridge=BridgeService.target(s,p);if(bridge!=null)return bridge;
         if(PlayerRoadEdits.retained(level,p))return null;
         // Public workers own the fill and any stair orientation. Roads wait, then reuse it.
@@ -161,18 +235,20 @@ public final class RoadEarthworkService {
                 return stair.setValue(StairBlock.FACING,facing).setValue(StairBlock.HALF,net.minecraft.world.level.block.state.properties.Half.BOTTOM);
             }
         }
-        return Blocks.DIRT.defaultBlockState();
+        var bed=level.getBlockState(p);
+        return RoadSurfaceProfile.flatBase(level,p,bed)?bed:Blocks.DIRT.defaultBlockState();
     }
     /** Registration alone is insufficient when a stair must be turned or removed. */
     public static boolean surfaceReady(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos p){
         if(BridgeService.owner(s,p)!=null)return BridgeService.ready(level,s,p) && RoadSurfaceProfile.connected(level,route,p);
-        if(!AutoRoadService.safeCell(level,s,p))return false;
-        if(!obsoleteClears(level,s,p).isEmpty())return false;
+        return AutoRoadService.safeCell(level,s,p) && clearanceReady(level,s,p)
+                && obsoleteClears(level,s,p).isEmpty() && RoadSurfaceProfile.connected(level,route,p)
+                && surfaceMatches(level,s,route,p);
+    }
+    static boolean surfaceMatches(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos p){
+        if(!RoadSurfaceProfile.usable(level,p))return false;
         var desired=surfaceTarget(level,s,route,p);
-        if(desired==null)return RoadSurfaceProfile.connected(level,route,p);
-        var actual=level.getBlockState(p);
-        if(!RoadSurfaceProfile.connected(level,route,p))return false;
-        return geometryMatches(level,route,p,actual,desired);
+        return desired==null || geometryMatches(level,route,p,level.getBlockState(p),desired);
     }
     private static boolean geometryMatches(ServerLevel level,AutoRoadState.Route route,BlockPos p,BlockState actual,BlockState desired){
         if(desired.getBlock() instanceof StairBlock)return RoadSurfaceProfile.equivalent(level,p,actual,desired)
@@ -202,8 +278,9 @@ public final class RoadEarthworkService {
         return ROAD_CLEARANCE_HEIGHT;
     }
     public static boolean clearanceReady(ServerLevel level,SettlementRecord s,BlockPos at){
+        if(com.hkin.exiledsettlement.fortification.FortificationService.passage(s,at))return com.hkin.exiledsettlement.fortification.FortificationService.roadReady(level,s,at);
         for(int h=1;h<=clearanceHeight(s,at);h++){var p=at.above(h);if(!level.hasChunkAt(p))return false;
-            var cover=level.getBlockState(p);if(!cover.getFluidState().isEmpty() || !cover.getCollisionShape(level,p).isEmpty())return false;}
+            if(!level.getBlockState(p).isAir())return false;}
         return true;
     }
     /** Rounded centerlines may turn diagonally, but residents still need a real orthogonal landing. */
@@ -224,7 +301,7 @@ public final class RoadEarthworkService {
     }
     public static void tickLevel(ServerLevel level) {
         var data=SettlementSavedData.get(level);
-        for(var s:data.settlements()) {
+        for(var s:data.simulation(level)) {
             // Old one-column road orders may retain only a former parent ID after a replan.
             // Drop their intent when every target now belongs to a formal footprint; keep all paid blocks.
             if(level.getGameTime()%100==0)for(var project:s.terrain().projects.values())
@@ -241,7 +318,9 @@ public final class RoadEarthworkService {
                     && s.autoRoads().routes.values().stream().noneMatch(r->!r.suppressed && r.building.equals(route.building) && project.dependencies.contains(r.id))) {
                 project.dependencies.remove(route.building);if(project.dependencies.isEmpty()){project.cancelled=true;var site=s.blueprint(project.id);if(site!=null)site.queueCancellation();}
             }
+            OptionalWorkBudget.expire(s,level.getGameTime());
             if(!AutoRoadService.allowed(s))continue;
+            if(level.getGameTime()%20==0 && OptionalWorkBudget.releaseForecasts(s))data.touch();
             for(var route:s.autoRoads().routes.values())if(!route.suppressed && com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),route.id,20,11)) {
                 route.accessConnected=accessBlocker(level,s,route).isEmpty();
                 if(!AutoRoadService.required(s,route))continue;
@@ -249,20 +328,21 @@ public final class RoadEarthworkService {
                 // not paid paving. Mixing those states makes the 100-tick paving
                 // review rewind long preparation scans forever.
                 for(int i=0;i<route.cells.size();i++)if(AutoRoadService.laidCell(level,s,route,route.cells.get(i)))route.completed.set(i);else {
-                    if(route.completed.get(i) && !RoadSurfaceProfile.usable(level,route.cells.get(i))){route.repairs.set(i);route.admitted.set(i);route.earthworkCursor=Math.min(route.earthworkCursor,i);}
+                    if(route.completed.get(i) && !RoadSurfaceProfile.usable(level,route.cells.get(i))){route.repairs.set(i);route.earthworkCursor=Math.min(route.earthworkCursor,i);}
                     route.completed.clear(i);
                 }
                 route.progress=0;route.advance();
             }
             for(var route:s.autoRoads().routes.values())if(!route.suppressed && com.hkin.exiledsettlement.util.TickCadence.due(level.getGameTime(),route.id,100,13)){
                 for(int i=0;i<route.cells.size();i++)if(level.hasChunkAt(route.cells.get(i))){
-                    var at=route.cells.get(i);boolean paid=AutoRoadService.laidCell(level,s,route,at);
-                    if(paid){route.completed.set(i);
+                    var at=route.cells.get(i);boolean paid=AutoRoadService.pavementIntact(level,s,route,at);
+                    if(paid){
+                        route.completed.set(i,surfaceReady(level,s,route,at));
                         if(clearanceReady(level,s,at))route.repairs.clear(i);
                         else {route.repairs.set(i);route.earthworkCursor=Math.min(route.earthworkCursor,i);}
                     }else {
                         boolean existing=route.completed.get(i) || route.repairs.get(i);
-                        if(existing && !RoadSurfaceProfile.usable(level,at)){route.repairs.set(i);route.admitted.set(i);}
+                        if(existing && !RoadSurfaceProfile.usable(level,at)){route.repairs.set(i);}
                         route.completed.clear(i);
                         if(existing){route.earthworkCursor=Math.min(route.earthworkCursor,i);route.reviewAfter=0;}
                     }

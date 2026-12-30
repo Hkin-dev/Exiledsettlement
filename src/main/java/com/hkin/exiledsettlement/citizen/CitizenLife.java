@@ -17,6 +17,18 @@ public final class CitizenLife {
     public String task = "";
     public UUID destination;
     public UUID deliveryHome;
+    /** Backpack cells used for this trip. No inventory is stored here. */
+    public long deliverySlots;
+    public boolean deliverySlot(int slot) {
+        return deliveryHome!=null && (deliverySlots & (1L << slot))!=0;
+    }
+    /** Use the resident's own stacks before assigning any part of the
+     * current shipment to their personal reserve, irrespective of slot order. */
+    public boolean reserveBefore(int other,int slot) {
+        if(deliverySlots==0 || deliveryHome==null)return other<slot;
+        boolean cargo=deliverySlot(slot);
+        return deliverySlot(other)==cargo?other<slot:cargo;
+    }
     public long taskStarted = -1;
     public int workTicks;
     public String cookingInput = "", cookingOutput = "", cookingFuel = "";
@@ -39,7 +51,7 @@ public final class CitizenLife {
         for (long eaten : dietDays) if (eaten <= day && day - eaten < window) count++;
         return count;
     }
-    public void clearTask() { task = ""; destination = null; deliveryHome = null; taskStarted = -1; workTicks = 0; stewardTarget = null; kilnFinalOutput="";kilnFinalCount=0; }
+    public void clearTask() { task = ""; destination = null; deliveryHome = null; deliverySlots = 0; taskStarted = -1; workTicks = 0; stewardTarget = null; kilnFinalOutput="";kilnFinalCount=0; }
     public CompoundTag save() {
         CompoundTag tag = new CompoundTag();
         tag.putLong("AgeDays", ageDays);
@@ -53,7 +65,10 @@ public final class CitizenLife {
         tag.putLongArray("DietDays", dietDays);
         tag.putString("Task", task);
         if (destination != null) tag.putUUID("Destination", destination);
-        if (deliveryHome != null) tag.putUUID("DeliveryHome", deliveryHome);
+        if (deliveryHome != null) {
+            tag.putUUID("DeliveryHome", deliveryHome);
+            if(deliverySlots!=0)tag.putLong("DeliverySlots",deliverySlots);
+        }
         tag.putLong("TaskStarted", taskStarted); tag.putInt("WorkTicks", workTicks);
         tag.putString("CookingInput", cookingInput); tag.putString("CookingOutput", cookingOutput);
         tag.putString("CookingFuel", cookingFuel); tag.putInt("CookingInputCount", cookingInputCount);
@@ -82,6 +97,7 @@ public final class CitizenLife {
         task = tag.getString("Task");
         destination = tag.hasUUID("Destination") ? tag.getUUID("Destination") : null;
         deliveryHome = tag.hasUUID("DeliveryHome") ? tag.getUUID("DeliveryHome") : null;
+        deliverySlots = deliveryHome==null?0L:tag.getLong("DeliverySlots");
         taskStarted = tag.contains("TaskStarted") ? tag.getLong("TaskStarted") : -1;
         workTicks = Math.max(0, Math.min(1200, tag.getInt("WorkTicks")));
         cookingInput = tag.getString("CookingInput"); cookingOutput = tag.getString("CookingOutput");

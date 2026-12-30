@@ -39,7 +39,7 @@ public final class ConstructionPlanService {
         if(blueprint.terrainProject()!=null || FarmEarthworkService.applies(blueprint) && (blueprint.earthworkPlan()==null || !blueprint.earthworkPlan().done())) {
             var local=List.copyOf(pending.subList(0,Math.min(MAX_PACKAGE_PLACEMENTS,pending.size())));
             Map<Item,Integer> materials=new LinkedHashMap<>();
-            for(var p:local) if(p.placement().material()!=null) materials.merge(p.placement().material(),1,Integer::sum);
+            for(var p:local) if(p.placement().material()!=null) materials.merge(p.placement().material(),p.placement().materialCount(),Integer::sum);
             var seed=local.getFirst();
             return new WorkPackage(seed.placement().position(),0,seed.placement().position().getY(),local,Collections.unmodifiableMap(materials));
         }
@@ -96,7 +96,7 @@ public final class ConstructionPlanService {
         Map<Item, Integer> requirements = new LinkedHashMap<>();
         for (BlueprintService.PendingPlacement placement : local) {
             Item material = placement.placement().material();
-            if (material != null) requirements.merge(material, 1, Integer::sum);
+            if (material != null) requirements.merge(material, placement.placement().materialCount(), Integer::sum);
         }
         return new WorkPackage(
                 seed.placement().position(), stage, layer,
@@ -137,7 +137,7 @@ public final class ConstructionPlanService {
         for (BlueprintService.PendingPlacement candidate : ordered) {
             Item material = candidate.placement().material();
             if (material == null) continue;
-            requirements.merge(material, 1, Integer::sum);
+            requirements.merge(material, candidate.placement().materialCount(), Integer::sum);
             materialPlacements++;
         }
         return new SupplyPlan(ordered.size(), materialPlacements,
@@ -154,7 +154,7 @@ public final class ConstructionPlanService {
         for (int i = project.cursor; i < project.steps.size(); i++) {
             if (project.finished.get(i) || project.abandoned.get(i)) continue;
             var step = project.steps.get(i);
-            if (step.fill()) remaining.put(step.position(), step.target().getBlock().asItem());
+            if (step.fill()) remaining.put(step.position(), project.input(step.target()));
         }
         Map<Item, Integer> requirements = new LinkedHashMap<>();
         for (var material : remaining.values()) {
@@ -168,19 +168,41 @@ public final class ConstructionPlanService {
     /** Related frozen orders share a delivery batch even when published one column at a time. */
     public static int relatedTerrainSupplyNeed(com.hkin.exiledsettlement.settlement.SettlementRecord settlement, com.hkin.exiledsettlement.terrain.TerrainProject own, Item material) {
         if (own == null) return 1;
-        int need = 0, limit = material.getDefaultMaxStackSize();
+        int limit = material.getDefaultMaxStackSize();
         var positions = new java.util.HashSet<BlockPos>();
-        for (var project : settlement.terrain().projects.values()) {
-            if (project.cancelled || project.completed || project != own
-                    && java.util.Collections.disjoint(project.dependencies, own.dependencies)) continue;
-            for (int i = project.cursor; i < project.steps.size(); i++) {
-                var step = project.steps.get(i);
-                if (!project.finished.get(i) && !project.abandoned.get(i) && step.fill()
-                        && step.target().getBlock().asItem() == material && positions.add(step.position())
-                        && ++need >= limit) return limit;
+        visitRelated(settlement,own,p -> collectRelatedDemand(p,material,limit,positions));
+        return Math.max(1, positions.size());
+    }
+
+    /** Live delivery and raw geometry queries share the same active order traversal. */
+    public static void visitRelated(com.hkin.exiledsettlement.settlement.SettlementRecord settlement,
+            com.hkin.exiledsettlement.terrain.TerrainProject own,
+            java.util.function.Predicate<com.hkin.exiledsettlement.terrain.TerrainProject> full) {
+        // Visit the same own/dependency/history order lazily. A full stack from
+        // an early order must not first allocate a union of every old sibling.
+        var visited = new java.util.HashSet<com.hkin.exiledsettlement.terrain.TerrainProject>();
+        if(settlement.terrain().projects.get(own.id)==own){
+            visited.add(own);
+            if (full.test(own)) return;
+        }
+        for (var dependency : own.dependencies) {
+            for (var project : settlement.terrain().dependingOn(dependency)) {
+                // The index supplies the shared dependency. Completed history has no outstanding material.
+                if (project.cancelled || project.completed || !visited.add(project)) continue;
+                if (full.test(project)) return;
             }
         }
-        return Math.max(1, need);
+    }
+    private static boolean collectRelatedDemand(com.hkin.exiledsettlement.terrain.TerrainProject project,
+            Item material,int limit,Set<BlockPos> positions){
+        if(project.cancelled || project.completed)return false;
+        for(int i=project.cursor;i<project.steps.size();i++){
+            var step=project.steps.get(i);
+            if(!project.finished.get(i) && !project.abandoned.get(i) && step.fill()
+                    && project.input(step.target())==material && positions.add(step.position())
+                    && positions.size()>=limit)return true;
+        }
+        return false;
     }
 
     public record WorkPackage(

@@ -37,14 +37,18 @@ public final class LayeredMinePlan {
         }
         return result;
     }
-    private static final List<Cell> INITIAL=loadInitial();
-    private static List<Cell> loadInitial() {
+    private static final List<Cell> INITIAL = loadInitial("initial");
+    private static final List<Cell> HEADFRAME = loadInitial("initial_v3");
+    private static List<Cell> loadInitial(String name) {
         var out=new ArrayList<Cell>();
-        for(var row:read("initial").getAsJsonArray()){var obj=row.getAsJsonObject();
+        for(var row:read(name).getAsJsonArray()){var obj=row.getAsJsonObject();
             out.add(new Cell(pos(obj,"position"),state(obj.get("state").getAsString())));}
         return List.copyOf(out);
     }
     public static List<Cell> initial(){return INITIAL;}
+    public static List<Cell> initial(int templateVersion) {
+        return templateVersion >= 3 ? HEADFRAME : INITIAL;
+    }
     private static final JsonObject MODULES=read("expansion").getAsJsonObject();
     public static int firstSize(){return MODULES.getAsJsonArray("first").size();}
     public static int repeatSize(){return MODULES.getAsJsonArray("repeat").size();}

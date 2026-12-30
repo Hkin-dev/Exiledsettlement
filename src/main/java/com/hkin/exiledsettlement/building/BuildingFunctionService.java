@@ -40,18 +40,30 @@ public final class BuildingFunctionService {
         }
     }
 
+    /** Each building keeps its five-second inspection interval, including across additions and removals. */
+    public static void tickScheduled(ServerLevel level, int serverTick) {
+        var data = SettlementSavedData.get(level);
+        int phase = Math.floorMod(serverTick, VALIDATION_INTERVAL_TICKS);
+        for (var settlement : data.simulation(level)) {
+            if (!settlement.active()) continue;
+            boolean changed = false;
+            for (var building : settlement.buildings()) {
+                if (building.active() && !building.demolitionQueued()
+                        && Math.floorMod(building.id().hashCode(), VALIDATION_INTERVAL_TICKS) == phase)
+                    changed |= validateBuilding(level, settlement, building);
+            }
+            if (changed || phase == 0) refreshAssignments(data, settlement, changed);
+        }
+    }
+
     public static void validateSettlement(ServerLevel level, SettlementSavedData data, SettlementRecord settlement) {
         boolean changed = false;
         for (BuildingRecord building : settlement.buildings()) {
             if (building.active() && !building.demolitionQueued()) {
-                changed |= validateBuilding(level, building);
+                changed |= validateBuilding(level, settlement, building);
             }
         }
-        changed |= settlement.refreshHousingAssignments();
-        ProfessionAssignmentService.refresh(data, settlement);
-        if (changed) {
-            data.touch();
-        }
+        refreshAssignments(data, settlement, changed);
     }
 
     public static void validateSingle(
@@ -60,7 +72,11 @@ public final class BuildingFunctionService {
             SettlementRecord settlement,
             BuildingRecord building
     ) {
-        boolean changed = building.demolitionQueued() ? false : validateBuilding(level, building);
+        boolean changed = building.demolitionQueued() ? false : validateBuilding(level, settlement, building);
+        refreshAssignments(data, settlement, changed);
+    }
+
+    private static void refreshAssignments(SettlementSavedData data, SettlementRecord settlement, boolean changed) {
         changed |= settlement.refreshHousingAssignments();
         ProfessionAssignmentService.refresh(data, settlement);
         if (changed) {
@@ -68,23 +84,50 @@ public final class BuildingFunctionService {
         }
     }
 
-    private static boolean validateBuilding(ServerLevel level, BuildingRecord building) {
+    private static boolean validateBuilding(ServerLevel level, SettlementRecord settlement, BuildingRecord building) {
+        boolean changed=inspectFunction(level,settlement,building);
+        // A resident must not be reserved just to acknowledge a repair that
+        // the owner or another project has already completed.
+        if (!building.repairPositions().isEmpty()) {
+            for (var at : List.copyOf(building.repairPositions())) {
+                if (settlement.repairs.inspect(level,settlement,building,at).resolved())
+                    changed |= BuildingRepairService.clearRepair(settlement,building,at);
+            }
+        }
+        return changed;
+    }
+
+    private static boolean inspectFunction(ServerLevel level, SettlementRecord settlement, BuildingRecord building) {
         BlockPos anchor = building.position();
         if (!level.hasChunkAt(anchor)) {
             return false;
         }
 
-        if(building.productionSite()!=null)return validateProductionSite(level,building);
+        // A partial scan during ticket handover must not evict a household or erase a job.
+        if (building.type() == BuildingType.STARTER_CAMP || building.type().isHouse() || building.primaryMaterials()) {
+            var min = building.minCorner();
+            var max = building.maxCorner();
+            for (int x=(min.getX()-1)>>4; x<=((max.getX()+1)>>4); x++)
+                for (int z=(min.getZ()-1)>>4; z<=((max.getZ()+1)>>4); z++)
+                    if (level.getChunkSource().getChunkNow(x,z) == null) return false;
+            if (building.type() == BuildingType.STARTER_CAMP)
+                for (var entry : BlueprintTemplates.entrancesForBuilding(building))
+                    for (int i=-1; i<=1; i++)
+                        if (!level.hasChunkAt(entry.position().relative(entry.outward(),i))) return false;
+        }
+        boolean maintenance = BuildingRepairService.irrigationMaintenance(level,settlement,building);
+        if(building.productionSite()!=null)return validateProductionSite(level,building) | maintenance;
         if(building.region()!=null)return com.hkin.exiledsettlement.region.ProductionRegionService.validate(level,building);
         refreshDynamicBlockShapes(level, building);
 
         return switch (building.type()) {
+            case CITY_WALL, CITY_GATE -> com.hkin.exiledsettlement.fortification.FortificationService.validate(level,building);
             case HOUSE, HOUSE_2, HOUSE_3, ADVANCED_HOUSE_1, ADVANCED_HOUSE_2, ADVANCED_HOUSE_3,
                     SPRUCE_HOME, GALLERY_HOME, COURTYARD_HOME, STARTER_CAMP, APARTMENT -> validateHouse(level, building);
             case WAREHOUSE, MARKET -> validateWarehouse(level, building);
             case SCHOOL -> com.hkin.exiledsettlement.settlement.TeachingService.validateSchool(level, building);
             case CHURCH -> com.hkin.exiledsettlement.settlement.PriestProductionService.validateChurch(level, building);
-            case FARM_FIELD, MELON_FIELD -> validateFarmField(level, building);
+            case FARM_FIELD, MELON_FIELD -> validateFarmField(level, building) | maintenance;
             case PASTURE_AREA -> validatePasture(level, building);
             case HUNTING_LODGE -> validateWorkplace(level, building, 2);
             case TOOL_WORKSHOP -> validateWorkplace(level, building, 4);
@@ -92,7 +135,7 @@ public final class BuildingFunctionService {
             case FORESTER_LODGE -> validateWorkplace(level, building, 2);
             case TREE_FARM -> validateTreeFarm(level, building);
             case TOWN_HALL -> validateWorkplace(level, building, 0);
-            case FISHING_HUT -> validateFishingHut(level, building);
+            case FISHING_HUT -> validateFishingHut(level, settlement, building);
             case BRICK_KILN -> validateKiln(level, building);
             case MINE -> validateWorkplace(level, building, 10);
             case TAVERN, RESTAURANT -> validateWorkplace(level, building,
@@ -108,9 +151,8 @@ public final class BuildingFunctionService {
     }
 
     private static void refreshDynamicBlockShapes(ServerLevel level, BuildingRecord building) {
-        if (!BlueprintTemplates.supports(building.type())) return;
-        var template = BlueprintTemplates.createForBuilding(building);
-        BlueprintBlockStateResolver.refreshCompleted(level,template);
+        if (!BlueprintTemplates.hasTemplate(building)) return;
+        BlueprintBlockStateResolver.refreshCompleted(level, building);
     }
 
     private static boolean validateHouse(ServerLevel level, BuildingRecord building) {
@@ -138,7 +180,7 @@ public final class BuildingFunctionService {
         if (building.type() == BuildingType.STARTER_CAMP && building.templateVersion() >= 3) {
             // Open tents use a real, supported entrance instead of an artificial door.
             entrances.clear();
-            for (var entrance : BlueprintTemplates.createForBuilding(building).entrances()) {
+            for (var entrance : BlueprintTemplates.entrancesForBuilding(building)) {
                 boolean clear = true;
                 for (int step = -1; step <= 1; step++) {
                     var p = entrance.position().relative(entrance.outward(), step);
@@ -164,7 +206,7 @@ public final class BuildingFunctionService {
         // box also contains a furnace, which must not become shared storage.
         // Keep version 3's historical container scan unchanged.
         for (var p : BlockPos.betweenClosed(building.minCorner(), building.maxCorner()))
-            if (level.hasChunkAt(p) && level.getBlockEntity(p) instanceof Container
+            if (level.hasChunkAt(p) && WarehouseInventoryService.storageBox(level.getBlockEntity(p))
                     && (building.templateVersion() < 4 || level.getBlockState(p).is(net.minecraft.world.level.block.Blocks.BARREL)))
                 containers.add(p.immutable());
         return containers.isEmpty()
@@ -174,10 +216,10 @@ public final class BuildingFunctionService {
 
     private static boolean validateFarmField(ServerLevel level, BuildingRecord building) {
         List<BlockPos> farmland = new ArrayList<>();
-        int minX = building.minCorner().getX();
-        int maxX = building.maxCorner().getX();
-        int minZ = building.minCorner().getZ();
-        int maxZ = building.maxCorner().getZ();
+        int minX = building.workingLand().min().getX();
+        int maxX = building.workingLand().max().getX();
+        int minZ = building.workingLand().min().getZ();
+        int maxZ = building.workingLand().max().getZ();
         int groundY = building.position().getY() - 1;
         for (int x = minX+1; x < maxX; x++) {
             for (int z = minZ+1; z < maxZ; z++) {
@@ -194,8 +236,8 @@ public final class BuildingFunctionService {
     private static boolean validatePasture(ServerLevel level, BuildingRecord building) {
         var barrier=productionBarriers(level,building,BlueprintTemplates.createForBuilding(building));
         int usable=0;
-        for(int x=building.minCorner().getX()+1;x<building.maxCorner().getX();x++)
-            for(int z=building.minCorner().getZ()+1;z<building.maxCorner().getZ();z++)
+        for(int x=building.workingLand().min().getX()+1;x<building.workingLand().max().getX();x++)
+            for(int z=building.workingLand().min().getZ()+1;z<building.workingLand().max().getZ();z++)
                 if(usablePastureGround(level,new BlockPos(x,building.position().getY()-1,z)))usable++;
         boolean ready=barrier.closed() && !barrier.gates().isEmpty() && usable>0;
         return building.updateFunction(ready,ready?BuildingStatus.OPERATIONAL:BuildingStatus.REGISTERED_ONLY,
@@ -205,10 +247,10 @@ public final class BuildingFunctionService {
     private static boolean validateTreeFarm(ServerLevel level, BuildingRecord building) {
         List<BlockPos> servicePositions = new ArrayList<>();
         int y = building.position().getY();
-        int minX = building.minCorner().getX();
-        int maxX = building.maxCorner().getX();
-        int minZ = building.minCorner().getZ();
-        int maxZ = building.maxCorner().getZ();
+        int minX = building.workingLand().min().getX();
+        int maxX = building.workingLand().max().getX();
+        int minZ = building.workingLand().min().getZ();
+        int maxZ = building.workingLand().max().getZ();
         for (int x = minX + 1; x < maxX; x++) {
             for (int z = minZ + 1; z < maxZ; z++) {
                 BlockPos ground = new BlockPos(x, y - 1, z);
@@ -285,9 +327,7 @@ public final class BuildingFunctionService {
             }else {
                 closed=false;
                 // Queue a normal paid repair only for a missing piece. Existing player blocks are not auto-replaced.
-                if(actual.isAir() && settlement!=null && !settlement.terrain().suppressed.contains(at.asLong())
-                        && !MobRecoveryService.owns(settlement,at) && !settlement.community().danger(at)
-                        && !com.hkin.exiledsettlement.blueprint.BuildingWorkPolicy.automaticForbidden(settlement,null,at))
+                if(actual.isAir() && settlement!=null && BuildingRepairService.automaticAt(settlement,at))
                     changed|=building.markDamaged(at);
             }
         }
@@ -302,7 +342,7 @@ public final class BuildingFunctionService {
                 continue;
             }
             BlockEntity blockEntity = level.getBlockEntity(cursor);
-            if (blockEntity instanceof Container container) {
+            if (WarehouseInventoryService.storageBox(blockEntity) && blockEntity instanceof Container container) {
                 containers.add(cursor.immutable());
                 slots += container.getContainerSize();
             }
@@ -333,21 +373,15 @@ public final class BuildingFunctionService {
                 containers.add(cursor.immutable());
             }
         }
-        return containers.isEmpty()
-                ? building.updateFunction(false, BuildingStatus.MISSING_CONTAINER, 0, List.of())
+        boolean kitchen=com.hkin.exiledsettlement.settlement.CommunityCookingService.offersMeals(building);
+        boolean missing=containers.isEmpty() || kitchen && containers.stream()
+                .noneMatch(at->level.getBlockState(at).is(net.minecraft.world.level.block.Blocks.SMOKER));
+        return missing ? building.updateFunction(false, BuildingStatus.MISSING_CONTAINER, 0, List.of())
                 : building.updateFunction(true, BuildingStatus.OPERATIONAL, workerCapacity, containers);
     }
 
-    private static boolean validateFishingHut(ServerLevel level, BuildingRecord building) {
-        boolean waterNearby = false;
-        for (BlockPos cursor : BlockPos.betweenClosed(
-                building.position().offset(-10, -3, -10), building.position().offset(10, 3, 10))) {
-            if (level.hasChunkAt(cursor) && level.getFluidState(cursor).is(FluidTags.WATER)) {
-                waterNearby = true;
-                break;
-            }
-        }
-        if (!waterNearby) {
+    private static boolean validateFishingHut(ServerLevel level, SettlementRecord town, BuildingRecord building) {
+        if (!com.hkin.exiledsettlement.settlement.FishingGround.available(level,town,building.position())) {
             return building.updateFunction(false, BuildingStatus.MISSING_WATER, 0, List.of());
         }
         return validateWorkplace(level, building, 2);

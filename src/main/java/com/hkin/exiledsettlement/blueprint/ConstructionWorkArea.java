@@ -16,6 +16,7 @@ public final class ConstructionWorkArea {
 
     public static synchronized BuildingBlueprintTemplate template(BuildingBlueprintTemplate base) {
         if(base.terrainWork() || FULL.contains(base))return base;
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(base.type()))return CACHE.computeIfAbsent(base,com.hkin.exiledsettlement.fortification.FortificationService::workTemplate);
         return CACHE.computeIfAbsent(base,ConstructionWorkArea::build);
     }
     public static synchronized boolean full(BuildingBlueprintTemplate template) { return FULL.contains(template); }
@@ -23,15 +24,17 @@ public final class ConstructionWorkArea {
         int floor=base.entrances().stream().mapToInt(e->e.position().getY()-1).min().orElse(base.anchor().getY()-1);
         int top=Math.max(base.maxCorner().getY(),floor+6);
         var placements=new ArrayList<BlueprintPlacement>();
+        // Ground aprons remain part of the foundation but do not require clearing the air above.
+        int inset = base.constructionClearanceInset();
         // Visit top-down so loose natural obstacles are not left floating over the worksite.
-        for(int y=top;y>floor;y--)for(int x=base.minCorner().getX();x<=base.maxCorner().getX();x++)
-            for(int z=base.minCorner().getZ();z<=base.maxCorner().getZ();z++) {
+        for(int y=top;y>floor;y--)for(int x=base.minCorner().getX()+inset;x<=base.maxCorner().getX()-inset;x++)
+            for(int z=base.minCorner().getZ()+inset;z<=base.maxCorner().getZ()-inset;z++) {
                 var at=new BlockPos(x,y,z);
                 if(base.placementAt(at)==null)placements.add(new BlueprintPlacement(at,Blocks.AIR.defaultBlockState(),null,BlueprintPlacementMode.CLEARANCE));
             }
         placements.addAll(base.placements());
         var result=new BuildingBlueprintTemplate(base.type(),base.anchor(),base.facing(),base.width(),base.depth(),base.height(),
-                base.minCorner(),base.maxCorner(),base.transitionMargin(),placements,base.entrances());
+                base.minCorner(),base.maxCorner(),base.transitionMargin(),placements,base.entrances(),inset);
         FULL.add(result);return result;
     }
 }

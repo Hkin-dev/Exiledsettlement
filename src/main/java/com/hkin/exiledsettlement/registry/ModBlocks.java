@@ -111,6 +111,10 @@ public final class ModBlocks {
                 .ignitedByLava();
     }
 
+    public static final DeferredBlock<com.hkin.exiledsettlement.fortification.CityGateBlock> CITY_GATE_PANEL = BLOCKS.registerBlock(
+            "city_gate_panel", com.hkin.exiledsettlement.fortification.CityGateBlock::new,
+            BlockBehaviour.Properties.of().mapColor(MapColor.WOOD).sound(SoundType.WOOD).noOcclusion().strength(3.0F,6.0F));
+
     private ModBlocks() {
     }
 }

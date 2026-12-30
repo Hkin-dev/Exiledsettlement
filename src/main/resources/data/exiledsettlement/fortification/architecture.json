@@ -1,0 +1,1833 @@
+{
+  "wall_wood": {
+    "1": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_log[axis=y]"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "2": [
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "3": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      }
+    ],
+    "4": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_log[axis=y]"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "5": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      }
+    ],
+    "6": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "7": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      }
+    ],
+    "8": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_log[axis=y]"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "9": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      }
+    ],
+    "10": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "11": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      }
+    ],
+    "12": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_log[axis=y]"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "13": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      }
+    ],
+    "14": [
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "15": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:stripped_spruce_log[axis=y]",
+        "replaces": "minecraft:spruce_log"
+      },
+      {
+        "height": 5,
+        "inward": 0,
+        "target": "minecraft:spruce_log[axis=y]"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ]
+  },
+  "wall_stone": {
+    "1": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "2": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "3": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "4": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "5": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "6": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "7": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "8": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "9": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "10": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "11": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "12": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "13": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "14": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "15": [
+      {
+        "height": 1,
+        "inward": 0,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 1,
+        "inward": 3,
+        "target": "minecraft:cobblestone",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 0,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 3,
+        "target": "minecraft:polished_andesite",
+        "replaces": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ]
+  },
+  "gate_wood": {
+    "1": [
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:lantern[hanging=true,waterlogged=false]"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "2": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 2,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 4,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_oak_log[axis=z]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_oak_log[axis=z]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "3": [
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "4": [
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "5": [
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "6": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 2,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 3,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 4,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=y]"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_oak_log[axis=z]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_oak_log[axis=z]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "7": [
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:lantern[hanging=true,waterlogged=false]"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 5,
+        "inward": 1,
+        "target": "minecraft:stripped_spruce_log[axis=x]"
+      },
+      {
+        "height": 6,
+        "inward": -2,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 1,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 6,
+        "inward": 2,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": -1,
+        "target": "minecraft:spruce_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:spruce_planks"
+      },
+      {
+        "height": 7,
+        "inward": 1,
+        "target": "minecraft:spruce_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:spruce_slab[type=bottom,waterlogged=false]"
+      }
+    ]
+  },
+  "gate_stone": {
+    "1": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 4,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:stone_brick_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": 3,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 3,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "2": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 4,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -2,
+        "target": "minecraft:lantern[hanging=true,waterlogged=false]"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": 5,
+        "target": "minecraft:lantern[hanging=true,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": -2,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 5,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 6,
+        "inward": 4,
+        "target": "minecraft:chiseled_stone_bricks"
+      }
+    ],
+    "3": [
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": 4,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "4": [
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 6,
+        "inward": 4,
+        "target": "minecraft:chiseled_stone_bricks"
+      }
+    ],
+    "5": [
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": 4,
+        "target": "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+      }
+    ],
+    "6": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 4,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -2,
+        "target": "minecraft:lantern[hanging=true,waterlogged=false]"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": 5,
+        "target": "minecraft:lantern[hanging=true,waterlogged=false]"
+      },
+      {
+        "height": 4,
+        "inward": -2,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 5,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:polished_andesite"
+      },
+      {
+        "height": 6,
+        "inward": -1,
+        "target": "minecraft:chiseled_stone_bricks"
+      },
+      {
+        "height": 6,
+        "inward": 4,
+        "target": "minecraft:chiseled_stone_bricks"
+      }
+    ],
+    "7": [
+      {
+        "height": 1,
+        "inward": -1,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 1,
+        "inward": 4,
+        "target": "minecraft:cobblestone"
+      },
+      {
+        "height": 2,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 2,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 3,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": -1,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 4,
+        "inward": 4,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 5,
+        "inward": -1,
+        "target": "minecraft:stone_brick_stairs[facing=south,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 5,
+        "inward": 4,
+        "target": "minecraft:stone_brick_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+      },
+      {
+        "height": 6,
+        "inward": 3,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 0,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 7,
+        "inward": 3,
+        "target": "minecraft:stone_bricks"
+      },
+      {
+        "height": 8,
+        "inward": 0,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      },
+      {
+        "height": 8,
+        "inward": 3,
+        "target": "minecraft:polished_andesite_slab[type=bottom,waterlogged=false]"
+      }
+    ]
+  }
+}

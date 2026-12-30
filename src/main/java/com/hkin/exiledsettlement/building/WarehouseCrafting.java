@@ -33,6 +33,9 @@ public final class WarehouseCrafting {
         } catch(java.io.IOException e) {throw new IllegalStateException(e);}
         return result;
     }
+    public static List<Item> interchangeableItems(Item item) {
+        return FAMILIES.getOrDefault(item,List.of());
+    }
     public static boolean plain(ItemStack stack) {
         return !stack.isEmpty() && ItemStack.isSameItemSameComponents(stack,new ItemStack(stack.getItem()));
     }

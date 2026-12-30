@@ -26,12 +26,12 @@ public final class FoundingCampSupplies {
     }
     public static Map<Item,Integer> constructionRequirements() {
         var result=new LinkedHashMap<Item,Integer>();
-        for(var a:BUILDINGS) template(a).requirements().forEach((item,n)->result.merge(item,n*a.count(),Integer::sum));
+        for(var a:BUILDINGS) PrimaryMaterials.apply(true,template(a)).requirements().forEach((item,n)->result.merge(item,n*a.count(),Integer::sum));
         return Collections.unmodifiableMap(result);
     }
     public static Map<Item,Integer> quantities() {
         var result=new LinkedHashMap<Item,Integer>();
-        // Exact finished construction materials plus 20%, so opening play does not require a workshop first.
+        // Template construction inputs plus 20%, so opening play does not require a workshop first.
         constructionRequirements().forEach((item,n)->result.put(item,n+(n+4)/5));
         add(result,Items.DIRT,2048);add(result,Items.COBBLESTONE,512);
         add(result,Items.SCAFFOLDING,512);add(result,Items.OAK_LOG,128);add(result,Items.STICK,128);
@@ -46,6 +46,30 @@ public final class FoundingCampSupplies {
         return Collections.unmodifiableMap(result);
     }
     private static void add(Map<Item,Integer> result,Item item,int count) { result.merge(item,count,Integer::sum); }
+    // A finite first harvest and construction budget. No finished building kits.
+    public static List<ItemStack> pioneerStacks() {
+        var result = new ArrayList<ItemStack>();
+        Map<Item,Integer> budget = new LinkedHashMap<>();
+        budget.put(Items.SPRUCE_LOG, 768);
+        budget.put(Items.COBBLED_DEEPSLATE, 832);
+        budget.put(Items.DIRT, 832);
+        budget.put(Items.BREAD, 192);
+        budget.put(Items.SCAFFOLDING, 256);
+        budget.put(Items.STICK, 128);
+        budget.put(Items.CHARCOAL, 128);
+        budget.put(Items.WHEAT_SEEDS, 96);
+        budget.put(Items.CARROT, 128);
+        budget.put(Items.OAK_SAPLING, 48);
+        budget.put(Items.IRON_INGOT, 32);
+        for (Item tool : List.of(Items.STONE_AXE, Items.STONE_HOE, Items.STONE_PICKAXE, Items.STONE_SHOVEL))
+            budget.put(tool, 6);
+        budget.forEach((item, count) -> {
+            int limit = new ItemStack(item).getMaxStackSize();
+            for (int n = count; n > 0; n -= limit) result.add(new ItemStack(item, Math.min(limit, n)));
+        });
+        return result;
+    }
+
     public static List<ItemStack> stacks() {
         var stacks=new ArrayList<ItemStack>();
         quantities().forEach((item,count)->{

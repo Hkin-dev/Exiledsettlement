@@ -22,38 +22,57 @@ public final class CommunityCookingService {
             new Recipe(Items.BEEF, 4, Items.COOKED_BEEF, 4),
             new Recipe(Items.COD, 4, Items.COOKED_COD, 4));
     private CommunityCookingService() { }
+    static boolean supplied(TownPlan plan,boolean investment){
+        return new KitchenPlan(plan).choose(recipes,investment)!=null;
+    }
     public static boolean offersMeals(BuildingRecord building) {
         return building.type() == BuildingType.RESTAURANT
                 || (building.type() == BuildingType.TAVERN && building.templateVersion() >= 2);
     }
-    private static boolean combinedTavern(BuildingRecord building) {
-        return building.type() == BuildingType.TAVERN && building.templateVersion() >= 2;
-    }
-    private static List<BlockPos> cookingStations(ServerLevel level, BuildingRecord building) {
-        return BlueprintTemplates.createForBuilding(building).placements().stream()
-                .filter(p -> p.mode().isFinalStructure() && p.state().is(Blocks.SMOKER))
-                .filter(p -> level.hasChunkAt(p.position()) && level.getBlockState(p.position()).is(Blocks.SMOKER))
-                .map(p -> p.position().relative(level.getBlockState(p.position()).getValue(HorizontalDirectionalBlock.FACING)))
-                .filter(p -> WarehouseInventoryService.canStand(level,p)).toList();
-    }
-    private static boolean atCookingStation(ServerLevel level, BuildingRecord building, SettlementCitizenEntity entity) {
-        if (!combinedTavern(building)) return WarehouseInventoryService.canInteract(level,building,entity);
-        BlockPos feet = entity.blockPosition();
-        return feet.getX()>building.minCorner().getX() && feet.getX()<building.maxCorner().getX()
-                && feet.getZ()>building.minCorner().getZ() && feet.getZ()<building.maxCorner().getZ()
-                && level.noCollision(entity) && cookingStations(level,building).stream()
-                .anyMatch(p -> entity.distanceToSqr(Vec3.atBottomCenterOf(p)) <= 4);
-    }
-    private static BlockPos cookingDestination(ServerLevel level, BuildingRecord building, SettlementCitizenEntity entity) {
-        if (combinedTavern(building)) {
-            if (atCookingStation(level,building,entity)) return entity.navigationFeetPosition();
-            return cookingStations(level,building).stream()
-                    .sorted(Comparator.comparingDouble(p -> p.distSqr(entity.blockPosition())))
-                    .filter(entity::hasReachablePathTo).findFirst().orElse(null);
+    /** Restaurants and combined taverns use a physical smoker, never
+     * the warehouse's interaction space or its inventory. */
+    public static List<BlockPos> cookingStations(ServerLevel level,BuildingRecord building) {
+        if(!offersMeals(building))return List.of();
+        var candidates=new LinkedHashSet<BlockPos>();
+        for(var at:building.servicePositions()){
+            if(!level.hasChunkAt(at))continue;
+            var state=level.getBlockState(at);
+            if(!state.is(Blocks.SMOKER))continue;
+            var front=state.getValue(HorizontalDirectionalBlock.FACING);
+            for(var side:List.of(front,front.getClockWise(),front.getCounterClockWise(),front.getOpposite())){
+                var stand=at.relative(side);
+                if(inside(building,stand) && level.hasChunkAt(stand)
+                        && WarehouseInventoryService.canStand(level,stand))candidates.add(stand);
+            }
         }
-        var station = WarehouseInventoryService.approachPosition(level,building,entity);
-        return station != null ? station : WarehouseInventoryService.reserveInteractionPosition(level,building,entity);
+        return List.copyOf(candidates);
     }
+
+    private static boolean inside(BuildingRecord building,BlockPos feet){
+        return feet.getX()>building.minCorner().getX() && feet.getX()<building.maxCorner().getX()
+                && feet.getZ()>building.minCorner().getZ() && feet.getZ()<building.maxCorner().getZ();
+    }
+
+    private static boolean atCookingStation(ServerLevel level,BuildingRecord building,SettlementCitizenEntity entity,
+                                            List<BlockPos> stations) {
+        return inside(building,entity.blockPosition()) && entity.onGround() && level.noCollision(entity)
+                && stations.stream().anyMatch(p->entity.distanceToSqr(Vec3.atBottomCenterOf(p))<=.81);
+    }
+
+    private static BlockPos cookingDestination(ServerLevel level,BuildingRecord building,SettlementCitizenEntity entity,
+                                                List<BlockPos> stations) {
+        if(stations.isEmpty())return null;
+        var station=entity.findReachableStation(stations.stream()
+                .sorted(Comparator.comparingDouble(p->p.distSqr(entity.blockPosition()))).toList());
+        if(station!=null)return station;
+        var feet=entity.navigationFeetPosition();
+        if(inside(building,feet))return null;
+        return BlueprintTemplates.entrancesForBuilding(building).stream()
+                .map(door->door.position().relative(door.outward().getOpposite()))
+                .filter(p->p.distSqr(feet)>2 && entity.canUseBedStation(p))
+                .min(Comparator.comparingDouble(p->p.distSqr(feet))).orElse(null);
+    }
+
     private static final Map<CitizenRecord,Long> RETRY = new WeakHashMap<>();
     private static final Map<CitizenRecord,String> WAIT_REASON = new WeakHashMap<>();
     private static boolean reject(CitizenRecord citizen, String reason) {
@@ -117,28 +136,17 @@ public final class CommunityCookingService {
         if(settlement.citizens().stream().anyMatch(c -> c!=citizen && c.alive()
                 && restaurant.id().equals(c.life().destination) && c.life().task.startsWith("cook:")))
             return reject(citizen,"本店已有厨师批次，等待完成");
-        int fuel = CommunityStock.count(level, settlement, Items.COAL)
-                + CommunityStock.count(level, settlement, Items.CHARCOAL);
-        boolean belowTarget=false;
-        for (var recipe : recipes) {
-            int promised=settlement.citizens().stream().filter(c -> c.alive() && c.life().task.startsWith("cook:")
-                    && c.life().cookingOutput.equals(BuiltInRegistries.ITEM.getKey(recipe.output()).toString()))
-                    .mapToInt(c -> c.life().cookingOutputCount).sum();
-            if ((long)CommunityStock.count(level, settlement, recipe.output())+promised >= state.mealTarget) continue;
-            belowTarget=true;
-            if(fuel<=state.fuelReserve) return reject(citizen,"厨师等待燃料：公共煤炭或木炭已到保留线");
-            int raw = CommunityStock.count(level, settlement, recipe.input());
-            int totalFood = CommunityStock.food(level, settlement);
-            if (raw < recipe.inputCount() || (CommunityLifeService.food(new ItemStack(recipe.input()))
-                    && totalFood - recipe.inputCount() < state.foodReserve)) continue;
-            var life = citizen.life(); life.task = "cook:" + BuiltInRegistries.ITEM.getKey(recipe.input());
-            life.destination = restaurant.id(); life.taskStarted = level.getGameTime(); life.workTicks = 0;
-            life.cookingInput = BuiltInRegistries.ITEM.getKey(recipe.input()).toString();
-            life.cookingOutput = BuiltInRegistries.ITEM.getKey(recipe.output()).toString();
-            life.cookingFuel = ""; life.cookingInputCount = recipe.inputCount();
-            life.cookingOutputCount = recipe.outputCount(); life.cookingStage = 0; return true;
-        }
-        return reject(citizen,belowTarget ? "厨师等待可用食材，或公共食物已到保留线" : "熟食储备已达目标，厨师待命");
+        if (cookingStations(level,restaurant).isEmpty()) return reject(citizen,"熏炉旁没有可用工位");
+        var budget=KitchenPlan.current(level,settlement,citizen);
+        if(!budget.fuel(1))return reject(citizen,"厨师等待燃料，先保留取暖用煤");
+        var recipe=budget.choose(recipes,false);
+        if(recipe==null)return reject(citizen,"熟食已足，或暂无保留口粮与种源后可用的原料");
+        var life = citizen.life(); life.task = "cook:" + BuiltInRegistries.ITEM.getKey(recipe.input());
+        life.destination = restaurant.id(); life.taskStarted = level.getGameTime(); life.workTicks = 0;
+        life.cookingInput = BuiltInRegistries.ITEM.getKey(recipe.input()).toString();
+        life.cookingOutput = BuiltInRegistries.ITEM.getKey(recipe.output()).toString();
+        life.cookingFuel = ""; life.cookingInputCount = recipe.inputCount();
+        life.cookingOutputCount = recipe.outputCount(); life.cookingStage = 0; return true;
     }
     public static boolean work(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
                                CitizenRecord citizen, SettlementCitizenEntity entity) {
@@ -163,37 +171,37 @@ public final class CommunityCookingService {
             else fetch(level, settlement, citizen, entity, input, life.cookingInputCount - count);
         } else if (life.cookingStage == 1) {
             Item fuel = life.cookingFuel.isEmpty() ? Items.AIR : item(life.cookingFuel);
-            if (fuel == Items.AIR || count(citizen,fuel)==0 && SettlementInventoryService.countItem(level,settlement,fuel)==0) {
-                fuel = SettlementInventoryService.countItem(level, settlement, Items.CHARCOAL) > 0 ? Items.CHARCOAL : Items.COAL;
+            if (fuel == Items.AIR || count(citizen,fuel)==0 && CommunityStock.count(level,settlement,fuel)==0) {
+                fuel = count(citizen,Items.CHARCOAL)>0 || count(citizen,Items.COAL)==0
+                        && CommunityStock.count(level,settlement,Items.CHARCOAL)>0?Items.CHARCOAL:Items.COAL;
                 life.cookingFuel = BuiltInRegistries.ITEM.getKey(fuel).toString();
             }
             if (count(citizen, fuel) > 0) life.cookingStage = 2;
-            else if (SettlementInventoryService.countItem(level, settlement, Items.COAL)
-                    + SettlementInventoryService.countItem(level, settlement, Items.CHARCOAL) <= settlement.community().fuelReserve) {
-                CommunityLifeService.blocked(citizen, entity, "烹饪暂停：公共燃料已到保留线");
-            } else fetch(level, settlement, citizen, entity, fuel, 1);
+            else fetch(level, settlement, citizen, entity, fuel, 1);
         } else if (life.cookingStage == 2) {
             if (count(citizen, input) < life.cookingInputCount || count(citizen, item(life.cookingFuel)) < 1) {
                 // Eating or emergency warming can consume supplies during a suspended batch.
                 life.cookingStage = 0; life.workTicks = 0; data.touch(); return true;
             }
-            // New combined taverns cook at their indoor hearth/kitchen; old restaurants retain their stations.
-            var station = cookingDestination(level, restaurant, entity);
-            if (station == null) CommunityLifeService.blocked(citizen, entity, "餐厅作业点不可达或设施缺失");
+            var positions=cookingStations(level,restaurant);
+            boolean here=atCookingStation(level,restaurant,entity,positions);
+            var station=here ? entity.navigationFeetPosition() : cookingDestination(level,restaurant,entity,positions);
+            if (station == null) CommunityLifeService.blocked(citizen,entity,"厨房熏炉缺失或工位不可达");
             else {
-                CommunityLifeService.move(citizen, entity, station,
-                        atCookingStation(level,restaurant,entity) ? CitizenActivity.COOKING : CitizenActivity.TO_KITCHEN, "");
-                if (atCookingStation(level, restaurant, entity)) {
-                    life.workTicks += (int)(CitizenWorkService.WORK_INTERVAL_TICKS * citizen.professionExperience().multiplier(citizen.profession()));
+                CommunityLifeService.move(citizen,entity,station,
+                        here ? CitizenActivity.COOKING : CitizenActivity.TO_KITCHEN,"");
+                if (here) {
+                    int ticks=citizen.labour().kitchenAttendance(level.getGameTime(),restaurant.id(),entity.blockPosition());
+                    life.workTicks = Math.min(400,life.workTicks+(int)(ticks*citizen.professionExperience().multiplier(citizen.profession())));
                     if (life.workTicks >= 400 && completeBatch(settlement, citizen)) {
-                        life.cookingStage = 3; WarehouseInventoryService.releaseInteractionPosition(level, entity);
+                        WarehouseInventoryService.releaseInteractionPosition(level, entity);
                     } else if(life.workTicks>=400) {
                         CommunityLifeService.blocked(citizen,entity,"厨师背包空间不足或本批物料缺失，保留批次");
                     }
                 }
             }
         } else {
-            var available = citizen.inventory().stream().filter(s -> s.is(output) && !s.isEmpty()).findFirst().orElse(ItemStack.EMPTY);
+            var available = citizen.inventoryItem(citizen.findInventorySlot(stack -> stack.is(output)));
             var stack = available.copyWithCount(Math.min(available.getCount(), life.cookingOutputCount));
             if (stack.isEmpty()) { life.clearTask(); data.touch(); return false; }
             var destination = SettlementInventoryService.warehouses(settlement).stream()
@@ -209,8 +217,12 @@ public final class CommunityCookingService {
                     if (WarehouseInventoryService.canInteract(level, destination, entity)) {
                         ItemStack remainder = WarehouseInventoryService.insertForResident(level, destination, entity, stack.copy());
                         int inserted = stack.getCount() - remainder.getCount();
-                        if (inserted > 0) citizen.extractInventoryItem(s -> ItemStack.isSameItemSameComponents(s, stack), inserted);
-                        if (inserted > 0) CommunityStock.invalidate(level,settlement);
+                    if (inserted > 0) {
+                        // Processed ingredients never create a second harvest credit.
+                        settlement.ledger().record(TownLedger.Flow.DEPOSIT,citizen.id(),destination.id(),output,inserted);
+                        citizen.extractInventoryItem(s -> ItemStack.isSameItemSameComponents(s, stack), inserted);
+                        CommunityStock.invalidate(level,settlement);
+                    }
                         life.cookingOutputCount -= inserted;
                         if (life.cookingOutputCount <= 0) { life.clearTask(); WarehouseInventoryService.releaseInteractionPosition(level, entity); }
                     }
@@ -221,40 +233,52 @@ public final class CommunityCookingService {
     }
     /** Atomic preflight before consuming anything; used by the physical station path and regression tests. */
     public static boolean completeBatch(SettlementRecord settlement, CitizenRecord citizen) {
-        var l = citizen.life(); Item input = item(l.cookingInput), fuel = item(l.cookingFuel), output = item(l.cookingOutput);
-        ItemStack made = new ItemStack(output, l.cookingOutputCount);
-        if (l.cookingStage != 2 || input == Items.AIR || fuel == Items.AIR || output == Items.AIR
-                || count(citizen, input) < l.cookingInputCount || count(citizen, fuel) < 1
-                || citizen.inventoryCapacityFor(made) < made.getCount()) return false;
-        citizen.extractInventoryItem(s -> s.is(input), l.cookingInputCount);
-        citizen.extractInventoryItem(s -> s.is(fuel), 1);
-        citizen.insertIntoInventory(made); settlement.community().mealsProduced += made.getCount();
-        l.cookingStage = 3;
-        return true;
+        var task = citizen.life();
+        return FoodBatch.kitchen(settlement,citizen,item(task.cookingInput),item(task.cookingFuel),item(task.cookingOutput));
     }
     private static int count(CitizenRecord citizen, Item item) {
-        return citizen.inventory().stream().filter(s -> s.is(item)).mapToInt(ItemStack::getCount).sum();
+        return citizen.availableItemCount(item);
+    }
+    private static void unfunded(ServerLevel level,SettlementRecord town,CitizenRecord cook,
+                                 SettlementCitizenEntity entity,String why){
+        var b=town.building(cook.workBuildingId());
+        // No automatic seat may remain locked by a reservation that can no
+        // longer be honoured. Unconsumed goods stay in the real inventory.
+        if(town.autonomous() && !cook.hasManualAssignment() && b!=null && b.allowsAutomaticTarget()){
+            cook.life().clearTask();
+            WarehouseInventoryService.releaseInteractionPosition(level,entity);
+            RETRY.put(cook,level.getGameTime()+100);
+        }
+        CommunityLifeService.blocked(cook,entity,why);
     }
     private static void fetch(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen,
                               SettlementCitizenEntity entity, Item item, int wanted) {
-        var source = SettlementInventoryService.warehouses(settlement).stream()
-                .filter(b -> !settlement.community().danger(b.position()) && WarehouseInventoryService.countItem(level, b, item) > 0)
-                .min(Comparator.comparingDouble(b -> b.position().distSqr(citizen.lastPosition()))).orElse(null);
-        if (source == null) { CommunityLifeService.blocked(citizen, entity, "餐厅缺少原料或燃料"); return; }
+        boolean fuel=item==Items.COAL || item==Items.CHARCOAL;
+        var sources=PublicStores.open(level,settlement).stream().filter(b->b.units(true).getOrDefault(item,0)>0)
+                .map(PublicStores.Bin::building).distinct()
+                .sorted(Comparator.comparingDouble(b->b.position().distSqr(citizen.lastPosition()))).toList();
+        var source=sources.isEmpty()?null:sources.getFirst();
+        if(sources.size()>1){
+            var paths=new SupplyPassage(level,settlement,1920);
+            for(var option:sources)if(paths.reachable(entity,entity.navigationFeetPosition(),option)==SupplyPassage.Result.REACHED){
+                source=option;break;
+            }
+        }
+        if(source==null){
+            unfunded(level,settlement,citizen,entity,"餐厅缺少可用原料或燃料");
+            return;
+        }
         if (CommunityLifeService.atStorage(level, citizen, entity, source, item,
-                item==Items.COAL || item==Items.CHARCOAL ? CitizenActivity.FETCHING_COOKING_FUEL : CitizenActivity.FETCHING_COOKING_INPUT)) {
-            if (CommunityLifeService.food(new ItemStack(item))
-                    && SettlementInventoryService.countCategory(level, settlement, WarehouseCategory.FOOD) - wanted < settlement.community().foodReserve) {
-                CommunityLifeService.blocked(citizen, entity, "烹饪暂停：公共食物已到保留线"); return;
+                fuel?CitizenActivity.FETCHING_COOKING_FUEL:CitizenActivity.FETCHING_COOKING_INPUT)) {
+            var budget=KitchenPlan.current(level,settlement,citizen);
+            if(!(fuel?budget.fuel(wanted):budget.ingredient(item,wanted))){
+                unfunded(level,settlement,citizen,entity,fuel?"烹饪暂停，先留取暖用煤":"烹饪暂停，先留口粮和种源");
+                return;
             }
-            if ((item == Items.COAL || item == Items.CHARCOAL)
-                    && SettlementInventoryService.countItem(level, settlement, Items.COAL)
-                    + SettlementInventoryService.countItem(level, settlement, Items.CHARCOAL) - wanted < settlement.community().fuelReserve) {
-                CommunityLifeService.blocked(citizen, entity, "烹饪暂停：公共燃料已到保留线"); return;
-            }
-            int capacity = citizen.inventoryCapacityFor(new ItemStack(item));
-            if (capacity < wanted) { CommunityLifeService.blocked(citizen, entity, "烹饪背包空间不足"); return; }
-            citizen.insertIntoInventory(WarehouseInventoryService.extractItemForResident(level, source, entity, item, wanted));
+            ItemStack taken=WarehouseInventoryService.extractItemForResident(level,source,entity,item,wanted,
+                    stack->WarehouseCrafting.plain(stack)?citizen.inventoryCapacityFor(stack):0);
+            if (taken.isEmpty()) { CommunityLifeService.blocked(citizen, entity, "烹饪背包空间不足或材料已取走"); return; }
+            citizen.insertIntoInventory(taken);
             CommunityStock.invalidate(level, settlement);
         }
     }

@@ -9,15 +9,13 @@ import java.util.*;
 /** Frozen component versions and bounded planning parameters. */
 public final class DecorationCatalog {
     public record Entry(String id, BuildingType type, int version, int family, int cost,int usageClearance) {
-        public String displayName() { return switch (id) {
-            case "lamp_small" -> "木柱路灯"; case "lamp_arm" -> "悬臂路灯";
-            case "bench" -> "长椅"; case "signpost" -> "路牌"; case "flowerbed" -> "花坛";
-            case "woodpile" -> "原木堆"; case "workbench" -> "加工台"; case "toolrack" -> "工具架";
-            case "laundry" -> "晾衣架"; case "natural_patch" -> "自然石景";
-            case "composter" -> "堆肥桶"; case "hay" -> "干草堆"; default -> id;
-        }; }
+        public String translationKey() { return "decoration.exiledsettlement." + id; }
+        public String displayName() { return NAMES_ZH.get(translationKey()).getAsString(); }
     }
+    private record Version(BuildingType type, int version) {}
+    private static final Map<Version, Entry> BY_VERSION = new HashMap<>();
     public static final Map<String, Entry> ENTRIES = new LinkedHashMap<>();
+    private static final JsonObject NAMES_ZH;
     public static final int ATTEMPTS, PENDING_LIMIT, WOOD_RESERVE;
     static {
         try (var input = DecorationCatalog.class.getResourceAsStream("/data/exiledsettlement/decoration/catalog.json")) {
@@ -29,9 +27,19 @@ public final class DecorationCatalog {
             WOOD_RESERVE = Math.clamp(root.get("wood_reserve").getAsInt(), 0, 1024);
             for (var element : root.getAsJsonArray("entries")) {
                 var e = element.getAsJsonObject(); var id = e.get("id").getAsString();
-                ENTRIES.put(id, new Entry(id, BuildingType.fromSerializedName(e.get("type").getAsString()), e.get("version").getAsInt(), e.get("family").getAsInt(), e.get("cost").getAsInt(),e.has("usage_clearance")?Math.clamp(e.get("usage_clearance").getAsInt(),0,3):0));
+                var entry = new Entry(id, BuildingType.fromSerializedName(e.get("type").getAsString()), e.get("version").getAsInt(), e.get("family").getAsInt(), e.get("cost").getAsInt(),e.has("usage_clearance")?Math.clamp(e.get("usage_clearance").getAsInt(),0,3):0);
+                if (ENTRIES.put(id, entry) != null || BY_VERSION.put(new Version(entry.type(), entry.version()), entry) != null)
+                    throw new IllegalStateException("Duplicate decoration " + id);
             }
         } catch (IOException e) { throw new IllegalStateException(e); }
+        try (var in = DecorationCatalog.class.getResourceAsStream("/assets/exiledsettlement/lang/zh_cn.json")) {
+            NAMES_ZH = JsonParser.parseReader(new InputStreamReader(Objects.requireNonNull(in), StandardCharsets.UTF_8)).getAsJsonObject();
+        } catch (IOException e) { throw new IllegalStateException(e); }
+    }
+    public static Entry byVersion(BuildingType type, int version) { return BY_VERSION.get(new Version(type, version)); }
+    public static String translationKey(BuildingType type, int version) {
+        var entry = byVersion(type,version);
+        return entry == null ? type.translationKey() : entry.translationKey();
     }
     private DecorationCatalog() { }
 }

@@ -29,7 +29,7 @@ import net.minecraft.world.inventory.SimpleContainerData;
 import net.minecraft.world.item.ItemStack;
 
 public final class SettlementCoreMenu extends AbstractContainerMenu {
-    public static final BuildingCatalogEntry[] BUILDING_CATALOG = {
+    private static final BuildingCatalogEntry[] BASE_CATALOG = {
             current(BuildingType.HOUSE), current(BuildingType.HOUSE_2), current(BuildingType.HOUSE_3),
             current(BuildingType.ADVANCED_HOUSE_1), current(BuildingType.ADVANCED_HOUSE_2), current(BuildingType.ADVANCED_HOUSE_3),
             current(BuildingType.APARTMENT), current(BuildingType.WAREHOUSE),
@@ -43,8 +43,14 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
             current(BuildingType.SAWMILL), current(BuildingType.SCHOOL),
             current(BuildingType.MARKET), current(BuildingType.TAVERN),
             current(BuildingType.MELON_FIELD),
-            current(BuildingType.LEISURE_GARDEN), current(BuildingType.CHURCH), current(BuildingType.BRICK_KILN)
+            current(BuildingType.LEISURE_GARDEN), current(BuildingType.CHURCH), current(BuildingType.BRICK_KILN),
+            current(BuildingType.SPRUCE_HOME), current(BuildingType.GALLERY_HOME), current(BuildingType.COURTYARD_HOME),
+            current(BuildingType.FORESTER_LODGE), current(BuildingType.RESTAURANT)
     };
+    public static final BuildingCatalogEntry[] BUILDING_CATALOG = java.util.stream.Stream.concat(
+            java.util.Arrays.stream(BASE_CATALOG), com.hkin.exiledsettlement.decoration.DecorationCatalog.ENTRIES.values().stream()
+                    .map(entry -> variant(entry.type(), entry.version(), entry.translationKey())))
+            .toArray(BuildingCatalogEntry[]::new);
     public static final BuildingType[] BUILDING_CHOICES = java.util.Arrays.stream(BUILDING_CATALOG)
             .map(BuildingCatalogEntry::type).toArray(BuildingType[]::new);
     public static final int BRIDGE_BUTTON = 203;
@@ -58,6 +64,8 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
     public static final int CREATIVE_CORE_BUTTON = 54;
     public static final int CHUNK_LOADING_BUTTON = 55;
     public static final int COMMUNITY_BUTTON = 56;
+    public static final int MEMBER_LIST_BUTTON = 57;
+    public static final int AUTONOMY_BUTTON = 58;
     private static final int PROFESSION_DECREASE_BASE = 100;
     private static final int PROFESSION_INCREASE_BASE = 120;
     private static final int SUMMARY_DATA_COUNT = 17;
@@ -135,7 +143,8 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
     public int boundaryRadiusChunks() { return settlementData.get(11); }
     public int nextBoundaryRadiusChunks() { return settlementData.get(12); }
     public boolean creativeCoreInstalled() { return settlementData.get(13) != 0; }
-    public boolean chunkLoadingEnabled() { return settlementData.get(14) != 0; }
+    public boolean chunkLoadingEnabled() { return (settlementData.get(14) & 1) != 0; }
+    public boolean autonomous() { return (settlementData.get(14) & 2) != 0; }
     public int forcedChunkCount() { return settlementData.get(15); }
     public int chunkLoadingLimit() { return settlementData.get(16); }
 
@@ -161,6 +170,12 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
 
     @Override
     public boolean clickMenuButton(Player player, int id) {
+        if (id == MEMBER_LIST_BUTTON && player instanceof ServerPlayer serverPlayer && stillValid(player)) {
+            var settlement = SettlementSavedData.get(serverPlayer.serverLevel()).findByCore(corePosition).orElseThrow();
+            serverPlayer.closeContainer();
+            com.hkin.exiledsettlement.command.SettlementCommands.sendMemberList(serverPlayer, settlement);
+            return true;
+        }
         if (id == BRIDGE_BUTTON && player instanceof ServerPlayer serverPlayer && stillValid(player)) {
             var settlement = SettlementSavedData.get(serverPlayer.serverLevel()).findByCore(corePosition).orElse(null);
             if (settlement == null || !settlement.active() || !settlement.isMember(serverPlayer.getUUID())) return false;
@@ -185,7 +200,7 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
         if (id == UPGRADE_BUTTON || id == RECRUIT_BUTTON || id == OPTIMIZE_HOUSING_BUTTON) {
             return progressSettlement(player, id);
         }
-        if (id == CREATIVE_CORE_BUTTON || id == CHUNK_LOADING_BUTTON) {
+        if (id == CREATIVE_CORE_BUTTON || id == CHUNK_LOADING_BUTTON || id == AUTONOMY_BUTTON) {
             return toggleCoreOperation(player, id);
         }
         if (id == MANAGEMENT_VIEW_BUTTON && player instanceof ServerPlayer serverPlayer
@@ -281,12 +296,13 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
         SettlementSavedData data = SettlementSavedData.get(level);
         SettlementRecord settlement = data.findByCore(corePosition).orElse(null);
         if (settlement == null) return false;
-        if (id == CHUNK_LOADING_BUTTON) {
+        if (id == CHUNK_LOADING_BUTTON || id == AUTONOMY_BUTTON) {
             if (!settlement.isOwner(serverPlayer.getUUID())) {
                 SettlementMessages.sendFailure(serverPlayer, "NO_PERMISSION");
                 return false;
             }
-            settlement.toggleChunkLoading();
+            if (id == AUTONOMY_BUTTON) settlement.setAutonomous(!settlement.autonomous());
+            else settlement.toggleChunkLoading();
             data.touch();
             com.hkin.exiledsettlement.settlement.SettlementChunkLoadingService.reconcile(level);
             return true;
@@ -381,7 +397,7 @@ public final class SettlementCoreMenu extends AbstractContainerMenu {
                     case 12 -> settlement.level().next() == null
                             ? settlement.boundaryRadiusChunks() : settlement.level().next().boundaryRadiusChunks();
                     case 13 -> settlement.creativeCoreInstalled() ? 1 : 0;
-                    case 14 -> settlement.chunkLoadingEnabled() ? 1 : 0;
+                    case 14 -> (settlement.chunkLoadingEnabled() ? 1 : 0) | (settlement.autonomous() ? 2 : 0);
                     case 15 -> settlement.forcedChunkKeys().size();
                     case 16 -> settlement.level().chunkLoadingLimit();
                     default -> professionData(settlement, index);

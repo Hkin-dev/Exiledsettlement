@@ -6,6 +6,13 @@ import java.util.*;
 public final class CommunityLedgerData {
     public static final String MARKER = "community_daily_stock_v2";
     public static final int PAGE_SIZE = 12;
+    public static final String OUTFLOW_ACTION = "ledger_out:";
+    public static final String OUTFLOW_SETTING = "ledger_outflow";
+
+    public static String request(int page, boolean outflow) {
+        return (outflow ? OUTFLOW_ACTION : "ledger:") + page;
+    }
+
     public record Row(String item, long stock, long outgoing, long incoming) {
         public long change() { return incoming - outgoing; }
     }
@@ -14,12 +21,18 @@ public final class CommunityLedgerData {
 
     public static List<String> encode(Map<String,Long> stock, Map<String,Long> outgoing, Map<String,Long> incoming,
                                       long day, boolean partial, int legacyStores, int requestedPage) {
+        return encode(stock, outgoing, incoming, day, partial, legacyStores, requestedPage, false);
+    }
+
+    public static List<String> encode(Map<String,Long> stock, Map<String,Long> outgoing, Map<String,Long> incoming,
+                                      long day, boolean partial, int legacyStores, int requestedPage, boolean outflow) {
         var ids = new TreeSet<String>(stock.keySet()); ids.addAll(outgoing.keySet()); ids.addAll(incoming.keySet());
         var rows = new ArrayList<Row>();
         for (var id : ids) {
             long amount = Math.max(0, stock.getOrDefault(id, 0L)), out = Math.max(0, outgoing.getOrDefault(id, 0L)), in = Math.max(0, incoming.getOrDefault(id, 0L));
-            if (amount > 0 || in > 0 || out > 0) rows.add(new Row(id, amount, out, in));
+            if ((amount > 0 || in > 0 || out > 0) && (!outflow || out > in)) rows.add(new Row(id, amount, out, in));
         }
+        if (outflow) rows.sort(Comparator.comparingLong(Row::change).thenComparing(Row::item));
         int pages = Math.max(1, (rows.size() + PAGE_SIZE - 1) / PAGE_SIZE);
         int page = Math.clamp(requestedPage, 0, pages - 1);
         var lines = new ArrayList<String>();

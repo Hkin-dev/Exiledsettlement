@@ -45,7 +45,7 @@ public final class ResidentBlockDrops {
         // Failed staged operations restore their snapshots; do not duplicate restored container contents.
         if (committed.test(result)) {
             for (var item : capture.drops()) {
-                var remainder = citizen.insertIntoInventory(item.getItem());
+                var remainder = ResidentIntake.salvage(settlement,citizen,item);
                 if (!remainder.isEmpty()) {
                     item.setItem(remainder);
                     level.addFreshEntity(item);
@@ -56,7 +56,16 @@ public final class ResidentBlockDrops {
         return result;
     }
 
+    public static boolean recoverAccess(ServerLevel level, BlockPos at, Entity worker,
+                                        com.hkin.exiledsettlement.blueprint.BlueprintRecord site) {
+        return TemporarySupports.recover(level,site,worker,java.util.List.of(at));
+    }
+
     public static boolean destroy(ServerLevel level, BlockPos at, Entity worker) {
+        return destroy(level,at,worker,null);
+    }
+    public static boolean destroy(ServerLevel level, BlockPos at, Entity worker,
+                                  com.hkin.exiledsettlement.blueprint.BlueprintPlacement construction) {
         return run(level, worker, () -> {
             if (worker instanceof LivingEntity living && !CommonHooks.canEntityDestroy(level, at, living)) return false;
             var state = level.getBlockState(at);
@@ -69,6 +78,7 @@ public final class ResidentBlockDrops {
                 }
             }
             var drops = Block.getDrops(state, level, at, level.getBlockEntity(at), worker, tool);
+            if (construction != null) construction.limitLegacyRefund(drops);
             if (!level.destroyBlock(at, false, worker)) return false;
             for (var drop : drops) Block.popResource(level, at, drop);
             state.spawnAfterBreak(level, at, tool, true);

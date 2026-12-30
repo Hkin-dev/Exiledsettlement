@@ -23,7 +23,12 @@ We recommend using a separate test world and avoiding a large investment of time
 | Minecraft Java Edition | 1.21.1 |
 | Loader | NeoForge 21.1.235 or later within the 21.1 series |
 | Java | 21 |
-| Mod | 0.18.1 |
+| Development / 开发源码 | 0.18.1-test50-renewal (r190) |
+| Release / 正式版 | [0.18.1](https://github.com/Hkin-dev/Exiledsettlement/releases/tag/v0.18.1) |
+
+The main branch contains the test50 development snapshot. Use matching client and server builds in a separate world. Avoid reopening that world in older versions. The [UI previews](docs/design/) run in a browser and show proposed changes.
+
+主分支已同步 test50 的 r190 开发源码。请使用相同版本的客户端和服务端，在独立世界测试。已有施工订单或待退材料的世界请勿用旧版重存。[界面图册和交互样稿](docs/design/)供浏览器评审，改版方案尚未接入游戏。
 
 [0.18.1 known issues / 已知问题](KNOWN_ISSUES.md)
 

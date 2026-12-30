@@ -25,15 +25,30 @@ public final class SiteClearance {
     }
     public static Result clear(ServerLevel level, BlockPos at, LivingEntity worker, ItemStack tool,
                                Predicate<BlockPos> allowed, Predicate<BlockState> wetNaturalAllowed) {
-        return com.hkin.exiledsettlement.citizen.ResidentBlockDrops.run(level, worker, () -> clearDirect(level, at, worker, tool, allowed, wetNaturalAllowed), result -> result.failure().isEmpty());
+        return com.hkin.exiledsettlement.citizen.ResidentBlockDrops.run(level, worker, () -> clearDirect(level, at, worker, tool, allowed, wetNaturalAllowed, false), result -> result.failure().isEmpty());
     }
 
+    /** Pruning a single wild leaf never confers permission to fell its tree. */
+    public static boolean wildLeaf(BlockState state) {
+        return state.is(net.minecraft.tags.BlockTags.LEAVES)
+                && state.hasProperty(BlockStateProperties.PERSISTENT)
+                && !state.getValue(BlockStateProperties.PERSISTENT)
+                && !state.hasBlockEntity() && state.getFluidState().isEmpty();
+    }
+    public static Result prune(ServerLevel level, BlockPos at, LivingEntity worker, Predicate<BlockPos> allowed) {
+        return com.hkin.exiledsettlement.citizen.ResidentBlockDrops.run(level, worker,
+                () -> clearDirect(level, at, worker, ItemStack.EMPTY,
+                        p -> at.equals(p) && wildLeaf(level.getBlockState(p)) && allowed.test(p), s -> false, true),
+                result -> result.failure().isEmpty());
+    }
     private static Result clearDirect(ServerLevel level, BlockPos at, LivingEntity worker, ItemStack tool,
-                               Predicate<BlockPos> allowed, Predicate<BlockState> wetNaturalAllowed) {
+                               Predicate<BlockPos> allowed, Predicate<BlockState> wetNaturalAllowed, boolean prune) {
         if (!level.hasChunkAt(at) || level.isOutsideBuildHeight(at)) return failed("BLUEPRINT_AREA_NOT_LOADED");
         BlockState state = level.getBlockState(at);
         if (state.isAir()) return new Result(List.of(), List.of(), "");
-        var tree=com.hkin.exiledsettlement.citizen.ResidentTreeFelling.clear(level,at,worker,tool,allowed,state.getFluidState().createLegacyBlock());
+        if (com.hkin.exiledsettlement.citizen.TreeSurvey.supportsTree(level,at,state))
+            return failed("CLEARANCE_REQUIRED");
+        var tree=prune ? null : com.hkin.exiledsettlement.citizen.ResidentTreeFelling.clear(level,at,worker,tool,allowed,state.getFluidState().createLegacyBlock());
         if(tree!=null)return tree;
         var parts = new ArrayList<BlockPos>(List.of(at));
         BlockPos loot = at;

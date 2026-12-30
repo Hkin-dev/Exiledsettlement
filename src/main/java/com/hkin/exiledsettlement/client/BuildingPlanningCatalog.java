@@ -5,7 +5,7 @@ import java.util.*;
 
 /** Presentation groups retain the original server catalog indices. */
 public final class BuildingPlanningCatalog {
-    public static final int CATEGORY_COUNT = 5;
+    public static final int CATEGORY_COUNT = 7;
     public static final int PAGE_SIZE = 6;
     private BuildingPlanningCatalog() { }
     public static int category(BuildingType type) {
@@ -14,7 +14,8 @@ public final class BuildingPlanningCatalog {
         return switch (type) {
             case FARM_FIELD, MELON_FIELD, PASTURE_AREA, HUNTING_LODGE, FISHING_HUT,
                     TREE_FARM, FORESTER_LODGE, MINE, TOOL_WORKSHOP, SAWMILL, BRICK_KILN -> 0;
-            case TOWN_HALL, SCHOOL, CHURCH, TAVERN, RESTAURANT, WELL, WOODSHED -> 1;
+            case TOWN_HALL, SCHOOL, CHURCH, TAVERN, RESTAURANT -> 1;
+            case LAMP_SMALL, LAMP_ARM, LAMP_DOUBLE, BENCH, FLOWERBED, SIGNPOST, WELL, WOODSHED -> 6;
             default -> 4;
         };
     }

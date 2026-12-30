@@ -19,7 +19,7 @@ public final class AdaptiveRoadService {
     public static boolean paidPassage(ServerLevel level,SettlementRecord s,BlockPos at){
         var project=s.terrain().projects.get(s.terrain().cells.get(at));
         if(project==null || project.cancelled || project.roadReclaim || TerrainService.pendingAt(s,at))return false;
-        var goal=project.template().placementAt(at);
+        var goal=project.placementAt(at);
         if(goal==null || goal.state().isAir() || !RoadSurfaceProfile.usable(level,at)
                 || !TerrainService.satisfied(level.getBlockState(at),goal.state()))return false;
         return project.accessSurfaces.contains(at) || project.road && automaticAt(s,at);
@@ -39,7 +39,7 @@ public final class AdaptiveRoadService {
                 .map(r->r.cellInColumn(at)).filter(Objects::nonNull).anyMatch(p->p.getY()!=at.getY()))return false;
         if(roads.contains(at) && RoadSurfaceProfile.usable(level,at))return true;
         for(var project:s.terrain().projectsAt(at))if((project.road || project.heightSuperseded || completedStairRepair(project)) && !project.roadReclaim){
-            var goal=project.template().placementAt(at);if(goal==null || !TerrainService.satisfied(level.getBlockState(at),goal.state()))continue;
+            var goal=project.placementAt(at);if(goal==null || !TerrainService.satisfied(level.getBlockState(at),goal.state()))continue;
             for(int i:project.indices(at))if(project.steps.get(i).fill() && !project.abandoned.get(i) && (i<project.cursor || project.finished.get(i)))return true;
         }
         return false;
@@ -50,7 +50,8 @@ public final class AdaptiveRoadService {
     public static boolean sharedAt(SettlementRecord s,BlockPos at){return s.autoRoads().routes.values().stream().filter(r->!r.suppressed && r.containsCell(at)).limit(2).count()>1;}
     public static boolean walkSurface(ServerLevel level,BlockPos at){
         var state=level.getBlockState(at);
-        if(!state.getFluidState().isEmpty() || !(state.is(Blocks.DIRT_PATH) || state.isFaceSturdy(level,at,net.minecraft.core.Direction.UP)
+        if(com.hkin.exiledsettlement.terrain.TerrainSurface.temporary(state)
+                || !state.getFluidState().isEmpty() || !(state.is(Blocks.DIRT_PATH) || state.isFaceSturdy(level,at,net.minecraft.core.Direction.UP)
                 || state.getBlock() instanceof StairBlock || state.getBlock() instanceof SlabBlock))return false;
         for(int h=1;h<=2;h++){var p=at.above(h);var cover=level.getBlockState(p);
             if(!cover.getFluidState().isEmpty() || !cover.getCollisionShape(level,p).isEmpty())return false;
@@ -85,7 +86,7 @@ public final class AdaptiveRoadService {
             var state=level.getBlockState(at);boolean incidental=false;
             if(state.getBlock() instanceof StairBlock || state.getBlock() instanceof SlabBlock){
                 for(var p:s.terrain().projects.values())if(!p.road && !p.accessSurfaces.contains(at)){
-                    var goal=p.template().placementAt(at);if(goal!=null && TerrainService.satisfied(state,goal.state())){incidental=true;break;}
+                    var goal=p.placementAt(at);if(goal!=null && TerrainService.satisfied(state,goal.state())){incidental=true;break;}
                 }
                 if(s.terrain().supersededPaid(at,state) && !automaticAt(s,at))incidental=true;
             }
@@ -112,6 +113,21 @@ public final class AdaptiveRoadService {
             var building=s.building(old.building);
             boolean bridge=BridgeRoadConnections.bridge(s,old.building)!=null;
             if(!bridge && !AutoRoadService.roadEligible(building))continue;
+            var offset=RoadSurfaceProfile.brokenShoulder(level,s,old);
+            if(offset!=null && !old.p0Invalidated && AutoRoadService.parentValid(level,s,old)
+                    && refitShoulder(level,s,entry.getKey(),old,offset))return true;
+            // Do not price a fresh path against an active job's partly built
+            // cuts and fills. These are consequences of that choice, not new
+            // terrain. A genuine obstruction or a withdrawn endpoint may replan.
+            if(!old.p0Invalidated && (bridge || old.progress<old.cells.size())
+                    && AutoRoadService.parentValid(level,s,old)
+                    && offset==null && !RoadColumnPlan.conflicting(s,old) && !RoadEarthworkService.pathConflict(level,s,old)
+                    && old.cells.stream().allMatch(p->RoadEarthworkService.plannable(level,s,p))
+                    && (old.progress<old.cells.size() || RoadEarthworkService.accessBlocker(level,s,old).isEmpty()
+                        && BridgeRoadConnections.blocker(level,s,old).isEmpty())){
+                old.reviewAfter=level.getGameTime()+1200;
+                continue;
+            }
             if(s.terrain().projects.values().stream().anyMatch(p->!p.cancelled && !p.completed && !p.done() && p.dependencies.contains(old.id) && p.roadReclaim))continue;
             var endpoints=bridge?BridgeRoadConnections.entrances(s,old.building):AutoRoadService.entrances(level,s,building);
             var end=reviewEndpoint(s,old,endpoints);
@@ -121,6 +137,40 @@ public final class AdaptiveRoadService {
             AutoRoadPlanner.begin(level,s,old.building,root,end,entry.getKey());return true;
         }
         return false;
+    }
+    /** A lateral mismatch does not invalidate the entrance or its paid
+     * centerline. Keep the existing order and all unrelated columns.
+     * The changed column is prepared by regular, paid earthwork. */
+    static boolean keepAlignment(ServerLevel level,SettlementRecord s,String key){
+        var old=s.autoRoads().routes.get(key);
+        if(old==null || old.suppressed || old.p0Invalidated || !AutoRoadService.parentValid(level,s,old))return false;
+        var offset=RoadSurfaceProfile.brokenShoulder(level,s,old);
+        return offset!=null && refitShoulder(level,s,key,old,offset);
+    }
+    private static boolean refitShoulder(ServerLevel level,SettlementRecord s,String key,AutoRoadState.Route old,
+                                         RoadSurfaceProfile.Shoulder offset){
+        var at=offset.current();
+        var map=RoadSpaceData.get(level);
+        if(map.manual(at) || map.levelAt(at)>1 || sharedAt(s,at)
+                || s.terrain().projects.values().stream().anyMatch(p->!p.completed && !p.cancelled
+                && !p.done() && p.dependencies.contains(old.id)))return false;
+        var cells=new ArrayList<>(old.cells);
+        if(RoadEarthworkService.plannable(level,s,offset.aligned())){
+            cells.set(old.cellIndex(at),offset.aligned());
+        }else{
+            // A retained interface can remain beside a narrow end. Do
+            // not plan paving on an entirely separate walking surface.
+            cells.remove(at);
+        }
+        var fit=new AutoRoadState.Route(old.building,old.entrance,cells);
+        fit.centerline=old.centerline;
+        fit.width=old.width;
+        fit.sourceBridges.addAll(old.sourceBridges);
+        fit.areaOptimized=old.areaOptimized;
+        fit.constructionGradeFixed=old.constructionGradeFixed;
+        if(!accept(level,s,key,fit))return false;
+        fit.status="保留原通路，复核端部路面高度 "+at.toShortString();
+        return true;
     }
     /** Follow a moved entrance, without taking another live or cancelled slot. */
     static BlockPos reviewEndpoint(SettlementRecord s,AutoRoadState.Route old,List<BlockPos> endpoints){
@@ -151,7 +201,7 @@ public final class AdaptiveRoadService {
     }
     public static boolean committedConflict(SettlementRecord s,AutoRoadState.Route route){
         return route.cells.stream().anyMatch(p->{var plane=s.terrain().publicPlane(p);
-            return plane!=null && plane.getY()!=p.getY();});
+            return plane!=null && plane.getY()!=p.getY() && !PublicGroundService.committedRoad(s,p);});
     }
     public static boolean migratePlayerEdits(SettlementRecord s){
         var state=s.autoRoads();if(state.playerEditVersion>=1)return false;
@@ -224,9 +274,15 @@ public final class AdaptiveRoadService {
         return accept(level,s,key,candidate,false);
     }
     static boolean accept(ServerLevel level,SettlementRecord s,String key,AutoRoadState.Route candidate,boolean committedRepair){
+        var existing=s.autoRoads().routes.get(key);
+        var columns=RoadColumnPlan.otherRoutes(s,existing);
+        if(!columns.accepts(candidate)){
+            s.autoRoads().status="交汇处已有另一条道路，按同一标高重新选路";
+            return false;
+        }
         if(InstantTerrainService.active(s)){installCandidate(level,s,key,candidate);return true;}
         if(candidate.cells.stream().anyMatch(p->!RoadEarthworkService.permitted(level,s,p)))return false;
-        var old=s.autoRoads().routes.get(key);candidate.adaptiveVersion=VERSION;candidate.reviewAfter=level.getGameTime()+2400;
+        var old=existing;candidate.adaptiveVersion=VERSION;candidate.reviewAfter=level.getGameTime()+2400;
         if(old!=null){
             if(old.suppressed)return false;
             // Damage and unfinished earthwork do not change the chosen corridor.
@@ -250,7 +306,8 @@ public final class AdaptiveRoadService {
             boolean entranceCorrection=!candidate.entrance.equals(old.entrance) && !AutoRoadService.parentValid(level,s,old);
             boolean surfaceCorrection=candidate.cells.stream().anyMatch(p->RoadSpaceData.get(level).contains(p)
                     && !RoadEarthworkService.surfaceReady(level,s,candidate,p));
-            boolean obstructed=old.cells.stream().anyMatch(p->!RoadEarthworkService.plannable(level,s,p));
+            boolean obstructed=!columns.accepts(old) || BridgeRoadConnections.disconnected(level,s,old)
+                    || RoadEarthworkService.pathConflict(level,s,old) || RoadSurfaceProfile.brokenShoulder(level,s,old)!=null || old.cells.stream().anyMatch(p->!RoadEarthworkService.plannable(level,s,p));
             if(!old.p0Invalidated && !entranceCorrection && !obstructed
                     && verticalTravel(candidate.centerline)>verticalTravel(old.centerline)){
                 old.status="保留平顺通路：公共高度拟合不能增加非必要升降";return false;
@@ -341,8 +398,7 @@ public final class AdaptiveRoadService {
         for(var route:s.autoRoads().routes.values()){
             // A later revision may reuse previously retired cells. Never reclaim its own live corridor.
             if(route.suppressed || route.retired.isEmpty())continue;
-            boolean connected=route.accessConnected && route.progress>=route.cells.size()
-                    && route.cells.stream().allMatch(p->level.hasChunkAt(p) && RoadEarthworkService.surfaceReady(level,s,route,p) && roads.contains(p));
+            boolean connected=route.progress>=route.cells.size() && RoadReclamation.ready(level,s,route);
             int budget=8;
             for(var at:List.copyOf(route.retired)){
                 if(budget--<=0)break;
@@ -359,8 +415,9 @@ public final class AdaptiveRoadService {
                         || com.hkin.exiledsettlement.blueprint.FarmEarthworkPlan.soil(state)
                         || !(RoadSurfaceProfile.usable(level,at) && editableSurface(level,s,at)))){roads.remove(at);route.retired.remove(at);continue;}
                 if(!RoadEarthworkService.permitted(level,s,at))continue;
-                var steps=List.of(new TerrainProject.Step(at,Blocks.AIR.defaultBlockState(),state),
-                        new TerrainProject.Step(at,Blocks.DIRT.defaultBlockState(),Blocks.AIR.defaultBlockState()));
+                var steps=RoadReclamation.steps(level,s,at,state);
+                if(steps==null)continue;
+                if(steps.isEmpty()){roads.remove(at);route.retired.remove(at);continue;}
                 if(!capacity.fits(steps,null)){route.status=capacity.status();return;}
                 releaseCompletedRoadTargets(s,steps);
                 var project=ProductionRegionService.publish(level,s,route.id,"旧自动路恢复地面",at,steps,true);
@@ -375,22 +432,5 @@ public final class AdaptiveRoadService {
             p.cancelled=true;p.heightSuperseded=true;s.terrain().index(p);
             var site=s.blueprint(p.id);if(site!=null)site.queueCancellation();
         }
-    }
-    /** Revalidate after publication: a newer route may already reuse this column. */
-    public static String reclaimGuard(ServerLevel level,SettlementRecord s,TerrainProject project,BlockPos at){
-        if(!project.roadReclaim)return "";
-        boolean owner=s.autoRoads().routes.values().stream().anyMatch(r->!r.suppressed
-                && project.dependencies.contains(r.id) && r.retired.contains(at));
-        if(!owner || s.autoRoads().routes.values().stream().anyMatch(r->!r.suppressed && r.cellInColumn(at)!=null))return "CONSTRUCTION_TARGET_CHANGED";
-        var roads=RoadSpaceData.get(level);
-        if(roads.manualHeight(at)!=null || roads.levelAt(at)>1 || PlayerRoadEdits.retained(level,at)
-                || PlayerRoadEdits.holding(level,at) || BridgeService.column(s,at))return "PROTECTED_AREA";
-        // Recheck at the actual dig, not only when this recovery order was published.
-        // A broken replacement must not cause the remaining old route to disappear.
-        if(s.autoRoads().routes.values().stream().filter(r->!r.suppressed && project.dependencies.contains(r.id) && r.retired.contains(at))
-                .anyMatch(r->!r.accessConnected || !RoadEarthworkService.accessBlocker(level,s,r).isEmpty()
-                    || r.cells.stream().anyMatch(p->!level.hasChunkAt(p)||!roads.contains(p)||!RoadEarthworkService.surfaceReady(level,s,r,p))))
-            return "CONSTRUCTION_TARGET_CHANGED";
-        return "";
     }
 }

@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "status": "approved_runtime_snapshot",
+  "id": "detail_toolrack_20261127",
+  "building_type": "signpost",
+  "source_interior_facing": "north",
+  "size": [
+    4,
+    4,
+    2
+  ],
+  "anchor": [
+    2,
+    1,
+    0
+  ],
+  "transition_margin": 1,
+  "entrances": [
+    {
+      "pos": [
+        2,
+        1,
+        -1
+      ],
+      "outward": "north"
+    }
+  ],
+  "support_corners": [],
+  "blocks": [
+    {
+      "pos": [
+        0,
+        0,
+        0
+      ],
+      "block": "minecraft:andesite",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        3,
+        0,
+        0
+      ],
+      "block": "minecraft:andesite",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        1,
+        0
+      ],
+      "block": "minecraft:spruce_fence",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        3,
+        1,
+        0
+      ],
+      "block": "minecraft:spruce_fence",
+      "role": "decoration"
+    },
+    {
+      "pos": [
+        0,
+        2,
+        0
+      ],
+      "block": "minecraft:stripped_spruce_log",
+      "role": "decoration",
+      "state": {
+        "axis": "y"
+      }
+    },
+    {
+      "pos": [
+        1,
+        2,
+        0
+      ],
+      "block": "minecraft:grindstone",
+      "role": "decoration",
+      "state": {
+        "face": "ceiling",
+        "facing": "north"
+      }
+    },
+    {
+      "pos": [
+        3,
+        2,
+        0
+      ],
+      "block": "minecraft:stripped_spruce_log",
+      "role": "decoration",
+      "state": {
+        "axis": "y"
+      }
+    },
+    {
+      "pos": [
+        3,
+        2,
+        1
+      ],
+      "block": "minecraft:tripwire_hook",
+      "role": "decoration",
+      "state": {
+        "facing": "south"
+      }
+    },
+    {
+      "pos": [
+        0,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        1,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        2,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    },
+    {
+      "pos": [
+        3,
+        3,
+        0
+      ],
+      "block": "minecraft:spruce_slab",
+      "role": "decoration",
+      "state": {
+        "type": "bottom"
+      }
+    }
+  ]
+}

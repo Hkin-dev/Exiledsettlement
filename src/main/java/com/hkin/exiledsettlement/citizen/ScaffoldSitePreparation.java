@@ -41,7 +41,11 @@ public final class ScaffoldSitePreparation {
     }
 
     public static boolean allowed(ServerLevel level, SettlementRecord settlement, BlueprintRecord site, BlockPos p) {
-        if (site.cancellationQueued() || !settlement.contains(p) || !level.hasChunkAt(p)
+        return !site.cancellationQueued() && clearOfStructures(level,settlement,site,p);
+    }
+
+    static boolean clearOfStructures(ServerLevel level, SettlementRecord settlement, BlueprintRecord site, BlockPos p) {
+        if (!settlement.contains(p) || !level.hasChunkAt(p)
                 || level.isOutsideBuildHeight(p)) return false;
         if (settlement.buildings().stream().anyMatch(b -> b.active() && b.contains(p))) return false;
         var own = BlueprintTemplates.create(site).placementAt(p);
@@ -75,7 +79,7 @@ public final class ScaffoldSitePreparation {
                     part -> allowed(level, settlement, site, part) && softObstacle(level.getBlockState(part)));
             if (!cleared.failure().isEmpty()) return new Result(false, failure(level, p, cleared.failure()));
             for (ItemStack drop : cleared.drops()) {
-                ItemStack excess = citizen.insertIntoInventory(drop);
+                ItemStack excess = ResidentIntake.salvage(settlement,citizen,site.id(),p,drop);
                 if (!excess.isEmpty()) Block.popResource(level, p, excess);
             }
             if (!tool.isEmpty()) citizen.damageInventoryItem(toolSlot, 1);

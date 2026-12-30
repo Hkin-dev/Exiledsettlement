@@ -6,17 +6,25 @@ import net.minecraft.nbt.*;
 import com.hkin.exiledsettlement.building.BuildingType;
 import java.util.*;
 
-/** Additive save data; old settlements opt in and placed components retain their version. */
+/** New settlements start decorating. Loading always honours the saved opt-in. */
 public final class DecorationState {
-    public boolean enabled;
+    public boolean enabled = true;
     /** Refreshed by the bounded planner; never persisted as inventory truth. */
     public boolean workReady = true;
     public int density = 1, style, families = 15, dailyBudget = 256;
     public long budgetDay = -1;
     public int spent, roadCursor, buildingCursor, reconcileCursor;
-    public String status = "尚未开启自动布置";
+    public String status = "等待检查可布置的位置";
     public final Set<Long> forbiddenChunks = new LinkedHashSet<>();
     public final Map<String, Feature> features = new LinkedHashMap<>();
+    private final Map<String, BlockPos> retiredSlots = new LinkedHashMap<>();
+    private final Set<BlockPos> retiredPositions = new HashSet<>();
+    public long scheduledCount() { return features.values().stream().filter(f -> !f.suppressed).count(); }
+    public boolean retired(String key, BlockPos pos) { return retiredSlots.containsKey(key) || retiredPositions.contains(pos); }
+    public void retire(String key, BlockPos pos) {
+        retiredSlots.put(key, pos.immutable());
+        retiredPositions.add(pos.immutable());
+    }
     public int spacing() { return new int[]{20, 16, 12}[Math.clamp(density, 0, 2)]; }
     public int limit() { return new int[]{32, 64, 96}[Math.clamp(density, 0, 2)]; }
     public boolean family(int bit) { return (families & bit) != 0; }
@@ -34,6 +42,9 @@ public final class DecorationState {
         tag.putInt("DailyBudget", dailyBudget); tag.putLong("BudgetDay", budgetDay); tag.putInt("Spent", spent);
         tag.putInt("RoadCursor", roadCursor); tag.putInt("BuildingCursor", buildingCursor); tag.putString("Status", status);
         tag.putLongArray("ForbiddenChunks", forbiddenChunks.stream().mapToLong(Long::longValue).toArray());
+        var retired = new CompoundTag();
+        retiredSlots.forEach((key, pos) -> retired.putLong(key, pos.asLong()));
+        tag.put("RetiredSlots", retired);
         var list = new ListTag(); features.forEach((key, f) -> {
             var t = new CompoundTag(); t.putString("Key", key); t.putString("Kind", f.kind);
             t.putString("Type", f.type.serializedName()); t.putInt("Template", f.version);
@@ -44,15 +55,21 @@ public final class DecorationState {
         }); tag.put("Features", list); return tag;
     }
     public void load(CompoundTag tag) {
-        if (!tag.contains("Version") || tag.getInt("Version") != 1) return;
+        if (!tag.contains("Version") || tag.getInt("Version") != 1) {
+            enabled = false;
+            status = "尚未开启自动布置";
+            return;
+        }
         enabled = tag.getBoolean("Enabled"); density = Math.clamp(tag.getInt("Density"), 0, 2);
         style = Math.clamp(tag.getInt("Style"), 0, 1); families = tag.getInt("Families") & 15;
         dailyBudget = Math.clamp(tag.getInt("DailyBudget"), 32, 1024); budgetDay = tag.getLong("BudgetDay");
         spent = Math.clamp(tag.getInt("Spent"), 0, 1024); roadCursor = Math.max(0, tag.getInt("RoadCursor"));
         buildingCursor = Math.max(0, tag.getInt("BuildingCursor")); status = tag.getString("Status");
         Arrays.stream(tag.getLongArray("ForbiddenChunks")).limit(64).forEach(forbiddenChunks::add);
+        var retired = tag.getCompound("RetiredSlots");
+        retired.getAllKeys().forEach(key -> retire(key, BlockPos.of(retired.getLong(key))));
         var list = tag.getList("Features", Tag.TAG_COMPOUND);
-        for (int i = 0; i < Math.min(256, list.size()); i++) {
+        for (int i = 0; i < list.size(); i++) {
             var t = list.getCompound(i);
             try {
                 var f = new Feature(t.getString("Kind"), BuildingType.fromSerializedName(t.getString("Type")), t.getInt("Template"),

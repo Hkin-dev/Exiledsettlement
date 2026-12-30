@@ -21,6 +21,27 @@ public final class NavigationJourneyChecks {
         for(int n=0;n<8;n++)j.fail(500+n*100,null);
         checks.addProperty("retry_and_detour_are_bounded",j.allowance()==64 && !j.waiting(1280));
         j.arrived(1300);checks.addProperty("arrival_restores_normal_policy",j.failures()==0 && j.allowance()==0 && !j.waiting(1300));
+        var trip = new NavigationJourney();
+        var far = target.offset(0,0,54);
+        var bridge = target.offset(0,0,24);
+        trip.begin(target,far,54,0);
+        trip.observe(bridge,24,120);
+        trip.fail(130,bridge);
+        trip.avoidRoadsUntil(730);
+        trip.begin(other,bridge,30,135);
+        checks.addProperty("road_avoidance_is_local_to_failed_leg",trip.canUseRoads(135));
+        trip.begin(target,bridge,24,140);
+        checks.addProperty("interruption_keeps_road_backoff",!trip.canUseRoads(140) && trip.waiting(140));
+        trip.observe(target.east(),1,250);
+        trip.begin(far,target.east(),54,251);
+        trip.observe(far,0,480);
+        trip.begin(target,far,54,481);
+        checks.addProperty("return_uses_the_same_road",trip.canUseRoads(481) && trip.allowance()==0
+                && trip.failures()==0 && trip.accepts(bridge,far,target,481));
+        trip.observe(bridge,24,600);
+        trip.arrived(740);
+        trip.begin(target,far,54,840);
+        checks.addProperty("completed_attempt_does_not_poison_next_trip",trip.accepts(bridge,far,target,840));
         var walk=new NavigationJourney();walk.begin(target,start,20,0);
         for(int n=1;n<=12;n++)walk.observe(start.offset(-n,0,0),20+n,n*20);
         checks.addProperty("walking_away_along_new_cells_counts_as_progress",walk.progressAt()==240 && !walk.looping());

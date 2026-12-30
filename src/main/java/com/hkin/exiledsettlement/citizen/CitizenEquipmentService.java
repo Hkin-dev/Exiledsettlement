@@ -94,9 +94,6 @@ public final class CitizenEquipmentService {
                     .orElse(null);
             if(available!=null)return available;
         }
-        if(citizen.profession()==CitizenProfession.WORKER && citizen.pitReserve().getCount()<PitEscapeService.RESERVE
-                && citizen.inventoryCapacityFor(new ItemStack(Items.DIRT))>=PitEscapeService.RESERVE-citizen.pitReserve().getCount()
-                && (settlement.creativeCoreInstalled() || stock.items().contains(Items.DIRT)))return Items.DIRT;
         if (citizen.profession() == CitizenProfession.LUMBERJACK && !hasPlantingStock(citizen)) {
             Item seed = stock.items().stream().filter(CitizenEquipmentService::isForestrySeed)
                     .filter(item -> stock.byWarehouse().keySet().stream().map(settlement::building)
@@ -115,7 +112,7 @@ public final class CitizenEquipmentService {
                 Item available = stock.items().stream().filter(item -> interchangeableTool(tool, item))
                         .filter(item -> citizen.inventoryCapacityFor(new ItemStack(item)) > 0)
                         .sorted(Comparator.<Item>comparingDouble(item -> CitizenToolSpeed.multiplier(new ItemStack(item))).thenComparing(item -> BuiltInRegistries.ITEM.getKey(item).toString())).findFirst().orElse(null);
-                if (available != null) return available;
+                if (available != null && SpecialistToolSupply.mayTakeSpare(level, settlement, citizen, available)) return available;
             }
         }
         boolean creative = settlement.creativeCoreInstalled() || stock.items().contains(ModItems.CREATIVE_SUPPLY_CORE.get());
@@ -195,7 +192,7 @@ public final class CitizenEquipmentService {
                         .mapToInt(ItemStack::getCount).sum() >= plantingSeedMinimum(stack.getItem()));
     }
 
-    private static boolean interchangeableTool(Item required, Item available) {
+    static boolean interchangeableTool(Item required, Item available) {
         if (required instanceof HoeItem) return available instanceof HoeItem;
         if (required instanceof AxeItem) return available instanceof AxeItem;
         if (required instanceof PickaxeItem) return available instanceof PickaxeItem;
@@ -315,7 +312,7 @@ public final class CitizenEquipmentService {
 
     private static int bestTool(CitizenRecord citizen, java.util.function.Predicate<ItemStack> match) {
         int best=-1; double speed=0;
-        for(int i=0;i<citizen.inventory().size();i++) {
+        for(int i=0;i<CitizenRecord.INVENTORY_SIZE;i++) {
             var stack=citizen.inventoryItem(i);
             if(!stack.isEmpty() && match.test(stack) && CitizenToolSpeed.multiplier(stack)>speed) {
                 best=i; speed=CitizenToolSpeed.multiplier(stack);
@@ -336,10 +333,6 @@ public final class CitizenEquipmentService {
             c.requestConstructionTool(tool,null);
             return c.startEquipmentFetch(null,s.corePosition());
         }
-        if(c.reservePitBlocks(PitEscapeService::ordinary,PitEscapeService.RESERVE)>0)
-            com.hkin.exiledsettlement.settlement.SettlementSavedData.get(level).touch();
-        if(c.pitReserve().getCount()<PitEscapeService.RESERVE && c.inventoryCapacityFor(new ItemStack(Items.DIRT))>0)
-            return c.startEquipmentFetch(null,s.corePosition());
         return false;
     }
 
@@ -385,7 +378,8 @@ public final class CitizenEquipmentService {
                     .filter(candidate -> interchangeableTool(required, candidate))
                     .filter(candidate -> WarehouseInventoryService.countItem(level,warehouse,candidate)>0)
                     .min(Comparator.comparingDouble(candidate -> CitizenToolSpeed.multiplier(new ItemStack(candidate)))).orElse(null);
-            if (item == null || citizen.inventoryCapacityFor(new ItemStack(item)) < 1) continue;
+            if (item == null || citizen.inventoryCapacityFor(new ItemStack(item)) < 1
+                    || !SpecialistToolSupply.mayTakeSpare(level, settlement, citizen, item)) continue;
             citizen.insertIntoInventory(WarehouseInventoryService.extractItemForResident(level, warehouse, entity, item, 1));
         }
     }

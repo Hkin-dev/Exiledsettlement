@@ -59,12 +59,12 @@ public final class MobRecoveryGameTests {
         l.explode(f.mob,p.getX()+.5,p.getY()+.5,p.getZ()+.5,2,Level.ExplosionInteraction.MOB);
         h.runAfterDelay(8,()->{
             MobRecoveryService.tick(l);var e=f.s.mobRecovery().owner(p);
-            h.assertTrue(e!=null && e.cells.get(p).original.is(Blocks.OAK_PLANKS) && e.cells.get(p).status==PENDING,"Terrain outside templates was not captured");
+            h.assertTrue(e!=null && e.cells.get(p).original.is(Blocks.OAK_PLANKS) && e.cells.get(p).status()==PENDING,"Terrain outside templates was not captured");
             var copy=SettlementRecord.load(f.s.save(l.registryAccess()),l.registryAccess());
             h.assertTrue(copy.mobRecovery().owner(p)!=null && copy.mobRecovery().owner(p).cells.get(p).original.equals(e.cells.get(p).original),"Evidence lost on save");
             var old=f.s.save(l.registryAccess());old.remove("MobRecovery");
             h.assertTrue(SettlementRecord.load(old,l.registryAccess()).mobRecovery().incidents.isEmpty(),"Old save invented evidence");
-            h.assertTrue(l.getBlockState(p).isAir(),"Event handler rebuilt world for free");f.clean();h.succeed();
+            h.assertTrue(l.getBlockState(p).isAir(),"Event handler rebuilt world for free");f.clean();System.out.println("RECOVERY026_PASS");h.succeed();
         });
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=100)
@@ -73,7 +73,7 @@ public final class MobRecoveryGameTests {
         Consumer<LivingDestroyBlockEvent> cancel=e->e.setCanceled(true);NeoForge.EVENT_BUS.addListener(cancel);
         try{NeoForge.EVENT_BUS.post(new LivingDestroyBlockEvent(f.mob,p,l.getBlockState(p)));}finally{NeoForge.EVENT_BUS.unregister(cancel);}
         observe(f,p);
-        h.runAfterDelay(8,()->{MobRecoveryService.tick(l);h.assertTrue(f.s.mobRecovery().owner(p)==null && f.s.mobRecovery().incidents.isEmpty(),"Undamaged/canceled target became work");f.clean();h.succeed();});
+        h.runAfterDelay(8,()->{MobRecoveryService.tick(l);h.assertTrue(f.s.mobRecovery().owner(p)==null && f.s.mobRecovery().incidents.isEmpty(),"Undamaged/canceled target became work");f.clean();System.out.println("RECOVERY026_PASS");h.succeed();});
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=100)
     public static void playerEditAndRepeatedDamagePreserveOriginalAndCargo(GameTestHelper h){
@@ -83,8 +83,8 @@ public final class MobRecoveryGameTests {
             f.c.clearWork();h.assertTrue(MobRecoveryService.assign(l,f.s,f.c,new HashSet<>()),"P1 did not assign");
             MobRecoveryService.capture(l,f.mob,List.of(p),"repeat");h.assertTrue(f.s.mobRecovery().owner(p)==e,"Repeated damage replaced original evidence");
             l.setBlock(p,Blocks.GOLD_BLOCK.defaultBlockState(),3);MobRecoveryService.playerEdit(l,p);step(f);
-            h.assertTrue(l.getBlockState(p).is(Blocks.GOLD_BLOCK) && e.cells.get(p).status==CONFLICT,"Player block overwritten");
-            h.assertTrue(f.c.inventory().stream().filter(s->s.is(Items.OAK_PLANKS)).mapToInt(ItemStack::getCount).sum()==2,"Conflict consumed cargo");f.clean();h.succeed();
+            h.assertTrue(l.getBlockState(p).is(Blocks.GOLD_BLOCK) && e.cells.get(p).status()==CONFLICT,"Player block overwritten");
+            h.assertTrue(f.c.inventory().stream().filter(s->s.is(Items.OAK_PLANKS)).mapToInt(ItemStack::getCount).sum()==2,"Conflict consumed cargo");f.clean();System.out.println("RECOVERY026_PASS");h.succeed();
         });
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=150)
@@ -93,7 +93,7 @@ public final class MobRecoveryGameTests {
         l.setBlock(p,door,18);l.setBlock(p.above(),door.setValue(DoorBlock.HALF,DoubleBlockHalf.UPPER),18);
         observe(f,p);l.removeBlock(p,false);l.removeBlock(p.above(),false);f.c.insertIntoInventory(new ItemStack(Items.OAK_DOOR));
         h.runAfterDelay(8,()->{
-            MobRecoveryService.tick(l);f.c.clearWork();h.assertTrue(MobRecoveryService.assign(l,f.s,f.c,new HashSet<>()),"Door assignment failed: "+f.s.mobRecovery().incidents.values().stream().flatMap(e->e.cells.values().stream()).filter(v->v.status!=UNCHANGED).map(v->v.pos+"="+v.status+":"+v.reason).toList());
+            MobRecoveryService.tick(l);f.c.clearWork();h.assertTrue(MobRecoveryService.assign(l,f.s,f.c,new HashSet<>()),"Door assignment failed: "+f.s.mobRecovery().incidents.values().stream().flatMap(e->e.cells.values().stream()).filter(v->v.status()!=UNCHANGED).map(v->v.pos+"="+v.status()+":"+v.reason).toList());
             var task=WorkTaskService.task(f.s,f.c);h.assertTrue(task.priority()==1,"Recovery not P1");
             step(f);
         });
@@ -101,7 +101,7 @@ public final class MobRecoveryGameTests {
             if(f.c.workState()!=CitizenWorkState.IDLE)step(f);
             h.assertTrue(l.getBlockState(p).is(Blocks.OAK_DOOR) && l.getBlockState(p.above()).is(Blocks.OAK_DOOR),"Door halves not restored");
             h.assertTrue(!f.c.hasInventoryItem(s->s.is(Items.OAK_DOOR)),"Door material not consumed");
-            h.assertTrue(MobRecoveryService.cost(Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE,SlabType.DOUBLE))==2,"Double slab cost wrong");f.clean();h.succeed();
+            h.assertTrue(MobRecoveryService.cost(Blocks.OAK_SLAB.defaultBlockState().setValue(SlabBlock.TYPE,SlabType.DOUBLE))==2,"Double slab cost wrong");f.clean();System.out.println("RECOVERY026_PASS");h.succeed();
         });
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=100)
@@ -113,7 +113,7 @@ public final class MobRecoveryGameTests {
             Consumer<BlockEvent.EntityPlaceEvent> cancel=e->{if(e.getPos().equals(p))e.setCanceled(true);};NeoForge.EVENT_BUS.addListener(cancel);
             step(f);h.runAfterDelay(12,()->{try{step(f);}finally{NeoForge.EVENT_BUS.unregister(cancel);}
             h.assertTrue(l.getBlockState(p).isAir() && f.c.hasInventoryItem(s->s.is(Items.OAK_PLANKS)),"Protection did not roll back atomically");
-            h.assertTrue(f.s.mobRecovery().owner(p)!=null,"Protection deleted pending repair");f.clean();h.succeed();});
+            h.assertTrue(f.s.mobRecovery().owner(p)!=null,"Protection deleted pending repair");f.clean();System.out.println("RECOVERY026_PASS");h.succeed();});
         });
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=100)
@@ -125,7 +125,7 @@ public final class MobRecoveryGameTests {
             f.c.insertIntoInventory(new ItemStack(Items.BARREL));f.c.clearWork();h.assertTrue(MobRecoveryService.assign(l,f.s,f.c,new HashSet<>()),"Funded barrel did not assign");step(f);h.runAfterDelay(12,()->{step(f);
             h.assertTrue(l.getBlockEntity(p) instanceof Container && ((Container)l.getBlockEntity(p)).isEmpty(),"Container inventory duplicated");
             var e=f.s.mobRecovery().incidents.values().stream().filter(v->v.cells.containsKey(p)).findFirst().orElseThrow();
-            h.assertTrue(e.cells.get(p).reason.equals("RECOVERY_BLOCK_ENTITY_DATA"),"Missing metadata falsely counted complete");f.clean();h.succeed();});
+            h.assertTrue(e.cells.get(p).reason.equals("RECOVERY_BLOCK_ENTITY_DATA"),"Missing metadata falsely counted complete");f.clean();System.out.println("RECOVERY026_PASS");h.succeed();});
         });
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=2400)
@@ -145,7 +145,7 @@ public final class MobRecoveryGameTests {
             var task=WorkTaskService.task(loaded,loaded.citizen(f.c.id()));
             h.assertTrue(task.priority()==1 && task.mother().equals(e.id) && WorkTaskService.assigned(loaded,e.id)==2,"Saved P1/supply ownership changed");
             h.assertTrue(!com.hkin.exiledsettlement.road.AutoRoadService.safeCell(l,f.s,cells.getFirst()),"Road bypasses P1 ownership");
-            f.clean();h.succeed();
+            f.clean();System.out.println("RECOVERY026_PASS");h.succeed();
         });
     }
     @GameTest(templateNamespace="exiledsettlement_recovery",template="empty",timeoutTicks=2400)
@@ -161,16 +161,16 @@ public final class MobRecoveryGameTests {
             .thenExecute(()->{h.assertTrue(l.addFreshEntity(f.mob),"Creeper failed to spawn");f.mob.ignite();})
             .thenWaitUntil(()->h.assertTrue(!f.mob.isAlive(),"Waiting for real creeper fuse"))
             .thenIdle(8).thenExecute(()->{
-                MobRecoveryService.tick(l);h.assertTrue(f.s.mobRecovery().incidents.values().stream().anyMatch(e->e.cells.values().stream().anyMatch(c->c.status==PENDING)),"Real creeper produced no recovery targets");
+                MobRecoveryService.tick(l);h.assertTrue(f.s.mobRecovery().incidents.values().stream().anyMatch(e->e.cells.values().stream().anyMatch(c->c.status()==PENDING)),"Real creeper produced no recovery targets");
                 h.assertTrue(l.addFreshEntity(f.actor),"Worker spawn failed");
             }).thenWaitUntil(()->{
                 l.setDayTime(6000);CitizenWorkService.tickSettlement(l,SettlementSavedData.get(l),f.s);
                 h.assertTrue(f.s.mobRecovery().incidents.values().stream().noneMatch(MobRecoveryState.Incident::unresolved),"Recovery unfinished: "+f.c.workState()+" "+f.c.workFailure()+" "+f.c.lastPosition());
             }).thenExecute(()->{
-                long done=f.s.mobRecovery().incidents.values().stream().flatMap(e->e.cells.values().stream()).filter(c->c.status==DONE).count();
+                long done=f.s.mobRecovery().incidents.values().stream().flatMap(e->e.cells.values().stream()).filter(c->c.status()==DONE).count();
                 h.assertTrue(done>0,"No actual repairs");
                 h.assertTrue(f.actor.position().distanceTo(f.at.getCenter())>3,"Worker never walked into recovery area");
                 System.out.println("MOB_RECOVERY_NATIVE_DONE blocks="+done+" worker="+f.actor.position()+" tick="+l.getGameTime());f.clean();
-            }).thenSucceed();
+            }).thenExecute(()->System.out.println("RECOVERY026_PASS")).thenSucceed();
     }
 }

@@ -72,10 +72,21 @@ public final class BuildingRecord {
     private ResourceLocation productionId;
     private int brewStockTarget = DEFAULT_BREW_STOCK_TARGET;
     private final Set<BlockPos> repairPositions;
+    public final com.hkin.exiledsettlement.citizen.ConstructionEffort effort = new com.hkin.exiledsettlement.citizen.ConstructionEffort();
+    private int constructionPrice;
+    public int constructionPrice() { return constructionPrice; }
+    public boolean primaryMaterials() { return constructionPrice!=0; }
+    public void inheritPrice(int price) {
+        if (constructionPrice!=0 && constructionPrice!=price) throw new IllegalStateException("Building already priced");
+        constructionPrice=com.hkin.exiledsettlement.blueprint.PrimaryMaterials.version(price);
+    }
     private final int templateVersion;
+    private final com.hkin.exiledsettlement.blueprint.FieldShelters.WorkingLand workingLand;
+    public com.hkin.exiledsettlement.blueprint.FieldShelters.WorkingLand workingLand() { return workingLand; }
     private int workerTarget;
     private int configurationRevision;
     private boolean workerTargetInitialized;
+    private boolean ownerTarget;
     private WorksiteAssignmentMode worksiteAssignmentMode;
 
     public BuildingRecord(
@@ -122,6 +133,8 @@ public final class BuildingRecord {
         this.repairPositions = new LinkedHashSet<>();
         repairPositions.stream().map(BlockPos::immutable).forEach(this.repairPositions::add);
         this.templateVersion = Math.max(1, templateVersion);
+        this.workingLand = com.hkin.exiledsettlement.blueprint.FieldShelters.workingLand(type, this.templateVersion,
+                this.facing, this.minCorner, this.maxCorner);
         this.workerTarget = Math.max(0, workerTarget);
         this.configurationRevision = Math.max(0, configurationRevision);
         this.workerTargetInitialized = workerTargetInitialized;
@@ -249,11 +262,20 @@ public final class BuildingRecord {
             return false;
         }
         workerTarget = normalized;
+        ownerTarget = true;
         workerTargetInitialized = true;
         configurationRevision++;
         return true;
     }
 
+    public boolean allowsAutomaticTarget() {
+        return !ownerTarget && worksiteAssignmentMode==WorksiteAssignmentMode.AUTO;
+    }
+    public boolean planWorkers(int count) {
+        if (!allowsAutomaticTarget() || !setWorkerTarget(count,configurationRevision)) return false;
+        ownerTarget=false;
+        return true;
+    }
     public boolean migrateWorkerTarget(int target) {
         // Preserve the requested staffing level while a building is damaged or
         // temporarily disabled. Runtime assignment still respects live capacity.
@@ -319,6 +341,7 @@ public final class BuildingRecord {
     }
 
     public boolean contains(BlockPos blockPos) {
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(type)&&customTemplate!=null)return com.hkin.exiledsettlement.fortification.FortificationService.column(customTemplate.template(),blockPos)&&blockPos.getY()>=minCorner.getY()-4&&blockPos.getY()<=maxCorner.getY();
         if (type == BuildingType.MINE && MineExpansionService.owns(this, blockPos)) return true;
         if(productionSite!=null)return productionSite.contains(blockPos);
         if(region!=null)return region.contains(blockPos);
@@ -379,7 +402,10 @@ public final class BuildingRecord {
         if (type == BuildingType.CHURCH) tag.putInt(BREW_STOCK_TARGET_TAG, brewStockTarget);
         tag.putLongArray(REPAIR_POSITIONS_TAG, repairPositions.stream().mapToLong(BlockPos::asLong).toArray());
         tag.putInt(TEMPLATE_VERSION_TAG, templateVersion);
+        effort.saveInto(tag);
+        if (primaryMaterials()) tag.putInt("ConstructionPrice", constructionPrice);
         tag.putInt(WORKER_TARGET_TAG, workerTarget);
+        tag.putBoolean("OwnerTarget",ownerTarget);
         tag.putInt(CONFIGURATION_REVISION_TAG, configurationRevision);
         tag.putString(WORKSITE_ASSIGNMENT_MODE_TAG, worksiteAssignmentMode.serializedName());
         return tag;
@@ -434,11 +460,15 @@ public final class BuildingRecord {
         if(tag.contains("MineExpansion") && loaded.type()==BuildingType.MINE)loaded.mineExpansion.load(tag.getCompound("MineExpansion"));
         if (loaded.type() == BuildingType.CHURCH && tag.contains(BREW_STOCK_TARGET_TAG))
             loaded.brewStockTarget = Math.max(0, Math.min(MAX_BREW_STOCK_TARGET, tag.getInt(BREW_STOCK_TARGET_TAG)));
+        loaded.ownerTarget=tag.contains("OwnerTarget")?tag.getBoolean("OwnerTarget"):loaded.workerTarget>0;
+        loaded.effort.load(tag);
+        loaded.constructionPrice = com.hkin.exiledsettlement.blueprint.PrimaryMaterials.readVersion(tag);
         return loaded;
     }
 
     /** Production membership can be L-shaped; height does not exempt its support columns. */
     public boolean containsColumn(BlockPos at) {
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(type)&&customTemplate!=null)return com.hkin.exiledsettlement.fortification.FortificationService.column(customTemplate.template(),at);
         if(productionSite!=null)return productionSite.containsColumn(at);
         if(region()!=null)return region().cell(at)!=null;
         return at.getX()>=minCorner().getX() && at.getX()<=maxCorner().getX()

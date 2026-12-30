@@ -122,7 +122,9 @@ public final class MineExpansionGameTests {
             h.assertTrue(before+1==f.c.inventory().stream().filter(s->s.is(Items.COBBLESTONE)).mapToInt(ItemStack::getCount).sum(),"Actual block drop was lost or duplicated");
             int cursor=state.cursor;long rest=12500L+CitizenWorkService.scheduleOffset(f.c);l.setDayTime(rest);advance(f,e);
             h.assertTrue(state.cursor==cursor,"Rest-time miner excavated");l.setDayTime(2000);
-            f.mine.markDamaged(f.mine.position());advance(f,e);h.assertTrue(state.cursor==cursor,"Damaged mine continued excavation");f.mine.clearRepairPosition(f.mine.position());
+            f.mine.markDamaged(f.mine.position());advance(f,e);
+            h.assertTrue(state.cursor==cursor+1 && f.mine.repairPositions().contains(f.mine.position()),
+                    "A pending repair must survive excavation without blocking it");
             f.clean();
         }).thenSucceed();
     }

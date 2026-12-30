@@ -1,5 +1,6 @@
 package com.hkin.exiledsettlement.settlement;
 
+import com.hkin.exiledsettlement.network.CommunityLedgerData;
 import com.hkin.exiledsettlement.building.*;
 import com.hkin.exiledsettlement.citizen.*;
 import com.hkin.exiledsettlement.network.CommunitySnapshotPayload;
@@ -7,7 +8,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.*;
-import net.minecraft.world.Container;
 import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.network.PacketDistributor;
 import java.util.*;
@@ -16,6 +16,9 @@ public final class CommunityManagement {
     private CommunityManagement() { }
     private static final Map<ServerPlayer, Long> LAST_REQUEST = new WeakHashMap<>();
     public static void openLedger(ServerPlayer player, SettlementRecord settlement, int page) {
+        openLedger(player, settlement, page, false);
+    }
+    private static void openLedger(ServerPlayer player, SettlementRecord settlement, int page, boolean outflow) {
         if (!settlement.active() || !settlement.isMember(player.getUUID())) return;
         var world = player.serverLevel(); var stock = new LinkedHashMap<String,Long>(); int legacyStores = 0;
         for (var building : settlement.buildings()) {
@@ -27,8 +30,8 @@ public final class CommunityManagement {
         var ledger = settlement.dailyWarehouseLedger();
         if (ledger.beginDay(Math.floorDiv(world.getDayTime(), 24000L))) SettlementSavedData.get(world).touch();
         PacketDistributor.sendToPlayer(player, new CommunitySnapshotPayload(settlement.corePosition(), settlement.name(),
-                com.hkin.exiledsettlement.network.CommunityLedgerData.encode(stock, ledger.outgoing(), ledger.incoming(),
-                        ledger.day(), ledger.partial(), legacyStores, page), Map.of()));
+                CommunityLedgerData.encode(stock, ledger.outgoing(), ledger.incoming(),
+                        ledger.day(), ledger.partial(), legacyStores, page, outflow), outflow ? Map.of(CommunityLedgerData.OUTFLOW_SETTING, "true") : Map.of()));
     }
     public static void open(ServerPlayer player, SettlementRecord settlement) {
         if (!settlement.active() || !settlement.isMember(player.getUUID())) return;
@@ -36,6 +39,43 @@ public final class CommunityManagement {
         PacketDistributor.sendToPlayer(player, new CommunitySnapshotPayload(settlement.corePosition(),
                 settlement.name(), report(player.serverLevel(), settlement), CommunitySettings.values(settlement, player.blockPosition())));
     }
+    // Six separate fields per row avoid delimiter collisions in player-assigned names.
+    private static void roster(ServerPlayer player, SettlementRecord town, String type, int requested) {
+        final int size=48;
+        var rows=new ArrayList<String>();
+        int total,page;
+        if(type.equals("members")){
+            var people=new ArrayList<UUID>();
+            people.add(town.ownerId());
+            people.addAll(town.memberIds());
+            total=people.size();
+            page=Math.min(requested,(total-1)/size);
+            var source=player.createCommandSourceStack();
+            for(var id:people.subList(page*size,Math.min(total,(page+1)*size))){
+                rows.add(com.hkin.exiledsettlement.command.SettlementCommands.memberName(source,id));
+                rows.add(id.equals(town.ownerId())?"领主":"成员");
+                rows.add(player.server.getPlayerList().getPlayer(id)==null?"离线":"在线");
+                rows.add(id.toString());rows.add("");rows.add("");
+            }
+        }else{
+            var people=town.citizens().stream().filter(CitizenRecord::alive)
+                    .filter(c->!type.equals("blocked") || !c.workFailure().isBlank())
+                    .sorted(Comparator.comparing(CitizenRecord::name).thenComparing(CitizenRecord::id)).toList();
+            total=people.size();
+            page=Math.min(requested,Math.max(0,(total-1)/size));
+            for(var c:people.subList(page*size,Math.min(total,(page+1)*size))){
+                rows.add(c.name());
+                rows.add(c.canWork()?c.profession().translationKey():"citizen_activity.exiledsettlement.growing");
+                rows.add(c.activity().translationKey());
+                rows.add(c.lastPosition()==null?"未知":c.lastPosition().toShortString());
+                rows.add(c.bedPosition()==null?"无床位":c.bedPosition().toShortString());
+                rows.add(c.workFailure().substring(0,Math.min(1024,c.workFailure().length())));
+            }
+        }
+        PacketDistributor.sendToPlayer(player,new CommunitySnapshotPayload(town.corePosition(),town.name(),
+                List.copyOf(rows),Map.of("roster",type,"page",Integer.toString(page),"total",Integer.toString(total))));
+    }
+
     public static void action(ServerPlayer player, BlockPos core, String action) {
         var level = player.serverLevel(); var data = SettlementSavedData.get(level);
         var settlement = data.findByCore(core).orElse(null);
@@ -44,9 +84,15 @@ public final class CommunityManagement {
         long now = level.getGameTime();
         if (now - LAST_REQUEST.getOrDefault(player, -100L) < 4) return;
         LAST_REQUEST.put(player, now);
-        if (action.startsWith("ledger:")) {
-            try { openLedger(player, settlement, Integer.parseInt(action.substring(7))); }
+        boolean outflow = action.startsWith(CommunityLedgerData.OUTFLOW_ACTION);
+        if (outflow || action.startsWith("ledger:")) {
+            try { openLedger(player, settlement, Integer.parseInt(action.substring(action.indexOf(':') + 1)), outflow); }
             catch (NumberFormatException ignored) { }
+            return;
+        }
+        if (action.matches("(members|residents|blocked):[0-9]{1,7}")) {
+            String[] args=action.split(":");
+            roster(player,settlement,args[0],Integer.parseInt(args[1]));
             return;
         }
         if (action.equals("management")) { open(player, settlement); return; }
@@ -143,13 +189,12 @@ public final class CommunityManagement {
         var state = settlement.community(); long day = CommunityLifeService.day(level);
         int adults = (int) settlement.citizens().stream().filter(CitizenRecord::canWork).count();
         int children = (int) settlement.aliveCitizenCount() - adults;
-        int food = SettlementInventoryService.countCategory(level, settlement, WarehouseCategory.FOOD);
-        int fuel = SettlementInventoryService.countItem(level, settlement, Items.COAL)
-                + SettlementInventoryService.countItem(level, settlement, Items.CHARCOAL);
+        var pantry=FoodSupply.read(level,settlement);
+        int food=pantry.units(),fuel=pantry.fuel();
         int families = (int) settlement.citizens().stream().filter(CitizenRecord::alive)
                 .filter(c -> settlement.citizen(c.life().partner) != null && settlement.citizen(c.life().partner).alive()).count() / 2;
         String policy = state.policy.equals("harvest") ? "秋收优先（最多2名未锁定工人临时支援农田）"
-                : state.policy.equals("emergency") ? "紧急保供（暂停新建、维修与拆除，优先物流）" : "正常";
+                : state.emergencySupply() ? "紧急保供（暂停新建、维修与拆除，优先物流）" : "正常";
         List<String> lines = new ArrayList<>();
         lines.add("仓管整理："+(state.stewardEnabled?"开启":"关闭")+" / "+state.stewardStatus);
         lines.add("小麦当量 "+WarehouseStewardService.grain(level,settlement)+"；抽象仓库取消旧粮食停种和入库预留限制。余量规则请打开统一库存管理。");
@@ -172,14 +217,15 @@ public final class CommunityManagement {
                 + "件；空闲普通劳工在仓储现场用4份羊毛或皮革、2份线制作并交货。体温低于35℃优先避寒，恢复到36.5℃后复工。");
         lines.add("成年居民持续工作；无年龄降效、退休或自然老死。生育：" + (state.birthsEnabled ? "开启" : "关闭"));
         lines.add("政策：" + policy + "。手动选择持续生效，不会随季节自动解除。");
-        lines.add(settlement.creativeCoreInstalled()?"创造核心：食物与物资无限供给，仍须居民到场领取":"公共食物 " + food + "（保留 " + state.foodReserve + "）/ 煤炭及木炭 " + fuel + "（保留 " + state.fuelReserve + "）");
+        lines.add(settlement.creativeCoreInstalled()?"创造核心：食物与物资无限供给，仍须居民到场领取":"公共可食物资（已扣留种）" + food + "（保留 " + state.foodReserve + "）/ 煤炭及木炭 " + fuel + "（保留 " + state.fuelReserve + "）");
         lines.add("熟食目标 " + state.mealTarget + "；本年烹饪 " + state.mealsProduced + " / 进食 " + state.mealsEaten + " / 保暖用燃料 " + state.coldFuelBurned);
         lines.add("保留线限制烹饪、流民和易货，不禁止居民进食或取暖。冬季农业停止，已采收产物仍可运输。");
         lines.add("餐厅由空闲且未锁定的工人取料、消耗燃料加工，再把熟食送入真实公共库存。");
         lines.addAll(SettlementWildlifeService.report(level, settlement));
         lines.addAll(com.hkin.exiledsettlement.companion.GuardianService.report(settlement));
         lines.addAll(com.hkin.exiledsettlement.companion.PetCareService.report(settlement));
-        lines.add("随身口粮目标 " + CommunityContent.carriedFoodTarget + "份；每类保留一件斧、镐、铲、锄、剪刀、鱼竿、拴绳，额外工具在休息或到仓库时领取。");
+        lines.add("建筑、桥梁和整地只扣公共仓。随身物品、住宅、井下仓、工地和待退物资分开统计，可在市政厅查看。");
+        lines.add("随身口粮目标 " + (settlement.autonomous()?Math.min(2,CommunityContent.carriedFoodTarget):CommunityContent.carriedFoodTarget) + "份；每类保留一件斧、镐、铲、锄、剪刀、鱼竿、拴绳，额外工具在休息或到仓库时领取。");
         lines.add("个人产物在休息时交货；工作中仅背包容量不足时紧急送货，公共物流照常执行。");
         lines.add(CommunityContent.recoveryIntervalTicks == 0 ? "饱食恢复生命：关闭。"
                 : "饱食恢复生命：饱食至少" + CommunityContent.recoveryNutritionMinimum + "%时，每"
@@ -194,7 +240,7 @@ public final class CommunityManagement {
         lines.add("居民名称组合库：" + CommunityContent.nameCapacity() + "种；旧姓名和命名牌姓名保持原样。");
         lines.add("阶段目标：" + state.milestones.size() + "项已达成；开拓→熟食生产→安全过冬→新生居民→成年→康复。");
         lines.addAll(ConstructionShortageReport.lines(level,settlement));
-        lines.addAll(com.hkin.exiledsettlement.terrain.TerrainService.report(settlement));
+        lines.addAll(com.hkin.exiledsettlement.terrain.TerrainService.report(level,settlement));
         lines.addAll(com.hkin.exiledsettlement.terrain.PublicWorkService.report(level,settlement));
         var decor = settlement.decorations();
         lines.add("—— 自动装饰性模块 ——");
@@ -203,10 +249,10 @@ public final class CommunityManagement {
         lines.add("道路 " + (decor.family(1) ? "开" : "关") + " / 住宅 " + (decor.family(2) ? "开" : "关")
                 + " / 生产 " + (decor.family(4) ? "开" : "关") + " / 公共与自然 " + (decor.family(8) ? "开" : "关"));
         long complete = decor.features.values().stream().filter(f -> f.building != null && !f.suppressed).count();
-        long pending = decor.features.values().stream().filter(f -> settlement.blueprint(f.blueprint) != null).count();
-        lines.add("完工 " + complete + " / 待施工 " + pending + " / 已安排 " + decor.features.size() + "（上限 " + decor.limit() + "）");
+        long pending = decor.features.values().stream().filter(f -> !f.suppressed && settlement.blueprint(f.blueprint) != null).count();
+        lines.add("完工 " + complete + " / 待施工 " + pending + " / 已安排 " + decor.scheduledCount() + "（上限 " + decor.limit() + "）");
         lines.add("今日施工额度 " + decor.spent + "/" + decor.dailyBudget + "；禁放区块 " + decor.forbiddenChunks.size() + "；" + decor.status);
-        lines.add("工人从公共库存取料并组装；普通建设和物流优先。缺粮、缺燃料、秋收或避险时暂停；玩家移除的装饰性模块不补回。");
+        lines.add("装饰工单从公共仓库扣料，普通建设和物流优先。缺粮、缺燃料、秋收或避险时暂停；玩家移除的装饰性模块不补回。");
         lines.add("装饰性模块原料：原木、石料、铁料和煤炭；花草、土壤、羊毛仍需真实库存供应。木料每种保留32，燃料服从生活保留线。");
         for (var f : decor.features.values().stream().filter(f -> settlement.blueprint(f.blueprint) != null).limit(8).toList()) {
             var failure = settlement.citizens().stream().filter(c -> f.blueprint.equals(c.targetBlueprintId()))
@@ -230,7 +276,7 @@ public final class CommunityManagement {
             var partner = settlement.citizen(c.life().partner);
             lines.add(c.name() + "｜" + (c.canWork() ? "成年" : "儿童") + " " + c.life().ageDays + "日｜营养 " + c.nutrition()
                     + String.format(java.util.Locale.ROOT," / 体温 %.1f℃", c.thermal().body) + " / 饮食 " + c.life().dietCoverage(day, CommunityContent.dietWindowDays) + "/4"
-                    + "｜随身口粮 " + Math.min(CommunityContent.carriedFoodTarget, CommunityLifeService.carriedFood(c)) + "/" + CommunityContent.carriedFoodTarget
+                    + "｜随身口粮 " + Math.min(c.rationTarget(), CommunityLifeService.carriedFood(c)) + "/" + c.rationTarget()
                     + (partner == null ? "" : "｜伴侣 " + partner.name())
                     + (c.life().sickUntil > day ? "｜休养至第" + (c.life().sickUntil + 1) + "日" : ""));
         }
@@ -247,15 +293,9 @@ public final class CommunityManagement {
         if (count == 0 || day >= state.offerExpires) return "当前没有有效申请。";
         if (settlement.housingCapacity() - settlement.aliveCitizenCount() < count
                 || settlement.aliveCitizenCount() + count > settlement.level().populationCap()) return "住房或人口额度不足，申请仍保留。";
-        int food = SettlementInventoryService.countCategory(level, settlement, WarehouseCategory.FOOD);
-        int cost = state.migrantAdults * 12 + state.migrantChildren * 6;
-        if (food < cost + state.foodReserve) return "食物不足，或接纳后低于保留线。";
-        var before = inventorySnapshot(level, settlement);
-        if (consumeFood(level, settlement, cost) != cost) {
-            restoreInventory(before);
-            return "库存发生变化，未扣除食物，申请仍保留。";
-        }
-        CommunityStock.invalidate(level, settlement);
+        var offer=FoodSupply.read(level,settlement).family(state.migrantAdults,state.migrantChildren);
+        if(!offer.affordable())return "食物不足，或接纳后低于保留线。";
+        if(!offer.commit())return "库存发生变化，未扣除食物，申请仍保留。";
         List<CitizenRecord> adults = new ArrayList<>();
         for (int i = 0; i < state.migrantAdults; i++) adults.add(settlement.addMigrant());
         if (adults.size() >= 2) {
@@ -270,19 +310,7 @@ public final class CommunityManagement {
         state.migrantAdults = state.migrantChildren = 0; state.offerExpires = -1;
         settlement.refreshHousingAssignments(); state.event(day, "接纳流民家庭，新增消费人口和成年劳力。");
         CommunityLifeService.milestone(state, day, "migrants", "接纳一个外来家庭");
-        return "流民家庭已接纳，物资已真实扣除。";
-    }
-    private static int consumeFood(ServerLevel level, SettlementRecord settlement, int amount) {
-        int remaining = amount;
-        for (var b : SettlementInventoryService.warehouses(settlement)) for (var at : WarehouseInventoryService.loadedContainers(level, b)) {
-            Container container = at.container();
-            for (int slot = 0; slot < container.getContainerSize() && remaining > 0; slot++) {
-                var stack = container.getItem(slot);
-                if (WarehouseCategory.classify(stack) != WarehouseCategory.FOOD) continue;
-                int used = Math.min(stack.getCount(), remaining); stack.shrink(used); remaining -= used; container.setChanged();
-            }
-        }
-        return amount - remaining;
+        return settlement.creativeCoreInstalled()?"流民家庭已接纳，使用创造供给。":"流民家庭已接纳，物资已真实扣除。";
     }
     /** Server-side transaction; player authorization is checked by action() before dispatch. */
     public static String barter(ServerLevel level, SettlementRecord settlement, Item payment, int count, Item output, int amount) {
@@ -293,56 +321,18 @@ public final class CommunityManagement {
                 || CommunityLifeService.day(level) >= merchant.visitEndsDay()) return "商队尚未到达或已经离开。";
         String claim = "barter:" + merchant.traderId() + ":" + net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(output);
         if (state.barterClaims.contains(claim)) return "本次访问的该报价已经成交。";
-        if (SettlementInventoryService.countItem(level, settlement, payment) < count) return "易货物资不足。";
-        var stack = new ItemStack(output, amount);
-        var warehouse = SettlementInventoryService.warehouses(settlement).stream()
-                .filter(b -> WarehouseInventoryService.canAccept(level, b, stack))
-                .filter(b -> remainingCapacity(level, b, stack) >= amount).findFirst().orElse(null);
-        if (warehouse == null) return "公共库存没有足够空间，未扣除物资。";
-        var before = inventorySnapshot(level, settlement);
-        int remaining = count;
-        for (var b : SettlementInventoryService.warehouses(settlement)) {
-            remaining -= WarehouseInventoryService.extractItem(level, b, payment, remaining).getCount();
-            if (remaining == 0) break;
+        var exchange=PublicStores.exchange(level,settlement,payment,count,new ItemStack(output,amount));
+        CommunityStock.invalidate(level,settlement);
+        switch(exchange){
+            case SHORT -> {return "易货物资不足。";}
+            case FULL -> {return "公共库存没有足够空间，未扣除物资。";}
+            case CHANGED -> {return "交易未能完整支付或收货，库存已恢复，报价仍可使用。";}
+            case COMPLETE -> { }
         }
-        if (remaining != 0 || !WarehouseInventoryService.insert(level, warehouse, stack).isEmpty()) {
-            restoreInventory(before);
-            CommunityStock.invalidate(level, settlement);
-            return "交易未能完整支付或收货，库存已恢复，报价仍可使用。";
-        }
-        CommunityStock.invalidate(level, settlement);
         // Keep at most the two offer claims for the current visit, separate from permanent goals.
         state.barterClaims.removeIf(v -> !v.startsWith("barter:" + merchant.traderId() + ":"));
         state.barterClaims.add(claim);
         state.event(CommunityLifeService.day(level), "完成商队实物交换；公共库存支付与收货已经结算。");
         return "实物交换完成。";
-    }
-    private static Map<Container, List<ItemStack>> inventorySnapshot(ServerLevel level, SettlementRecord settlement) {
-        Map<Container, List<ItemStack>> before = new IdentityHashMap<>();
-        for (var b : SettlementInventoryService.warehouses(settlement)) for (var at : WarehouseInventoryService.loadedContainers(level, b)) {
-            var container = at.container();
-            if (before.containsKey(container)) continue;
-            List<ItemStack> slots = new ArrayList<>();
-            for (int i = 0; i < container.getContainerSize(); i++) slots.add(container.getItem(i).copy());
-            before.put(container, slots);
-        }
-        return before;
-    }
-    private static void restoreInventory(Map<Container, List<ItemStack>> before) {
-        before.forEach((container, slots) -> {
-            for (int i = 0; i < slots.size(); i++) container.setItem(i, slots.get(i).copy());
-            container.setChanged();
-        });
-    }
-    private static int remainingCapacity(ServerLevel level, BuildingRecord building, ItemStack stack) {
-        int capacity = 0;
-        for (var at : WarehouseInventoryService.loadedContainers(level, building)) for (int slot = 0; slot < at.container().getContainerSize(); slot++) {
-            var existing = at.container().getItem(slot);
-            if (!at.container().canPlaceItem(slot, stack)) continue;
-            if (existing.isEmpty()) capacity += Math.min(at.container().getMaxStackSize(stack), stack.getMaxStackSize());
-            else if (ItemStack.isSameItemSameComponents(existing, stack)) capacity += Math.max(0,
-                    Math.min(existing.getMaxStackSize(), at.container().getMaxStackSize(stack)) - existing.getCount());
-        }
-        return capacity;
     }
 }

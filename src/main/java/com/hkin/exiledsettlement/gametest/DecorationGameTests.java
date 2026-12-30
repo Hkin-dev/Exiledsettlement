@@ -106,7 +106,7 @@ public final class DecorationGameTests {
         }
         var old = BlueprintTemplates.create(BuildingType.WOODSHED, new BlockPos(0, 10, 0), Direction.SOUTH, 1);
         var current = BlueprintTemplates.create(BuildingType.WOODSHED, new BlockPos(0, 10, 0), Direction.SOUTH, 2);
-        h.assertTrue(old.placements().size() > current.placements().size() && BlueprintTemplates.currentTemplateVersion(BuildingType.WOODSHED) == 1,
+        h.assertTrue(old.placements().size() > current.placements().size() && BlueprintTemplates.currentTemplateVersion(BuildingType.WOODSHED) == DecorationCatalog.ENTRIES.get("woodshed").version(),
                 "Automatic component overwrote the old/manual shed version"); h.succeed();
     }
     @GameTest(templateNamespace="minecraft", template="bastion/mobs/empty", batch="decorations")

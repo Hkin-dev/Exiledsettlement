@@ -2,6 +2,7 @@ package com.hkin.exiledsettlement.citizen;
 
 import com.hkin.exiledsettlement.building.SettlementInventoryService;
 import com.hkin.exiledsettlement.settlement.SettlementRecord;
+import com.hkin.exiledsettlement.settlement.AutonomyBudget;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
@@ -43,10 +44,14 @@ public final class ArtisanRecipes {
     }
 
     public static Recipe select(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen) {
+        return select(level,settlement,citizen,citizen.workshopTool);
+    }
+
+    static Recipe select(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen, WorkshopTool requested) {
         // Keep a resident on one recipe while it is collecting and consuming a
         // finite batch. Changing this index with world time can strand partial
         // inputs and make the worker return the same materials to storage.
-        int index = Math.floorMod(citizen.id().hashCode(), 5);
+        int index = requested == null ? Math.floorMod(citizen.id().hashCode(), 5) : requested.recipe;
         // A carried material stack is an in-progress batch reservation. Keep
         // that recipe selected even when another consumer temporarily removes
         // the matching sticks from storage; the worker must wait with the
@@ -60,7 +65,12 @@ public final class ArtisanRecipes {
                 return new Recipe(wood.output(), plank, wood.materialCount(), wood.sticks());
             }
         }
-        if (available(level, settlement, citizen, Items.IRON_INGOT) >= IRON.get(index).materialCount()
+        // For automatic batches use a surplus of quarried stone before scarce
+        // ingots. Leave enough iron to commission a sawmill.
+        if (requested != null && available(level, settlement, citizen, Items.COBBLESTONE) >= 128 + STONE.get(index).materialCount()
+                && available(level, settlement, citizen, Items.STICK) >= STONE.get(index).sticks()) return STONE.get(index);
+        int reservedIron = requested == null ? 0 : AutonomyBudget.sawmillIron(settlement);
+        if (available(level, settlement, citizen, Items.IRON_INGOT) >= reservedIron + IRON.get(index).materialCount()
                 && available(level, settlement, citizen, Items.STICK) >= IRON.get(index).sticks()) return IRON.get(index);
         Recipe copper = copper(index);
         if (available(level, settlement, citizen, Items.COPPER_INGOT) >= copper.materialCount()
@@ -82,6 +92,7 @@ public final class ArtisanRecipes {
     }
 
     private static int carried(CitizenRecord citizen, Item item) {
+        if (citizen==null) return 0; // Quoting an unfilled seat may spend only public inputs.
         return citizen.inventory().stream().filter(s -> s.is(item)).mapToInt(s -> s.getCount()).sum();
     }
 }

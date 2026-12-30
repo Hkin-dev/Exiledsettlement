@@ -124,7 +124,7 @@ public final class TravelingMerchantService {
     public static void tickLevel(ServerLevel level) {
         SettlementSavedData data = SettlementSavedData.get(level);
         long day = level.getDayTime() / 24000L;
-        for (SettlementRecord settlement : data.settlements()) {
+        for (SettlementRecord settlement : data.simulation(level)) {
             if (!settlement.active()) continue;
             BuildingRecord market = settlement.buildings().stream()
                     .filter(building -> building.type() == BuildingType.MARKET
@@ -195,7 +195,7 @@ public final class TravelingMerchantService {
 
     @Nullable
     private static BlockPos arrivalPosition(ServerLevel level, BuildingRecord market) {
-        var entrances = BlueprintTemplates.createForBuilding(market).entrances();
+        var entrances = BlueprintTemplates.entrancesForBuilding(market);
         BlockPos start = entrances.isEmpty() ? market.position() :
                 entrances.getFirst().position().relative(entrances.getFirst().outward(), 2);
         List<BlockPos> candidates = new ArrayList<>();

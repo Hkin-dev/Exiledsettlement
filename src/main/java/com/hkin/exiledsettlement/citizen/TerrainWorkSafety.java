@@ -1,7 +1,15 @@
 package com.hkin.exiledsettlement.citizen;
 
+import com.hkin.exiledsettlement.terrain.TerrainSurface;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.SweetBerryBushBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.Path;
 import java.util.*;
 
@@ -12,6 +20,35 @@ public final class TerrainWorkSafety {
     private record Proof(int landing, List<BlockPos> route) { }
     private record EscapeKey(BlockPos at, int landing) { }
     private record RouteResult(List<BlockPos> route) { }
+
+    /** Arrival cancels navigation, so a spot a resident can walk past is not
+     * necessarily one they can occupy for a shift. The resident can stop off
+     * centre, with part of their body in the adjacent (even diagonal) cell. */
+    public static boolean safeStation(ServerLevel level, BlockPos feet) {
+        if (!level.hasChunkAt(feet) || level.isOutsideBuildHeight(feet.below())
+                || level.isOutsideBuildHeight(feet.above())) return false;
+        var floor=feet.below();
+        var support=level.getBlockState(floor);
+        var roof=feet.above(2);
+        if (danger(support) || TerrainSurface.unstableSediment(level,floor,support)
+                || TerrainSurface.unstableSediment(level,roof,level.getBlockState(roof))) return false;
+        var at=new BlockPos.MutableBlockPos();
+        for (int dx=-1;dx<=1;dx++) for (int dz=-1;dz<=1;dz++) {
+            at.setWithOffset(feet,dx,0,dz);
+            if (((at.getX()>>4)!=(feet.getX()>>4) || (at.getZ()>>4)!=(feet.getZ()>>4))
+                    && !level.hasChunkAt(at)) return false;
+            if (danger(level.getBlockState(at)) || danger(level.getBlockState(at.move(Direction.UP)))) return false;
+        }
+        return true;
+    }
+
+    public static boolean danger(BlockState state) {
+        if (state.isAir()) return false;
+        return state.is(Blocks.CACTUS) || state.is(Blocks.WITHER_ROSE) || state.is(Blocks.MAGMA_BLOCK)
+                || state.is(Blocks.SWEET_BERRY_BUSH) && state.getValue(SweetBerryBushBlock.AGE)>0
+                || state.is(Blocks.POWDER_SNOW) || state.is(BlockTags.FIRE)
+                || state.getFluidState().is(FluidTags.LAVA) || CampfireBlock.isLitCampfire(state);
+    }
 
     public static boolean hasReturn(SettlementCitizenEntity e, BlockPos at, int landing) {
         if (!ground(e, at)) return false;
@@ -38,11 +75,8 @@ public final class TerrainWorkSafety {
 
     private static boolean independentEscape(SettlementCitizenEntity e,BlockPos at,int landing){
         var key = new EscapeKey(at.immutable(), landing);
-        var result = ConstructionPlanningBudget.geometry(e, key, at, () -> {
-            ConstructionPlanningBudget.egress(e.level(), key, at, at.offset(-24,-24,-24),
-                    at.offset(24,24,24), () -> true);
-            return new RouteResult(findEscape(e, at, landing));
-        });
+        var result = ConstructionPlanningBudget.egressGeometry(e,key,at,at.offset(-24,-24,-24),
+                at.offset(24,24,24),()->new RouteResult(findEscape(e,at,landing)));
         if (result.route == null || !valid(e, result.route, landing)) return false;
         RETURNS.put(e, new Proof(landing, List.copyOf(result.route)));
         return true;

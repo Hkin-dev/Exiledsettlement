@@ -22,7 +22,7 @@ public final class ProjectionImportScreen extends Screen {
  private int typeIndex,page; private Direction outward=Direction.NORTH;
  private EditBox name,entry; private Button submit,direction;
  private List<String> materials=List.of(); private boolean loaded;
- private static final BuildingType[] TYPES=Arrays.stream(BuildingType.values()).filter(t->t!=BuildingType.WAGON).toArray(BuildingType[]::new);
+ private static final BuildingType[] TYPES=Arrays.stream(BuildingType.values()).filter(t->t!=BuildingType.WAGON && !com.hkin.exiledsettlement.fortification.FortificationService.type(t)).toArray(BuildingType[]::new);
  private static final java.util.ArrayDeque<ProjectionUploadPayload> sending=new java.util.ArrayDeque<>();
  public ProjectionImportScreen(Screen parent) {
   super(Component.literal("投影自定义建筑")); this.parent=parent;

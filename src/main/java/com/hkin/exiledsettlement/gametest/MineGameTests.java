@@ -226,7 +226,7 @@ public final class MineGameTests {
         catch(java.io.IOException e){throw new IllegalStateException(e);}
     }
     @GameTest(templateNamespace="exiledsettlement_mine",template="empty",timeoutTicks=1600)
-    public static void fullStorageAndMaintenancePauseRealMining(GameTestHelper h) {
+    public static void fullStoragePausesMiningButMaintenanceDoesNot(GameTestHelper h) {
         var f=fixture(h);var l=h.getLevel();
         var mine=built(f,BlueprintTemplates.create(BuildingType.MINE,f.at(),Direction.EAST));
         WarehouseInventoryService.insert(l,mine,new ItemStack(Items.COBBLESTONE,200000));
@@ -249,12 +249,10 @@ public final class MineGameTests {
                     var damaged=MineBlueprint.position(f.at(),Direction.EAST,3,0,1);
                     l.setBlock(damaged,Blocks.AIR.defaultBlockState(),3);mine.markDamaged(damaged);
                     c.clearWork();
-                    int tool=c.inventory().stream().filter(v->v.is(Items.IRON_PICKAXE)).mapToInt(ItemStack::getDamageValue).sum();
-                    h.runAfterDelay(240,()->{
-                        h.assertTrue(c.inventory().stream().filter(v->v.is(Items.IRON_PICKAXE)).mapToInt(ItemStack::getDamageValue).sum()==tool,"Mine produced during maintenance");
-                        f.clean();h.succeed();
-                    });
-                });
+                    h.assertTrue(mine.repairPositions().contains(damaged) && MineProductionService.canExtract(l,mine),
+                            "A pending repair blocked extraction");
+                }).thenWaitUntil(()->h.assertTrue(c.workState()==CitizenWorkState.TO_MINE,
+                        "Miner did not resume work during maintenance")).thenExecute(f::clean).thenSucceed();
     }
     @GameTest(templateNamespace="exiledsettlement_mine",template="empty",timeoutTicks=10000)
     public static void nativeMinerFetchesPickaxeWalksDownProducesAndReturnsCargo(GameTestHelper h) {

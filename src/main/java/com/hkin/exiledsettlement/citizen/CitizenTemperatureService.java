@@ -25,10 +25,29 @@ public final class CitizenTemperatureService {
         int season=WorldSeasonData.get(level).season(level.getDayTime());
         return SeasonClimate.precipitation(level.getBiome(at).value(),at,season)==Biome.Precipitation.SNOW?BlizzardData.get(level).intensity(level):0;
     }
+    /** A cold but dry roof can bring an uninjured resident back above
+     * the warning threshold. Do not wait for a temperature the room
+     * cannot attain. No warmth or fuel is credited by this test. */
+    static float returnThreshold(float equilibrium,boolean shelter) {
+        return shelter && equilibrium<=ThermalSettings.resume
+                ?ThermalSettings.warning:ThermalSettings.resume;
+    }
+    /** Single physical ignition path, whether the worker just arrived
+     * or was already sleeping when a previous fire went out. */
+    static void light(ServerLevel level,SettlementRecord town,BuildingRecord home,CitizenRecord resident) {
+        var heat=HomeHeatData.get(level);
+        if(heat.warm(home.id(),level.getGameTime()))return;
+        var fuel=resident.extractInventoryItem(st->st.is(net.minecraft.world.item.Items.COAL)
+                ||st.is(net.minecraft.world.item.Items.CHARCOAL),1);
+        if(fuel.isEmpty())return;
+        heat.light(home.id(),level.getGameTime());
+        town.community().coldFuelBurned++;
+        town.ledger().record(TownLedger.Flow.HEAT,resident.id(),home.id(),fuel.getItem(),fuel.getCount());
+    }
     public static void tick(ServerLevel level,SettlementSavedData data,SettlementRecord s) {
         var heat=HomeHeatData.get(level);long now=level.getGameTime();
         for(var c:s.citizens()) {
-            if(!c.alive())continue;var e=CitizenProjectionService.findProjection(level,c);if(e==null || !e.isAlive())continue;
+            if(!c.alive())continue;var e=CitizenProjectionService.findTickingProjection(level,c);if(e==null || !e.isAlive())continue;
             if(com.hkin.exiledsettlement.debug.ForceWorkDebugService.forced(c)){c.thermal().lastTick=now;c.thermal().lastDayTime=level.getDayTime();continue;}
             var t=c.thermal();var at=e.blockPosition();long elapsed=t.lastTick<0?100:Math.clamp(now-t.lastTick,0,200);
             long dayDelta=t.lastDayTime<0?0:level.getDayTime()-t.lastDayTime;
@@ -36,10 +55,7 @@ public final class CitizenTemperatureService {
             t.lastTick=now;t.lastDayTime=level.getDayTime();t.shelter=sheltered(level,at);t.ambient=ambient(level,at);
             var home=s.building(c.homeBuildingId());
             boolean insideHome=home!=null && home.active() && home.operational() && home.contains(at) && t.shelter;
-            if(insideHome && t.ambient<12 && !heat.warm(home.id(),now) && c.hasInventoryItem(st->st.is(net.minecraft.world.item.Items.COAL)||st.is(net.minecraft.world.item.Items.CHARCOAL))) {
-                c.extractInventoryItem(st->st.is(net.minecraft.world.item.Items.COAL)||st.is(net.minecraft.world.item.Items.CHARCOAL),1);
-                heat.light(home.id(),now);s.community().coldFuelBurned++;
-            }
+            if(insideHome && t.ambient<12)light(level,s,home,c);
             float wind=t.shelter?0:storm(level,at);
             var precip=SeasonClimate.precipitation(level.getBiome(at).value(),at,WorldSeasonData.get(level).season(level.getDayTime()));
             boolean exposed=!t.shelter && level.isRaining() && precip!=Biome.Precipitation.NONE;
@@ -54,7 +70,7 @@ public final class CitizenTemperatureService {
             float rate=target>=t.body?.07F:ThermalSettings.coolingStep;
             t.change=Math.clamp((target-t.body)*.025F,-rate,rate)*(elapsed/100F);
             t.body=Math.clamp(t.body+t.change,30,42);
-            t.warming=t.body<ThermalSettings.retreat || t.warming && t.body<ThermalSettings.resume;
+            t.warming=t.body<ThermalSettings.retreat || t.warming && t.body<returnThreshold(target,t.shelter);
             t.reason=(t.shelter?"有遮蔽":"室外暴露")+(insideHome && heat.warm(home.id(),now)?" · 住宅供热":"")
                     +(wind>.1F?" · 暴风雪":"")+(t.wet>.3F?" · 衣物潮湿":"");
             if(!t.garment.isEmpty()) {

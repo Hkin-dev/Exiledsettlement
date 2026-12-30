@@ -10,7 +10,7 @@ import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 
-public final class CitizenRenameScreen extends Screen {
+public final class CitizenRenameScreen extends SettlementPanel {
     private final OpenCitizenRenamePayload payload;
     private EditBox name;
     private boolean submitted;
@@ -27,7 +27,7 @@ public final class CitizenRenameScreen extends Screen {
         client.mouseHandler.releaseMouse();
     }
     @Override protected void init() {
-        int left = width / 2 - 140, top = height / 2 - 78;
+        int left = viewWidth() / 2 - 140, top = viewHeight() / 2 - 78;
         String previous = name == null ? payload.suggestedName() : name.getValue();
         name = new EditBox(font, left + 16, top + 65, 248, 20,
                 Component.translatable("gui.exiledsettlement.rename_citizen.name"));
@@ -66,17 +66,17 @@ public final class CitizenRenameScreen extends Screen {
         // Screen.render also calls renderBackground. Blurring here would blur the
         // resident panel underneath and this dialog's text drawn before super.render.
     }
-    @Override public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        int left = width / 2 - 140, top = height / 2 - 78;
-        graphics.fill(left, top, left + 280, top + 156, 0xFF20272E);
-        graphics.renderOutline(left, top, 280, 156, 0xFF8DC9FF);
-        graphics.drawCenteredString(font, title, width / 2, top + 12, 0xFFFFFF);
+    @Override protected void renderPanel(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        int left = viewWidth() / 2 - 140, top = viewHeight() / 2 - 78;
+        SettlementStyle.frame(graphics,left,top,280,156,27);
+        graphics.renderOutline(left, top, 280, 156, SettlementStyle.EDGE);
+        SettlementStyle.heading(graphics,font,title.getString(),viewWidth()/2,top+8,256);
         graphics.drawString(font, font.plainSubstrByWidth(Component.translatable(
-                "gui.exiledsettlement.rename_citizen.current", payload.currentName()).getString(), 248), left + 16, top + 32, 0xCED6E0);
+                "gui.exiledsettlement.rename_citizen.current", payload.currentName()).getString(), 248), left + 16, top + 32, SettlementStyle.INK,false);
         graphics.drawString(font, Component.translatable("gui.exiledsettlement.rename_citizen.profession",
-                Component.translatable(payload.professionKey())), left + 16, top + 47, 0x8DC9FF);
-        graphics.drawWordWrap(font, Component.translatable("gui.exiledsettlement.rename_citizen.cost"), left + 16, top + 94, 248, 0xB7C2CE);
+                Component.translatable(payload.professionKey())), left + 16, top + 47, SettlementStyle.INK,false);
+        graphics.drawWordWrap(font, Component.translatable("gui.exiledsettlement.rename_citizen.cost"), left + 16, top + 94, 248, SettlementStyle.SUB);
         // Render widgets after the panel so the text field and buttons remain visible.
-        super.render(graphics, mouseX, mouseY, partialTick);
+        drawWidgets(graphics, mouseX, mouseY, partialTick);
     }
 }

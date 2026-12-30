@@ -1,6 +1,7 @@
 package com.hkin.exiledsettlement.terrain;
 
 import com.hkin.exiledsettlement.blueprint.*;
+import com.hkin.exiledsettlement.road.RoadReclamation;
 import com.hkin.exiledsettlement.building.*;
 import com.hkin.exiledsettlement.settlement.*;
 import net.minecraft.core.*;
@@ -28,12 +29,28 @@ public final class TerrainService {
         return state.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
                 && state.canBeReplaced() && !state.hasBlockEntity();
     }
-    public static boolean canFillWater(TerrainProject.Step step,BlockState current) {
-        return replaceableWater(current) && (step.target().is(Blocks.DIRT) || step.target().is(Blocks.COBBLESTONE) || step.target().is(Blocks.OAK_SLAB) && step.target().getValue(net.minecraft.world.level.block.SlabBlock.TYPE)==net.minecraft.world.level.block.state.properties.SlabType.TOP);
+    /** All live work, including reconciliation of a paired cut, uses
+     * the actual project's placement contract. Only surveys which have
+     * no project yet use the narrower, generic earthwork policy. */
+    private static boolean ordinaryWaterFill(TerrainProject.Step step,BlockState current){
+        return replaceableWater(current) && (step.target().is(Blocks.DIRT) || step.target().is(Blocks.COBBLESTONE)
+                || step.target().is(Blocks.OAK_SLAB) && step.target().getValue(net.minecraft.world.level.block.SlabBlock.TYPE)
+                ==net.minecraft.world.level.block.state.properties.SlabType.TOP);
     }
     public static boolean canFillWater(TerrainProject project,TerrainProject.Step step,BlockState current){
-        return canFillWater(step,current) || project!=null && project.playerBridge!=null && project.playerBridge.buildingModel
-                && step.fill() && step.position().getY()<project.playerBridge.surface && replaceableWater(current)
+        if(!step.fill())return false;
+        // Freeze and thaw do not move a surveyed water cell. Only an
+        // existing bridge or road fill whose saved input was water can
+        // take newly formed ice. A dry survey grants no such authority.
+        boolean frozen=project!=null && (project.bridge || project.road)
+                && (current.is(Blocks.ICE) || current.is(Blocks.FROSTED_ICE))
+                && replaceableWater(step.original());
+        var medium=frozen ? step.original() : current;
+        if(ordinaryWaterFill(step,medium))return true;
+        if(project!=null && project.wetPit!=null && project.wetPit.owns(step.position())
+                && step.target().is(Blocks.GRAVEL) && medium.is(Blocks.WATER))return true;
+        return project!=null && project.playerBridge!=null && project.playerBridge.buildingModel
+                && step.position().getY()<project.playerBridge.surface && replaceableWater(medium)
                 && (project.bridgeBeams.contains(step.position()) || project.bridgeDeck.contains(step.position()))
                 && Block.isShapeFullBlock(step.target().getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,step.position()));
     }
@@ -51,7 +68,10 @@ public final class TerrainService {
         if(project.cancelled || project.bridge || project.areaClearance || project.roadReclaim
                 || project.escapeFor!=null || !FoundationPlacement.applies(project,step))return null;
         var at=step.position();
-        if(!level.hasChunkAt(at) || !level.getBlockState(at).isAir())return null;
+        if(!level.hasChunkAt(at))return null;
+        var here=level.getBlockState(at);
+        boolean embankment=PublicWorkAreas.embankment(project);
+        if(!here.isAir() && (!embankment || !surveyedColumnCell(level,project,at)))return null;
         var template=project.template();var goal=template.placementAt(at);
         if(goal==null || !goal.state().equals(step.target()))return null;
         var cached=FILL_FACES.get(project);
@@ -66,27 +86,77 @@ public final class TerrainService {
         int actualTop=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,at.getX(),at.getZ())-1;
         var current=level.getBlockState(at.atY(actualTop));
         boolean actualSurface=actualTop<=top+2 && current.getFluidState().isEmpty() && !current.hasBlockEntity()
-                && (current.is(BlockTags.DIRT) || current.is(BlockTags.BASE_STONE_OVERWORLD)
+                && (TerrainSurface.soil(current) || TerrainSurface.rock(current)
                     || current.is(Blocks.COBBLESTONE) || current.is(Blocks.DIRT_PATH))
                 && FarmEarthworkPlan.support(level,at.atY(actualTop));
         // The future grade is not a workface. An intact low roof remains usable
         // before the rest of its column has been raised to that grade.
-        if(actualSurface && actualTop>at.getY())return at.atY(actualTop);
+        if(!embankment && actualSurface && actualTop>at.getY())return at.atY(actualTop);
         // Open pits use an existing nearby bank, never a promised fill cap.
         // Without a deep bank the ordinary close interaction handles the next
         // block above today's footing, then follows the rising real ground.
-        Integer bank=null;
+        // In a retaining column the two blocks immediately above a water
+        // pocket may already be soil. An approved replacement of that soil
+        // and an empty cell share one continuous work front on the bank.
+        // A low lip beside the water must not hide a real, higher work area.
+        Integer bank=actualSurface && actualTop>at.getY()?actualTop:null;
         for(int dx=-2;dx<=2;dx++)for(int dz=-2;dz<=2;dz++)if(dx*dx+dz*dz>0 && dx*dx+dz*dz<=4){
             var neighbour=at.offset(dx,0,dz);if(!level.hasChunkAt(neighbour))continue;
             int y=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,neighbour.getX(),neighbour.getZ())-1;
-            if(y-at.getY()<3)continue;
+            if(y-at.getY()<3 || embankment && y>top+1)continue;
             var ground=neighbour.atY(y);var state=level.getBlockState(ground);
             if(state.getFluidState().isEmpty() && !state.hasBlockEntity()
-                    && (state.is(BlockTags.DIRT) || state.is(BlockTags.BASE_STONE_OVERWORLD)
+                    && (TerrainSurface.soil(state) || TerrainSurface.rock(state)
                         || state.is(Blocks.COBBLESTONE) || state.is(Blocks.DIRT_PATH))
-                    && FarmEarthworkPlan.support(level,ground) && (bank==null || y<bank))bank=y;
+                    && FarmEarthworkPlan.support(level,ground)
+                    && (bank==null || (embankment?y>bank:y<bank)))bank=y;
         }
-        return bank==null?null:at.atY(bank);
+        if(bank==null)return null;
+        if(embankment){
+            // A surveyed cavity can lie beneath intact rock or the already
+            // completed part of the same wall. Neither needs a new order.
+            // Only the target cell gets paid and only its scheduled original
+            // can be exchanged. The intervening support is read, never dug.
+            for(int y=at.getY()+1;y<=Math.min(bank,top);y++){
+                var above=at.atY(y);
+                var state=level.getBlockState(above);
+                if(state.isAir() || soft(state) || surveyedColumnCell(level,project,above))continue;
+                if(TerrainSurface.rock(state) && !state.hasBlockEntity()
+                        && state.getFluidState().isEmpty() && state.isFaceSturdy(level,above,Direction.UP))continue;
+                if(!paidCover(level,project,above,state))return null;
+            }
+        }
+        return at.atY(bank);
+    }
+    private static boolean paidCover(ServerLevel level,TerrainProject project,BlockPos at,BlockState state){
+        // A paid soil cap can grow grass without changing its bearing.
+        if(!BuriedFillMaterials.historicalFoundation(level,at,state)
+                && !(FarmEarthworkPlan.soil(state) && state.getFluidState().isEmpty()
+                && !state.hasBlockEntity() && state.isFaceSturdy(level,at,Direction.UP)))return false;
+        for(int i:project.indices(at)){
+            var step=project.steps.get(i);
+            if(step.fill() && !project.abandoned.get(i) && (i<project.cursor || project.finished.get(i))
+                    && satisfied(state,step.target()))return true;
+        }
+        return false;
+    }
+    /** Work from a rim is limited to this exact stack of registered fills.
+     * No changed facing, new cover, roof, fluid container or unrelated
+     * buried block becomes serviceable through a neighbouring column. */
+    private static boolean surveyedColumnCell(ServerLevel level,TerrainProject project,BlockPos at){
+        var state=level.getBlockState(at);
+        if(state.hasBlockEntity() || level.getBlockEntity(at)!=null)return false;
+        boolean approved=false;
+        boolean original=state.isAir() || soft(state) || replaceableWater(state);
+        for(int i:project.indices(at)){
+            if(project.abandoned.get(i))continue;
+            var entry=project.steps.get(i);
+            if(FoundationPlacement.applies(project,entry))approved=true;
+            if((TerrainSurface.sediment(state) || TerrainSurface.rock(state)) && state.getFluidState().isEmpty()
+                    && (state.equals(entry.original()) || FarmEarthworkPlan.soil(state)
+                    && FarmEarthworkPlan.soil(entry.original())))original=true;
+        }
+        return approved && original;
     }
     public static BlockPos fillSurfaceWorkFace(ServerLevel level,TerrainProject project,TerrainProject.Step step) {
         var tree=com.hkin.exiledsettlement.region.RegionConstructionStages.treeWorkFace(level,project,step);
@@ -106,7 +176,7 @@ public final class TerrainService {
                 if(region!=null && region.waterFill.contains(com.hkin.exiledsettlement.region.ProductionRegion.key(at.getX(),at.getZ())))drainedFill=true;
             }
         }
-        if(!canFillWater(step,current) && !canClearWetNatural(step,current) && !drainedFill)return null;
+        if(!canFillWater(project,step,current) && !canClearWetNatural(step,current) && !drainedFill)return null;
         int y=at.getY();
         for(var goal:project.steps)if(goal.fill() && goal.position().getX()==at.getX() && goal.position().getZ()==at.getZ())y=Math.max(y,goal.position().getY());
         int top=level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,at.getX(),at.getZ())-1;
@@ -122,8 +192,8 @@ public final class TerrainService {
     }
     public static boolean owned(BlueprintRecord site){return site!=null && site.terrainProject()!=null;}
     public static boolean natural(BlockState state) {
-        return state.isAir() || state.is(BlockTags.DIRT) || state.is(BlockTags.BASE_STONE_OVERWORLD)
-                || state.is(Blocks.GRAVEL) || state.is(Blocks.SAND) || state.is(Blocks.SNOW)
+        return state.isAir() || TerrainSurface.sediment(state) || TerrainSurface.rock(state)
+                || state.is(Blocks.SNOW)
                 || state.getBlock() instanceof BushBlock || state.is(Blocks.MOSS_BLOCK) || state.is(Blocks.POINTED_DRIPSTONE);
     }
     public static boolean soft(BlockState state){return state.is(Blocks.SNOW)||state.getBlock() instanceof BushBlock;}
@@ -133,8 +203,10 @@ public final class TerrainService {
     private static boolean clearable(ServerLevel level,SettlementRecord s,UUID dependency,BlockPos at,BlockState state) {
         var parent=s.blueprint(dependency);
         var owner=s.terrain().projects.get(s.terrain().cells.get(at));
-        var paid=owner==null?null:owner.template().placementAt(at);
-        return natural(state) || parent!=null && parent.terrainProject()!=null && parent.terrainProject().road
+        var paid=owner==null?null:owner.placementAt(at);
+        return natural(state) || parent!=null && com.hkin.exiledsettlement.citizen.TreeSurvey.candidate(state)
+                && (parent.terrainProject()!=null && parent.terrainProject().road
+                || BuildingWorkPolicy.building(s,parent) && FoundationFootprint.belowBase(parent,at))
                 && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.plannable(level,s,at) || state.is(Blocks.DIRT_PATH) && com.hkin.exiledsettlement.road.AdaptiveRoadService.automaticAt(s,at)
                 && !com.hkin.exiledsettlement.road.RoadSpaceData.get(level).manual(at)
                 && com.hkin.exiledsettlement.road.RoadSpaceData.get(level).levelAt(at)<=1
@@ -142,6 +214,7 @@ public final class TerrainService {
                 || owner!=null && owner.completed && paid!=null && satisfied(state,paid.state());
     }
     public static boolean allowed(SettlementRecord s,BlueprintRecord site) {
+        if(!s.construction.clear())return false;
         if(!com.hkin.exiledsettlement.region.FarmConstructionPolicy.workerMayBuild(s,site))return false;
         if(site.region()!=null && (site.region().groundPaused || !com.hkin.exiledsettlement.region.ProductionRegionService.maintenanceScopeUnchanged(s,site.region())))return false;
         if(site.region()!=null && (!site.region().surveyed || !site.region().layoutReady))return false;
@@ -156,6 +229,7 @@ public final class TerrainService {
                 && (p.explicit || !s.terrain().publicPaused && (p.road?s.autoRoads().enabled:p.publicGround?s.terrain().enabled:s.terrain().enabled || s.autoRoads().enabled) || p.dependencies.stream().anyMatch(id->s.blueprint(id)!=null));
     }
     public static boolean needsFoundation(SettlementRecord s,BlueprintRecord site) {
+        if(com.hkin.exiledsettlement.fortification.FortificationService.type(site.type()))return false;
         boolean production=site.region()==null && (site.productionSite()!=null || BlueprintTemplates.fixedProduction(site.type(),site.templateVersion()));
         return !owned(site) && site.type()!=BuildingType.MINE && (!site.type().isDynamicArea() || production)
                 && !com.hkin.exiledsettlement.decoration.DecorationService.owned(s,site.id());
@@ -198,11 +272,17 @@ public final class TerrainService {
         return changed;
     }
     public static void tickLevel(ServerLevel level) {
+        TerrainProjectPages.prepare(level);
         PlayerWorksService.tick(level);
         flushRemovals(level);
         var activeData=SettlementSavedData.get(level);
-        for(var settlement:activeData.settlements()) {
+        for(var settlement:activeData.simulation(level)) {
+            if(!settlement.construction.clear())continue;
             if(settlement.active())settlement.terrain().refreshPaidConnections(level);
+            for(var site:settlement.blueprints()){
+                var plan=site.terrainProject();
+                if(plan!=null && plan.wetPit!=null)plan.wetPit.tick(level,settlement);
+            }
             if(TerrainChildLifecycle.tick(settlement,level.getGameTime()))activeData.touch();
             if(TerrainChildLifecycle.retireFoundationReviews(settlement,level.getGameTime()))activeData.touch();
             for(var site:settlement.formalBlueprints())if(!site.cancellationQueued() && needsFoundation(settlement,site)
@@ -211,6 +291,7 @@ public final class TerrainService {
             }
             migrateFoundationSurroundings(settlement);
             PublicGroundService.tick(level,settlement);
+            if(RoadReclamation.refresh(level,settlement))activeData.touch();
             PublicStairRepairService.tick(level,settlement);
             var pendingSurveys=List.copyOf(settlement.terrain().surveys.values());
             if(pendingSurveys.isEmpty())continue;var next=pendingSurveys.get(Math.floorMod(settlement.terrain().surveyCursor++,pendingSurveys.size()));
@@ -222,20 +303,27 @@ public final class TerrainService {
             var template=BlueprintTemplates.create(site);
             String result=plan(level,settlement,template,id,next.getString("Name"),next.getBoolean("Surroundings"));
             settlement.terrain().status=result.isEmpty()?"公共整地勘察完成":result;
-            if(result.isEmpty()){settlement.terrain().surveyed.add(id);settlement.terrain().blockers.remove(id);}activeData.touch();
+            recordSurveyResult(settlement,id,result);activeData.touch();
         }
         long now=level.getGameTime();if(now-LAST_SURVEY.getOrDefault(level,now-100)<100)return;LAST_SURVEY.put(level,now);
         var data=SettlementSavedData.get(level);
-        for(var s:data.settlements())if(s.active() && level.hasChunkAt(s.corePosition())) {
+        for(var s:data.simulation(level))if(s.active() && level.hasChunkAt(s.corePosition())) {
             // Only unfinished buildings request a bounded foundation survey.
-            var waiting=s.blueprints().stream().filter(b->!b.cancellationQueued() && needsFoundation(s,b)
+            var waiting=s.formalBlueprints().stream().filter(b->!b.cancellationQueued() && needsFoundation(s,b)
                     && !s.terrain().surveyed.contains(b.id()) && !s.terrain().surveys.containsKey(b.id())).toList();
             if(waiting.isEmpty())continue;
             var pending=waiting.get(Math.floorMod(s.terrain().surveyCursor++,waiting.size()));
             String error=plan(level,s,BlueprintTemplates.create(pending),pending.id(),"地基与台地",false);
             s.terrain().status=error.isEmpty()?"必要地基已勘察，居民先整地再建房":error;
-            if(error.isEmpty()){s.terrain().surveyed.add(pending.id());s.terrain().blockers.remove(pending.id());}
-            else s.terrain().blockers.put(pending.id(),error);data.touch();
+            recordSurveyResult(s,pending.id(),error);data.touch();
+        }
+    }
+    private static void recordSurveyResult(SettlementRecord settlement,UUID site,String result) {
+        if(result.isEmpty()){
+            settlement.terrain().surveyed.add(site);
+            settlement.terrain().blockers.remove(site);
+        }else if(!result.equals("勘察中，分片继续")){
+            settlement.terrain().blockers.put(site,result);
         }
     }
     private static void migrateFoundationSurroundings(SettlementRecord s){
@@ -279,6 +367,7 @@ public final class TerrainService {
         if(FoundationFootprint.startLegacySurvey(site))forgetSurvey(s,dependency);
         Survey survey=SURVEYS.computeIfAbsent(s,key->new LinkedHashMap<>()).computeIfAbsent(dependency,key->{var work=new Survey(t,dependency,name,surroundings);var saved=s.terrain().surveys.get(dependency);if(saved!=null)work.restore(saved);return work;});
         String result=survey.advance(level,s);
+        // Keep the saved survey cursor even in fast mode: a large foundation must yield.
         if(!result.equals("勘察中，分片继续")) { SURVEYS.get(s).remove(dependency); s.terrain().surveys.remove(dependency);s.terrain().surveySnapshots.remove(dependency); }
         else {
             var header=new net.minecraft.nbt.CompoundTag();header.putUUID("Dependency",dependency);header.putString("Name",name);header.putBoolean("Surroundings",surroundings);
@@ -365,6 +454,7 @@ public final class TerrainService {
                 columnList=new ArrayList<>(columns.values());stage=2;
             }
             if(stage==2) {
+        var space = new FoundationSpace(s,dependency,t);
         for(int columnBudget=0;columnBudget<8 && columnCursor<columnList.size();columnBudget++) {
             var c=columnList.get(columnCursor++);
             BlockPos at=c.at();if(!s.contains(at) || !level.hasChunkAt(at))return failure("范围未加载或超出领地",at);
@@ -380,9 +470,18 @@ public final class TerrainService {
             boolean exposed=at.getY()-lowest>=2;
             boolean retaining=!c.foundation() && (wallColumns.contains(columnKey(at)) || at.getY()>lowest);
             int faceBottom=retaining?lowest+1:at.getY();
+            if(c.foundation() && space.reserved(at)) {
+                if (space.supports(level,at)) continue;
+                return failure("地基等待下层建筑承重",at);
+            }
             int bottom=Integer.MIN_VALUE;
             for(int y=Math.min(at.getY()-1,faceBottom-1);y>=level.getMinBuildHeight();y--) {
                 var q=at.atY(y);if(!level.hasChunkAt(q) || level.isOutsideBuildHeight(q))return failure("地基范围未加载",q);
+                if (c.foundation() && space.reserved(q)) {
+                    if (!space.supports(level,q)) return failure("地基等待下层建筑承重",q);
+                    bottom=y;
+                    break;
+                }
                 var state=level.getBlockState(q);
                 if(!state.getFluidState().isEmpty() && !replaceableWater(state))return failure("不可填筑的流体或水中设施",q);
                 if(TerrainSurface.ground(level,q)
@@ -431,7 +530,7 @@ public final class TerrainService {
                         var carrier=s.blueprint(owner);
                         if(carrier!=null && carrier.cancellationQueued())return failure("关联地基工单正在撤销，稍后复查",p);
                         if(!other.completed && !other.cancelled) {
-                            var expected=other.template().placementAt(p);
+                            var expected=other.placementAt(p);
                             var column=columns.get(horizontal(p));
                             boolean paidFoundation=column!=null && column.foundation() && target.is(Blocks.COBBLESTONE)
                                     && expected!=null && BuriedFillMaterials.historicalFoundation(level,p,expected.state());
@@ -448,7 +547,7 @@ public final class TerrainService {
                     if(satisfied(current,target))continue;
                     if(replaceableWater(current)) {
                         var step=new TerrainProject.Step(p,target,current);
-                        if(!canFillWater(step,current))return failure("水格只能用完整填筑方块替换",p);
+                        if(!ordinaryWaterFill(step,current))return failure("水格只能用完整填筑方块替换",p);
                         fill.add(step);continue;
                     }
                     if(!current.isAir()) {if(!clearable(level,s,dependency,p,current))return failure("保留玩家设施",p);clear.add(new TerrainProject.Step(p,Blocks.AIR.defaultBlockState(),current));}
@@ -460,6 +559,11 @@ public final class TerrainService {
         clear.sort(Comparator.comparingInt((TerrainProject.Step a)->a.position().getY()).reversed().thenComparingLong(a->a.position().asLong()));
         fill.sort(Comparator.comparingInt((TerrainProject.Step a)->a.position().getY()).thenComparingInt(a->a.target().is(Blocks.DIRT)?1:0).thenComparingLong(a->a.position().asLong()));
         clear.addAll(fill);
+        // A second order may have been confirmed between survey slices.
+        if (!clear.isEmpty()) {
+            var conflict = new FoundationSpace(s,dependency,t).firstConflict(clear,null);
+            if (conflict!=null) return failure("地基与下层建筑预留空间冲突",conflict);
+        }
         // Survey is atomic: publish no reservation or cost until all cells are valid.
         for(var id:shared){var project=s.terrain().projects.get(id);var carrier=s.blueprint(id);
             if(project==null || project.cancelled || carrier!=null && carrier.cancellationQueued())return failure("关联地基工单已变更，稍后复查",t.anchor());}
@@ -498,8 +602,7 @@ public final class TerrainService {
             return site!=null && FoundationFootprint.isBase(site,t,floor,placement);
         }
         private static boolean isolatedSoil(ServerLevel level,BlockPos at,BlockState state) {
-            if(!(state.is(BlockTags.DIRT) || state.is(Blocks.MUD) || state.is(Blocks.CLAY)
-                    || state.is(Blocks.SAND) || state.is(Blocks.RED_SAND) || state.is(Blocks.GRAVEL)))return false;
+            if(!TerrainSurface.sediment(state))return false;
             for(var direction:List.of(Direction.DOWN,Direction.NORTH,Direction.SOUTH,Direction.EAST,Direction.WEST)) {
                 var neighbor=at.relative(direction);
                 if(!level.hasChunkAt(neighbor))return false; // Unknown adjacency never expands a foundation.
@@ -653,10 +756,13 @@ public final class TerrainService {
     private static boolean availableColumn(ServerLevel level,SettlementRecord s,BuildingBlueprintTemplate own,UUID dependency,BlockPos p) {
         if(com.hkin.exiledsettlement.road.RoadSpaceData.get(level).manualHeight(p)!=null)return false;
         if(!s.contains(p)||s.community().danger(p)||BuildingWorkPolicy.automaticForbidden(s,s.blueprint(dependency),p))return false;
-        for(var b:s.buildings())if(b.active() && b.minCorner().getX()<=p.getX()&&p.getX()<=b.maxCorner().getX()
-                && b.minCorner().getZ()<=p.getZ()&&p.getZ()<=b.maxCorner().getZ())return false;
-        for(var b:s.blueprints())if(!b.id().equals(dependency)&&!owned(b)&&!b.cancellationQueued()) {
-            var t=BlueprintTemplates.create(b);if(t.minCorner().getX()<=p.getX()&&p.getX()<=t.maxCorner().getX()
+        for(var b:s.buildings())if(b.active() && (com.hkin.exiledsettlement.fortification.FortificationService.type(b.type())
+                ? b.containsColumn(p) : b.minCorner().getX()<=p.getX()&&p.getX()<=b.maxCorner().getX()
+                && b.minCorner().getZ()<=p.getZ()&&p.getZ()<=b.maxCorner().getZ()))return false;
+        for(var b:s.formalBlueprints())if(!b.id().equals(dependency)&&!b.cancellationQueued()) {
+            var t=BlueprintTemplates.create(b);if(com.hkin.exiledsettlement.fortification.FortificationService.type(t.type())
+                    ? com.hkin.exiledsettlement.fortification.FortificationService.column(t,p)
+                    : t.minCorner().getX()<=p.getX()&&p.getX()<=t.maxCorner().getX()
                     && t.minCorner().getZ()<=p.getZ()&&p.getZ()<=t.maxCorner().getZ())return false;
         }
         var roads=com.hkin.exiledsettlement.road.RoadSpaceData.get(level);
@@ -671,18 +777,37 @@ public final class TerrainService {
                     && step.position().getY()>r.flatY && r.oldIrrigation.contains(step.position().asLong());
         });
     }
-    private static BlueprintPlacement currentPlacement(ServerLevel level,BlueprintRecord site,TerrainProject.Step step,BlockState current) {
+    private static BlueprintPlacement currentPlacement(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,TerrainProject.Step step,BlockState current) {
         if(!step.fill() && !current.getFluidState().isEmpty() && current.getBlock() instanceof BucketPickup)
             return new BlueprintPlacement(step.position(),step.target(),net.minecraft.world.item.Items.BUCKET,BlueprintPlacementMode.CLEARANCE);
-        if(step.fill()){var chosen=BuriedFillMaterials.choose(level,sFor(level,site),site.terrainProject(),step,null);return new TerrainProject.Step(step.position(),chosen,step.original()).placement();}
+        if(step.fill()){var chosen=BuriedFillMaterials.choose(level,settlement,site.terrainProject(),step,null);return site.terrainProject().placement(new TerrainProject.Step(step.position(),chosen,step.original()));}
         return step.placement();
     }
     /** Public routes and grading never own a building's vertical column, even when naming it as a dependency. */
     public static boolean protectedPublicColumn(SettlementRecord s,TerrainProject project,BlockPos at) {
         if(project==null || !(project.publicGround || project.road || project.roadReclaim))return false;
         if(at.getX()==s.corePosition().getX() && at.getZ()==s.corePosition().getZ())return true;
-        for(var b:s.buildings())if(b.active() && b.containsColumn(at))return true;
+        for(var b:s.buildings())if(b.active() && b.containsColumn(at)
+                && !registeredEntranceWork(s,project,b,at))return true;
         return s.formalBlueprints().stream().anyMatch(b->!b.cancellationQueued() && b.containsColumn(at));
+    }
+    private static boolean registeredEntranceWork(SettlementRecord s,TerrainProject project,
+            com.hkin.exiledsettlement.building.BuildingRecord b,BlockPos at) {
+        if(!project.entranceAccess || !project.road || project.publicGround || project.bridge || project.roadReclaim
+                || project.cancelled || !project.dependencies.contains(b.id()) || !BlueprintTemplates.hasTemplate(b))return false;
+        var template=BlueprintTemplates.createForBuilding(b);
+        var action=project.placementAt(at);
+        if(action==null)return false;
+        for(var entry:template.entrances()){
+            boolean floor=at.getY()==entry.position().getY()-1;
+            if(!com.hkin.exiledsettlement.road.RoadEntranceService.porch(template,entry,at,floor))continue;
+            if(!floor && action.state().isAir())return true;
+            if(!floor || !action.state().is(Blocks.DIRT) || !entry.position().equals(project.anchor))continue;
+            var outside=com.hkin.exiledsettlement.road.RoadEntranceService.outside(template,entry);
+            if(s.autoRoads().routes.values().stream().anyMatch(r->!r.suppressed && !r.p0Invalidated
+                    && project.dependencies.contains(r.id) && b.id().equals(r.building) && outside.equals(r.entrance)))return true;
+        }
+        return false;
     }
     /** One live phase scan per candidate batch; actual execution always scans again. */
     private static int[] farmFoundationPhase(ServerLevel level,SettlementRecord s,TerrainProject project) {
@@ -711,9 +836,69 @@ public final class TerrainService {
         return guard(level,s,site,step,true);
     }
     private static String guard(ServerLevel level,SettlementRecord s,BlueprintRecord site,TerrainProject.Step step,boolean checkFarmSequence) {
+        return guard(level,s,site,step,checkFarmSequence,null);
+    }
+
+    /** Look ahead along a paid lift. Only its immediately preceding, checked
+     * foundation step can supply future support. Selection and placement still
+     * call guard with no prediction and require the physical block below. */
+    public static boolean previewAccessFill(ServerLevel level, SettlementRecord s, BlueprintRecord site,
+                                            TerrainProject.Step step, TerrainProject.Step previous) {
+        var project = site.terrainProject();
+        if (!FoundationPlacement.applies(project,step)) return false;
+        if (previous != null && (!step.position().below().equals(previous.position())
+                || !FoundationPlacement.applies(project,previous)
+                || project.indices(previous.position()).stream().noneMatch(i -> i >= project.cursor
+                        && !project.finished.get(i) && !project.abandoned.get(i) && project.steps.get(i) == previous))) return false;
+        return guard(level,s,site,step,true,previous).isEmpty();
+    }
+
+    private static String guard(ServerLevel level,SettlementRecord s,BlueprintRecord site,TerrainProject.Step step,
+                                boolean checkFarmSequence,TerrainProject.Step previous) {
+        return guard(level,s,site,step,checkFarmSequence,previous,false,null);
+    }
+    /** SiteClearance enumerates one verified natural object (tree or double plant).
+     * The frontier admits that action once. A sibling in another step of the same
+     * survey must be an outstanding removal, never a placement or a paid block.
+     * The normal scheduler will retire the other now-empty cells in order. */
+    public static java.util.function.Predicate<BlockPos> clearancePermit(ServerLevel level,SettlementRecord s,
+            BlueprintRecord site,TerrainProject.Step action) {
+        var project=site.terrainProject();
+        if(!guard(level,s,site,action).isEmpty())return ignored->false;
+        return part->{
+            var state=level.getBlockState(part);
+            var indices=project.indices(part);
+            if(!action.position().equals(part) && indices.isEmpty()
+                    && com.hkin.exiledsettlement.citizen.ResidentTreeFelling.vegetation(state)){
+                // The tree extends beyond the work. ResidentTreeFelling checks title,
+                // protected structures, jurisdiction and destroy events for every part.
+                return com.hkin.exiledsettlement.road.PlayerBridgeWork.workface(level,project,
+                        new TerrainProject.Step(part,Blocks.AIR.defaultBlockState(),state)).isEmpty();
+            }
+            if(project.playerBridge==null)
+                return guard(level,s,site,new TerrainProject.Step(part,Blocks.AIR.defaultBlockState(),state)).isEmpty();
+            if(action.position().equals(part))return guard(level,s,site,action).isEmpty();
+            if(action.fill())return false;
+            for(int i:indices){
+                var step=project.steps.get(i);
+                if(step.fill() || project.finished.get(i) || project.abandoned.get(i)
+                        || !step.original().is(state.getBlock()))continue;
+                if(guard(level,s,site,step,true,null,true,null).isEmpty())return true;
+            }
+            return false;
+        };
+    }
+    private static String guard(ServerLevel level,SettlementRecord s,BlueprintRecord site,TerrainProject.Step step,
+            boolean checkFarmSequence,TerrainProject.Step previous,boolean sameClearance,
+            RoadReclamation.Review review) {
         if(com.hkin.exiledsettlement.building.MobRecoveryService.owns(s,step.position()))return "RECOVERY_WAITING";
         var p=step.position();if(!s.contains(p)||level.isOutsideBuildHeight(p)||!level.hasChunkAt(p))return "BLUEPRINT_AREA_NOT_LOADED";
         var project=site.terrainProject();
+        if(com.hkin.exiledsettlement.citizen.BedEgressRoutes.owns(project) && !com.hkin.exiledsettlement.citizen.BedEgressRoutes.validOrder(level,s,project,false))return "PROTECTED_AREA";
+        if(project.wetPit!=null && project.wetPit.owns(p)){
+            String face=project.wetPit.guard(level,p);
+            if(!face.isEmpty())return face;
+        }
         String pitGuard=PitFillPlan.guard(level,s,project,step);if(!pitGuard.isEmpty())return pitGuard;
         if(checkFarmSequence && project.pitFill && !TerrainLayerService.allowed(level,s,site,step))
             return "FARM_EARTHWORK_LAYER_WAITING";
@@ -725,10 +910,11 @@ public final class TerrainService {
         if(project!=null && project.playerBridge!=null && project.playerBridge.buildingModel
                 && (s.buildings().stream().anyMatch(b->b.active() && b.containsColumn(p))
                 || s.formalBlueprints().stream().anyMatch(b->!b.id().equals(site.id()) && !b.cancellationQueued() && b.containsColumn(p))))return "PROTECTED_AREA";
-        String bridgeGuard=com.hkin.exiledsettlement.road.PlayerBridgeWork.guard(level,project,step);
+        String bridgeGuard=sameClearance?com.hkin.exiledsettlement.road.PlayerBridgeWork.workface(level,project,step)
+                :com.hkin.exiledsettlement.road.PlayerBridgeWork.guard(level,project,step);
         if(!bridgeGuard.isEmpty())return bridgeGuard;
         if(project!=null && project.roadReclaim){
-            String reclaimGuard=com.hkin.exiledsettlement.road.AdaptiveRoadService.reclaimGuard(level,s,project,p);
+            String reclaimGuard=review == null ? RoadReclamation.check(level,s,project,p) : review.inspect(project,p);
             if(!reclaimGuard.isEmpty())return reclaimGuard;
         }
         if(step.fill() && !com.hkin.exiledsettlement.region.RegionConstructionStages.fillAllowed(level,s,project))return "REGION_GROUND_NOT_READY";
@@ -736,15 +922,19 @@ public final class TerrainService {
         if(project!=null && project.publicGround && !project.road && s.formalBlueprints().stream().anyMatch(b->
                 !b.cancellationQueued() && b.containsColumn(p)))return "PROTECTED_AREA";
         if(!com.hkin.exiledsettlement.region.RegionWorkScope.allowed(s,project))return "REGION_GROUND_NOT_READY";
+        if(!step.fill() && (project.road || project.publicGround) && !project.bridge
+                && !level.getBlockState(p).isAir() && !TerrainSurface.dryOpening(level,p)
+                && project.groundSurfaces.stream().anyMatch(ground->ground.getX()==p.getX()
+                && ground.getZ()==p.getZ() && ground.getY()<p.getY()))return "PROTECTED_AREA";
         String publicWorkGuard=PublicGroundService.workGuard(level,s,project,step);
         if(!publicWorkGuard.isEmpty())return publicWorkGuard;
         // Test actual support at execution as well as selection. Debug completion uses
         // the same guard, so a blocked bottom cell cannot be hidden by an upper cap.
         if(step.fill() && project!=null && !project.bridge && !project.roadReclaim
-                && (project.publicGround || project.road) && !TerrainSurface.ground(level,p.below()))
+                && (project.publicGround || project.road
+                    || FoundationPlacement.localColumn(project) && FoundationPlacement.applies(project,step))
+                && previous==null && !TerrainSurface.ground(level,p.below()))
             return "FARM_EARTHWORK_LAYER_WAITING";
-        String animalGuard=com.hkin.exiledsettlement.region.PastureGroundSafety.guard(level,s,site,step);
-        if(!animalGuard.isEmpty())return animalGuard;
         if(project!=null && project.road && s.formalBlueprints().stream().anyMatch(b->
                 !b.cancellationQueued() && !project.dependencies.contains(b.id()) && b.containsColumn(p)))return "PROTECTED_AREA";
         if(project!=null && project.areaClearance && (project.template().placementAt(p)==null
@@ -765,12 +955,17 @@ public final class TerrainService {
         var current=level.getBlockState(p);
         if(com.hkin.exiledsettlement.region.RegionGroundService.protectsTree(level,s,project,p))return "PROTECTED_AREA";
         if(!current.getFluidState().isEmpty() && !canFillWater(project,step,current) && !canClearWetNatural(step,current) && !irrigationRetirement(s,site,step))return "FARM_EARTHWORK_FLUID";
+        if(project!=null && project.publicGround && !project.road && !project.explicit
+                && FoundationPlacement.replaces(level,project,step) && !current.isAir() && !soft(current)
+                && !satisfied(current,step.target()) && !surveyedColumnCell(level,project,p)
+                && !recordedSurface(level,s,project,p,current))return "CONSTRUCTION_TARGET_CHANGED";
         if(!FoundationPlacement.replaces(level,project,step) && !irrigationRetirement(s,site,step) && !canFillWater(project,step,current) && !canClearWetNatural(step,current) && !satisfied(current,step.original())
                 && !(step.fill() && current.isAir() && replaceableWater(step.original()))
                 && !(!step.fill() && FarmEarthworkPlan.soil(current) && FarmEarthworkPlan.soil(step.original()))
-                && !(soft(current) && (step.original().isAir() || soft(step.original()))))return "CONSTRUCTION_TARGET_CHANGED";
+                && !(soft(current) && (step.original().isAir() || soft(step.original())))
+                && com.hkin.exiledsettlement.road.BridgeExcavation.layer(level,project,step,current)<0)return "CONSTRUCTION_TARGET_CHANGED";
         for(var b:s.buildings())if(b.active() && b.contains(p)) {
-            if(!BlueprintTemplates.supports(b.type()))return "PROTECTED_AREA";
+            if(!BlueprintTemplates.hasTemplate(b))return "PROTECTED_AREA";
             if(!site.terrainProject().dependencies.contains(b.id()))return "PROTECTED_AREA";
             var actual=BlueprintTemplates.createForBuilding(b).placementAt(p);
             boolean ownSoilRepair=b.region()!=null && !step.fill() && (FarmEarthworkPlan.soil(current) || current.is(Blocks.DIRT_PATH))
@@ -778,24 +973,116 @@ public final class TerrainService {
             if(!ownSoilRepair && actual!=null && !actual.state().isAir() && actual.mode().isFinalStructure() && (b.region()==null || BlueprintService.matchesPlacedState(current,actual.state())))return "PROTECTED_AREA";
         }
         for(var b:s.formalBlueprints())if(!b.id().equals(site.id()) && !site.terrainProject().dependencies.contains(b.id()) && !b.cancellationQueued()) {
-            var actual=BlueprintTemplates.create(b).placementAt(p);
+            var template=BlueprintTemplates.create(b);
+            // A reserved room is as much a part of the building as its walls.
+            if (FoundationSpace.derived(project) && template.placementLayout().reserves(p)) return "PROTECTED_AREA";
+            var actual=template.placementAt(p);
             if(actual!=null && !actual.state().isAir() && actual.mode().isFinalStructure() && (b.region()==null || BlueprintService.matchesPlacedState(current,actual.state())))return "PROTECTED_AREA";
         }
+        // Only report an actionable prerequisite after the original soil,
+        // permissions, ownership and current grade have all matched.
+        String occupancy=com.hkin.exiledsettlement.region.PastureGroundSafety.guard(level,s,site,step);
+        if(!occupancy.isEmpty())return occupancy;
+        if(!step.fill() && com.hkin.exiledsettlement.citizen.TreeSurvey.supportsTree(level,p,current))return "CLEARANCE_REQUIRED";
         return "";
     }
+    private static boolean recordedSurface(ServerLevel level,SettlementRecord s,TerrainProject project,
+                                           BlockPos pos,BlockState state){
+        if(state.hasBlockEntity() || !state.getFluidState().isEmpty() || state.getDestroySpeed(level,pos)<0)return false;
+        for(int i:project.indices(pos)){
+            if(project.abandoned.get(i))continue;
+            var expected=project.steps.get(i).original();
+            if(satisfied(state,expected) || FarmEarthworkPlan.soil(state) && FarmEarthworkPlan.soil(expected))return true;
+        }
+        for(var owner:s.terrain().projectsAt(pos))if(owner!=project && !owner.cancelled
+                && paidCover(level,owner,pos,state))return true;
+        return false;
+    }
+
+    /** Unattended public landscaping must not keep dispatching the whole crew
+     * down an open cliff. Leave the paid work and layer intact. As a real bank
+     * rises, work resumes from that bank through the normal reach checks. */
+    public static boolean safePublicAssignment(ServerLevel level, SettlementRecord s, BlueprintRecord site, BlockPos at) {
+        var p=site.terrainProject();
+        if (at==null || !PublicWorkAreas.unattended(s,site))return true;
+        if(com.hkin.exiledsettlement.citizen.RescueAccess.holding(level,s,site,at)
+                || !com.hkin.exiledsettlement.citizen.PublicWorkPassage.pending(level,s,site,at))return false;
+        if(at.getY()>=s.corePosition().getY()-5)return true;
+        // A deep cell is work for a bank, never a destination at
+        // the bottom of the cut. A surveyed bridge approach works
+        // from its own dry local grade, other columns from real soil.
+        var approach=PublicWorkAreas.approach(s,p,at);
+        var grade=approach==null?PublicGroundService.targetAt(s,at):Integer.valueOf(approach.getY());
+        int bottom=Math.min(s.corePosition().getY()-1,grade==null?p.anchor.getY():grade)-4;
+        if (at.getY()>=bottom) return true;
+        for (int i:p.indices(at)) {
+            if (i<p.cursor || p.finished.get(i) || p.abandoned.get(i)) continue;
+            var step=p.steps.get(i);
+            if (!step.fill()) continue;
+            if (!level.hasChunkAt(at)) return false;
+            var face=approach!=null?approach:fillSurfaceWorkFace(level,p,step);
+            return face!=null && face.getY()>=bottom;
+        }
+        return true;
+    }
+
+    /**
+     * One worker's candidate list or one layer survey. A replacement road
+     * may own hundreds of one-column projects. Inspect that route only
+     * once while choosing, and never store its verdict in a work order.
+     */
+    public static final class Selection {
+        private final ServerLevel level;
+        private final SettlementRecord town;
+        private final RoadReclamation.Review roads;
+
+        public Selection(ServerLevel level, SettlementRecord town) {
+            this.level=level;
+            this.town=town;
+            this.roads=new RoadReclamation.Review(level,town);
+        }
+
+        private void validate(BlueprintRecord site) {
+            if (town.blueprint(site.id()) != site) throw new IllegalArgumentException("Foreign terrain project");
+        }
+
+        public List<BlueprintService.PendingPlacement> pending(BlueprintRecord site,Set<BlockPos> excluded) {
+            return filterLayers(level,town,site,raw(site,excluded));
+        }
+
+        List<BlueprintService.PendingPlacement> raw(BlueprintRecord site,Set<BlockPos> excluded) {
+            validate(site);
+            return pendingRaw(level,town,site,excluded,roads);
+        }
+
+        public BlueprintService.PendingPlacement at(BlueprintRecord site,BlockPos p) {
+            validate(site);
+            return TerrainService.at(level,town,site,p,roads);
+        }
+    }
+
     public static List<BlueprintService.PendingPlacement> pending(ServerLevel level,BlueprintRecord site,Set<BlockPos> excluded) {
-        var settlement=sFor(level,site);return pendingRaw(level,site,excluded).stream().filter(work->work.placement().mode().isFinalStructure() && !PublicWorkAreas.applies(settlement,site)
-                || TerrainLayerService.allowed(level,settlement,site,site.terrainProject().steps.get(-work.index()-1))).toList();
+        return new Selection(level,sFor(level,site)).pending(site,excluded);
+    }
+    private static List<BlueprintService.PendingPlacement> filterLayers(ServerLevel level,SettlementRecord settlement,
+            BlueprintRecord site,List<BlueprintService.PendingPlacement> pending) {
+        if(pending.isEmpty())return List.of();
+        var layers=TerrainLayerService.pendingLayers(level,settlement,site);
+        return pending.stream().filter(work->work.placement().mode().isFinalStructure() && !PublicWorkAreas.applies(settlement,site)
+                || layers.test(site.terrainProject().steps.get(-work.index()-1)))
+                .filter(work->safePublicAssignment(level,settlement,site,work.placement().position())).toList();
     }
     private static final class PendingScan {List<TerrainProject.Step> source;int cursor;long tick=Long.MIN_VALUE;boolean scanned;byte[] checks;final TreeSet<Integer> ready=new TreeSet<>();}
     private static final Map<TerrainProject,PendingScan> LAYER_SCANS=new WeakHashMap<>();
     /** Whole-selection frontier, including blocked cells. Existing column-ordered saves use this index unchanged. */
     public static int pitFillLayer(ServerLevel level,TerrainProject project) {
+        if(project.wetPit!=null && project.wetPit.onlyWater())return Integer.MAX_VALUE;
         var order=project.layerOrder();
         for(int rank=project.layerFrontier();rank<order.size();rank++) {
             int index=order.get(rank);
             if(project.finished.get(index))continue;
             var step=project.steps.get(index);
+            if(project.wetPit!=null && project.wetPit.owns(step.position()))continue;
             if(stepSatisfied(level,project,step)) {
                 project.mark(index);SettlementSavedData.get(level).touch();continue;
             }
@@ -803,28 +1090,34 @@ public final class TerrainService {
         }
         return Integer.MAX_VALUE;
     }
-    private static boolean candidatePending(ServerLevel level,BlueprintRecord site,int index,PendingScan scan) {
+    private static boolean candidatePending(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,int index,PendingScan scan,RoadReclamation.Review review) {
         if(site.terrainProject().finished.get(index))return false;
-        if(scan.checks[index]==0)scan.checks[index]=(byte)(physicalPending(level,site,index)?1:2);
+        // Reclamation depends on the current route. Do not inherit a road
+        // verdict from an earlier dispatch in this same tick.
+        if(site.terrainProject().roadReclaim)return physicalPending(level,settlement,site,index,review);
+        if(scan.checks[index]==0)scan.checks[index]=(byte)(physicalPending(level,settlement,site,index,review)?1:2);
         return scan.checks[index]==1;
     }
-    private static boolean physicalPending(ServerLevel level,BlueprintRecord site,int index){
+    private static boolean physicalPending(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,int index,RoadReclamation.Review review){
         var project=site.terrainProject();if(index<project.cursor || project.finished.get(index))return false;
         var step=project.steps.get(index);var at=step.position();if(!level.hasChunkAt(at))return false;
         if(project.publicGround && !project.road && step.fill()
                 && step.target().getBlock() instanceof WallBlock
-                && !PublicEdgeSafety.needed(level,sFor(level,site),at.below())
+                && !PublicEdgeSafety.needed(level,settlement,at.below())
                 && !stepSatisfied(level,project,step)){
             // Withdraw an unpaid temporary rail when adjacent fill has removed its hazard.
             project.abandon(index);SettlementSavedData.get(level).touch();return false;
         }
-        if(project.road && step.fill() && retainConstructionSupport(level,sFor(level,site),project,step))return false;
+        if(project.road && step.fill() && retainConstructionSupport(level,settlement,project,step))return false;
         if(project.playerBridge!=null && (!project.playerBridge.admitted.get(index) || !project.playerBridge.current(project,index)))return false;
         if(stepSatisfied(level,project,step)){project.mark(index);SettlementSavedData.get(level).touch();return false;}
-        if(step.fill())return guard(level,sFor(level,site),site,step,false).isEmpty();
-        var current=level.getBlockState(at);if(FoundationPlacement.coveredDig(level,project,step))return false;
-        if(step.fill() && (!FoundationPlacement.replaces(level,project,step) && !current.isAir() && !soft(current) && !canFillWater(step,current) || !com.hkin.exiledsettlement.road.BridgeService.supported(level,project,step)))return false;
-        return wallSupportReady(level,project,step) && guard(level,sFor(level,site),site,step,false).isEmpty();
+        // Pick the lowest physically serviceable layer. A deep cell lacking a
+        // work face cannot claim the active layer of every other column.
+        if(step.fill())return ConstructionAnimalSafety.dispatchable(guard(level,settlement,site,step,false,null,false,review))
+                && safePublicAssignment(level,settlement,site,at);
+        if(FoundationPlacement.coveredDig(level,project,step))return false;
+        return safePublicAssignment(level,settlement,site,at) && wallSupportReady(level,project,step)
+                && ConstructionAnimalSafety.dispatchable(guard(level,settlement,site,step,false,null,false,review));
     }
     /** A temporary adjacent pit must not schedule replacement of the road's already buried soil. */
     static boolean retainConstructionSupport(ServerLevel level,SettlementRecord s,TerrainProject p,TerrainProject.Step step){
@@ -840,30 +1133,48 @@ public final class TerrainService {
         SettlementSavedData.get(level).touch();return true;
     }
     static List<BlueprintService.PendingPlacement> pendingRaw(ServerLevel level,BlueprintRecord site,Set<BlockPos> excluded) {
+        return new Selection(level,sFor(level,site)).raw(site,excluded);
+    }
+    private static List<BlueprintService.PendingPlacement> pendingRaw(ServerLevel level,SettlementRecord settlement,BlueprintRecord site,Set<BlockPos> excluded,RoadReclamation.Review review) {
         excluded=com.hkin.exiledsettlement.citizen.TreeSurvey.claimed(level,excluded);
-        FoundationSupportService.review(level,sFor(level,site),site);
+        FoundationSupportService.review(level,settlement,site);
         if(site.terrainProject().pitFill) {
             var project=site.terrainProject();int y=pitFillLayer(level,project);
             var result=new ArrayList<BlueprintService.PendingPlacement>();
+            if(project.wetPit!=null){
+                var supply=FillSupply.publicStock(level,settlement);
+                var held=supply.site(project);
+                boolean creative=SettlementInventoryService.hasCreativeSupply(level,settlement);
+                for(int index:project.wetPit.frontier()){
+                    var step=project.steps.get(index);
+                    if(excluded.contains(step.position()))continue;
+                    var key=project.input(step.target());
+                    if(!creative && held.getOrDefault(key,0)==0 && !supply.available(project,key))continue;
+                    if(physicalPending(level,settlement,site,index,review))
+                        result.add(new BlueprintService.PendingPlacement(-index-1,project.placement(step)));
+                }
+                if(y==Integer.MAX_VALUE)return result;
+            }
             var order=project.layerOrder();
             // At most the selected 1024 columns in this layer. Do not truncate to
             // the first 32: the closest cell may be at the other end of the selection.
             for(int rank=project.layerFrontier();rank<order.size();rank++) {
                 int index=order.get(rank);var step=project.steps.get(index);
                 if(step.position().getY()>y)break;
-                if(project.finished.get(index) || excluded.contains(step.position()))continue;
-                if(physicalPending(level,site,index))
-                    result.add(new BlueprintService.PendingPlacement(-index-1,currentPlacement(level,site,step,level.getBlockState(step.position()))));
+                if(project.finished.get(index) || excluded.contains(step.position())
+                        || project.wetPit!=null && project.wetPit.owns(step.position()))continue;
+                if(physicalPending(level,settlement,site,index,review))
+                    result.add(new BlueprintService.PendingPlacement(-index-1,currentPlacement(level,settlement,site,step,level.getBlockState(step.position()))));
             }
             return List.copyOf(result);
         }
         if(site.terrainProject().playerBridge!=null) {
             var project=site.terrainProject();var out=new ArrayList<BlueprintService.PendingPlacement>();
-            for(int i:project.playerBridge.activeIndices(project))if(!excluded.contains(project.steps.get(i).position()) && physicalPending(level,site,i))
-                out.add(new BlueprintService.PendingPlacement(-i-1,project.steps.get(i).placement()));
+            for(int i:project.playerBridge.activeIndices(project))if(!excluded.contains(project.steps.get(i).position()) && physicalPending(level,settlement,site,i,review))
+                out.add(new BlueprintService.PendingPlacement(-i-1,project.placement(project.steps.get(i))));
             return out;
         }
-        var farmPhase=farmFoundationPhase(level,sFor(level,site),site.terrainProject());
+        var farmPhase=farmFoundationPhase(level,settlement,site.terrainProject());
         var project=site.terrainProject();var order=project.layerOrder();var scan=LAYER_SCANS.computeIfAbsent(project,p->new PendingScan());
         if(scan.source!=project.steps){scan.source=project.steps;scan.cursor=project.layerFrontier();scan.ready.clear();scan.checks=new byte[project.steps.size()];scan.tick=Long.MIN_VALUE;}
         if(scan.tick!=level.getGameTime()){scan.tick=level.getGameTime();Arrays.fill(scan.checks,(byte)0);scan.scanned=false;}
@@ -871,32 +1182,39 @@ public final class TerrainService {
         // Remember ready lower cells while scanning later windows. Claimed cells remain in the frontier.
         // Share candidate checks for this synchronous tick only. at()/actual execution
         // still recheck current blocks, layer and protection before performing any work.
-        for(int budget=0;!scan.scanned && budget<1024 && scan.cursor<order.size();budget++){
-            int rank=scan.cursor++;int index=order.get(rank);if(candidatePending(level,site,index,scan))scan.ready.add(rank);else scan.ready.remove(rank);
+        // Continue across ticks rather than inspecting a whole large order for
+        // each idle resident. Already discovered targets stay in the frontier.
+        for(int budget=0;!scan.scanned && budget<64 && scan.cursor<order.size();budget++){
+            int rank=scan.cursor++;int index=order.get(rank);if(candidatePending(level,settlement,site,index,scan,review))scan.ready.add(rank);else scan.ready.remove(rank);
         }
         scan.scanned=true;
         project.workCursor=scan.cursor;var result=new ArrayList<BlueprintService.PendingPlacement>();
         for(var iterator=scan.ready.iterator();iterator.hasNext();){int rank=iterator.next();int index=order.get(rank);
-            if(!candidatePending(level,site,index,scan)){iterator.remove();continue;}
+            if(!candidatePending(level,settlement,site,index,scan,review)){iterator.remove();continue;}
             var step=project.steps.get(index);if(excluded.contains(step.position()) || !farmFoundationFailure(project,step,farmPhase).isEmpty())continue;
-            result.add(new BlueprintService.PendingPlacement(-index-1,currentPlacement(level,site,step,level.getBlockState(step.position()))));
+            result.add(new BlueprintService.PendingPlacement(-index-1,currentPlacement(level,settlement,site,step,level.getBlockState(step.position()))));
             if(result.size()>=32)break;
         }
         return List.copyOf(result);
     }
     private static SettlementRecord sFor(ServerLevel level,BlueprintRecord site){return SettlementSavedData.get(level).settlements().stream().filter(s->s.blueprint(site.id())==site).findFirst().orElseThrow();}
     public static BlueprintService.PendingPlacement at(ServerLevel level,BlueprintRecord site,BlockPos position) {
+        return at(level,sFor(level,site),site,position,null);
+    }
+    private static BlueprintService.PendingPlacement at(ServerLevel level,SettlementRecord settlement,
+            BlueprintRecord site,BlockPos position,RoadReclamation.Review review) {
         var p=site.terrainProject();
         for(int i:p.indices(position))if(i>=p.cursor && !p.finished.get(i) && p.steps.get(i).fill()
-                && !stepSatisfied(level,p,p.steps.get(i)) && guard(level,sFor(level,site),site,p.steps.get(i)).isEmpty()
-                && (!(p.pitFill || PublicWorkAreas.applies(sFor(level,site),site)) || TerrainLayerService.allowed(level,sFor(level,site),site,p.steps.get(i))))
-            return new BlueprintService.PendingPlacement(-i-1,currentPlacement(level,site,p.steps.get(i),level.getBlockState(position)));
+                && !stepSatisfied(level,p,p.steps.get(i)) && ConstructionAnimalSafety.dispatchable(guard(level,settlement,site,p.steps.get(i),true,null,false,review))
+                && (!(p.pitFill || PublicWorkAreas.applies(settlement,site)) || TerrainLayerService.allowed(level,settlement,site,p.steps.get(i))))
+            return new BlueprintService.PendingPlacement(-i-1,currentPlacement(level,settlement,site,p.steps.get(i),level.getBlockState(position)));
         for(int i:p.indices(position))if(i>=p.cursor && !p.finished.get(i) && !stepSatisfied(level,p,p.steps.get(i))) {
             var step=p.steps.get(i);var current=level.getBlockState(position);
             if(FoundationPlacement.coveredDig(level,p,step))continue;
-            if(step.fill() && (!FoundationPlacement.replaces(level,p,step) && !current.isAir() && !soft(current) && !canFillWater(p,step,current) || !com.hkin.exiledsettlement.road.BridgeService.supported(level,p,step)))continue;
+            if(step.fill() && (!FoundationPlacement.replaces(level,p,step) && !current.isAir() && !soft(current) && !canFillWater(p,step,current)
+                    && com.hkin.exiledsettlement.road.BridgeExcavation.layer(level,p,step,current)<0 || !com.hkin.exiledsettlement.road.BridgeService.supported(level,p,step)))continue;
             if(!wallSupportReady(level,p,step))continue;
-            if(guard(level,sFor(level,site),site,step).isEmpty() && TerrainLayerService.allowed(level,sFor(level,site),site,step))return new BlueprintService.PendingPlacement(-i-1,currentPlacement(level,site,step,current));
+            if(ConstructionAnimalSafety.dispatchable(guard(level,settlement,site,step,true,null,false,review)) && TerrainLayerService.allowed(level,settlement,site,step))return new BlueprintService.PendingPlacement(-i-1,currentPlacement(level,settlement,site,step,current));
         }
         return null;
     }
@@ -909,26 +1227,80 @@ public final class TerrainService {
         }
         return true;
     }
-    /** A new building's missing walking plane, not a public grade or a working farm's soil. */
-    private static boolean isGroundCap(ServerLevel level,TerrainProject project,TerrainProject.Step step) {
+    /** The fill and its paired excavation describe the same missing surface. */
+    private static boolean roadBed(TerrainProject p,TerrainProject.Step step) {
+        if (p==null || p.cancelled || p.bridge || !p.road || p.roadReclaim || p.areaClearance
+                || p.explicit || !p.publicGround || !p.groundSurfaces.contains(step.position()))return false;
+        var target=p.placementAt(step.position());
+        return target!=null && target.state().is(Blocks.DIRT);
+    }
+    private static boolean surfaceCell(TerrainProject project,TerrainProject.Step step) {
         if(project==null || project.cancelled || project.publicGround || project.road || project.bridge
                 || project.areaClearance || project.roadReclaim || project.escapeFor!=null || project.playerBridge!=null
                 || !project.groundSurfaces.contains(step.position()))return false;
+        if(step.target().is(Blocks.DIRT))return true;
         var target=project.template().placementAt(step.position());
-        if(!step.target().is(Blocks.DIRT) && (target==null || !target.state().is(Blocks.DIRT)))return false;
-        var settlement=sForProject(level,project);if(settlement==null)return false;
-        for(var id:project.dependencies){var parent=settlement.blueprint(id);
-            if(com.hkin.exiledsettlement.citizen.WorkTaskService.building(settlement,parent)
-                    && parent.region()==null && needsFoundation(settlement,parent))return true;
-        }
+        return target!=null && target.state().is(Blocks.DIRT);
+    }
+    private static boolean needsSurface(SettlementRecord town,BlueprintRecord parent) {
+        return com.hkin.exiledsettlement.citizen.WorkTaskService.building(town,parent)
+                && parent.region()==null && needsFoundation(town,parent);
+    }
+    private static boolean isGroundCap(ServerLevel level,TerrainProject project,TerrainProject.Step step) {
+        if(!surfaceCell(project,step))return false;
+        var town=sForProject(level,project);
+        if(town!=null)for(var id:project.dependencies)if(needsSurface(town,town.blueprint(id)))return true;
         return false;
+    }
+    /** A missing building floor can be paved when no dirt is available. Never
+     * change an explicit order, a growing surface or a shared soil requirement. */
+    static boolean canPaveSurface(SettlementRecord town,TerrainProject project,TerrainProject.Step step) {
+        if (project.categoryPrice() && step.target().is(Blocks.DIRT) && roadBed(project,step))return true;
+        if(!town.autonomous() || !step.target().is(Blocks.DIRT) || !surfaceCell(project,step)
+                || project.explicit || project.pitFill || project.accessSurfaces.contains(step.position()))return false;
+        boolean required=false;
+        for(var id:project.dependencies){
+            var parent=town.blueprint(id);
+            if(parent==null || parent.cancellationQueued())continue;
+            if(!needsSurface(town,parent) || !parent.primaryMaterials() || parent.type().isDynamicArea()
+                    || parent.customTemplate()!=null)return false;
+            if(foundationAt(parent,step.position()))required=true;
+        }
+        return required;
+    }
+    /** One physical eligibility test for a paid replacement, its paired
+     * excavation and its quote. A building can retain a dry stair. A
+     * level roadbed cannot, even if that stair used to be part of a slope. */
+    static boolean reusableSurface(ServerLevel level,TerrainProject project,TerrainProject.Step step) {
+        if(!level.hasChunkAt(step.position()))return false;
+        var current=level.getBlockState(step.position());
+        if(roadBed(project,step))
+            return com.hkin.exiledsettlement.road.RoadSurfaceProfile.flatBase(level,step.position(),current);
+        if(project.publicGround && !project.road && !project.explicit && project.categoryPrice()
+                && !project.roadReclaim && !project.areaClearance && project.escapeFor==null
+                && project.groundSurfaces.contains(step.position())){
+            var cap=project.placementAt(step.position());
+            return cap!=null && cap.state().is(Blocks.DIRT)
+                    && PublicGroundService.existingGrade(level,sForProject(level,project),step.position(),current);
+        }
+        return isGroundCap(level,project,step) && FoundationFootprint.usableSurface(level,step.position(),current);
     }
     /** Preserve a real surface added after survey, including a paired clearance before its fill. */
     private static boolean acceptGroundCap(ServerLevel level,TerrainProject project,TerrainProject.Step step) {
-        if(!isGroundCap(level,project,step) || !level.hasChunkAt(step.position()))return false;
+        if(!reusableSurface(level,project,step))return false;
         var current=level.getBlockState(step.position());
-        if(!FoundationFootprint.usableSurface(level,step.position(),current))return false;
         boolean changed=false;
+        if(project.publicGround && !project.road){
+            // Cancel only unperformed surface work. Native sand or
+            // stone is not a receipted fill and must never be claimed
+            // as a paid public block on a later height change.
+            for(int index:project.indices(step.position()))if(!project.finished.get(index)){
+                project.abandon(index);
+                changed=true;
+            }
+            if(changed)SettlementSavedData.get(level).touch();
+            return true;
+        }
         for(int index:project.indices(step.position()))if(project.steps.get(index).target().is(Blocks.DIRT)){
             if(!project.steps.get(index).target().equals(current)){project.recordFill(index,current);changed=true;}
             // A paired dig must not convert an existing coloured floor into a new grey-wall request.
@@ -940,6 +1312,8 @@ public final class TerrainService {
     }
     private static boolean stepSatisfied(ServerLevel level,TerrainProject project,TerrainProject.Step step) {
         if(!level.hasChunkAt(step.position()))return false;
+        // Only the tracked falling entity or a successful paid cap can close a wet cell.
+        if(project.wetPit!=null && project.wetPit.owns(step.position()))return false;
         if(acceptGroundCap(level,project,step))return true;
         var current=level.getBlockState(step.position());
         if(FoundationPlacement.applies(project,step) && !satisfied(current,step.target())) {
@@ -955,11 +1329,18 @@ public final class TerrainService {
                 }
             }
         }
-        var owner=BuriedFillMaterials.wallStep(project,step)?sForProject(level,project):null;
-        if(owner!=null && BuriedFillMaterials.wallStep(project,step) && !BuriedFillMaterials.hidden(level,owner,project,step)) {
-            if(!BuriedFillMaterials.wall(level,step.position(),current))return false;
-            for(int i:project.indices(step.position()))if(project.steps.get(i).equals(step)){project.recordFill(i,current);break;}
-            return true;
+        if(BuriedFillMaterials.wallStep(project,step)) {
+            boolean wallMaterial=BuriedFillMaterials.wall(level,step.position(),current);
+            // A retaining fill can accept an alternate exposed wall or its own
+            // target when buried. Dirt and slab farm conversions also count below.
+            if(!wallMaterial && current.getBlock()!=step.target().getBlock()
+                    && !step.target().is(Blocks.DIRT) && !step.target().is(Blocks.OAK_SLAB))return false;
+            var owner=sForProject(level,project);
+            if(owner!=null && !BuriedFillMaterials.hidden(level,owner,project,step)) {
+                if(!wallMaterial)return false;
+                for(int i:project.indices(step.position()))if(project.steps.get(i).equals(step)){project.recordFill(i,current);break;}
+                return true;
+            }
         }
         if(project.bridge && project.bridgeOpenFaces.contains(step.position()) && !com.hkin.exiledsettlement.road.BridgeService.allBeamsReady(level,project))
             return !step.fill() && current.isAir();
@@ -971,7 +1352,7 @@ public final class TerrainService {
         if(farmStageSatisfied(level,project,step.position(),step.target()))return true;
         var finalPlacement=project.template().placementAt(step.position());
         if(!step.fill() && finalPlacement!=null && !finalPlacement.state().isAir()
-                && canFillWater(new TerrainProject.Step(step.position(),finalPlacement.state(),current),current))return true;
+                && canFillWater(project,new TerrainProject.Step(step.position(),finalPlacement.state(),current),current))return true;
         return !step.fill() && finalPlacement!=null && !finalPlacement.state().isAir()
                 && !restore && satisfied(current,finalPlacement.state());
     }
@@ -1038,6 +1419,8 @@ public final class TerrainService {
         }
         var next=work.getFirst();int index=-next.index()-1;var step=p.steps.get(index);
         String reason=guard(level,s,site,step);
+        if(reason.isEmpty() && com.hkin.exiledsettlement.citizen.BedEgressRoutes.owns(p)
+                && !com.hkin.exiledsettlement.citizen.BedEgressRoutes.validOrder(level,s,p,true))reason="PROTECTED_AREA";
         if(!reason.isEmpty())return new BlueprintService.DebugAdvanceResult(false,false,reason);
         var at=step.position();var target=resolve(level,new TerrainProject.Step(at,next.placement().state(),step.original()));
         if(!com.hkin.exiledsettlement.debug.ConstructionForceWork.putTerrain(level,s,site,at,target))
@@ -1091,23 +1474,27 @@ public final class TerrainService {
     }
     private static void retainBuiltReservations(SettlementRecord s,TerrainProject project) {
         Set<BlockPos> built=new HashSet<>();for(int i=0;i<project.cursor;i++)if(project.steps.get(i).fill())built.add(project.steps.get(i).position());
+        if(project.wetPit!=null)for(int i=project.finished.nextSetBit(project.cursor);i>=0;i=project.finished.nextSetBit(i+1))
+            if(!project.abandoned.get(i))built.add(project.steps.get(i).position());
         s.terrain().cells.entrySet().removeIf(e->e.getValue().equals(project.id)&&!built.contains(e.getKey()));
     }
     public static boolean pendingAt(SettlementRecord s,BlockPos at) {
         var id=s.terrain().cells.get(at);var site=id==null?null:s.blueprint(id);
         if(site==null || site.cancellationQueued())return false;
-        var p=site.terrainProject();return p!=null && p.indices(at).stream().anyMatch(i->i>=p.cursor && !p.finished.get(i));
+        var p=site.terrainProject();return p!=null && p.pendingAt(at);
     }
     /** A finished ground cell is usable even while a different cell of the same order is blocked. */
     public static boolean pendingAt(ServerLevel level,SettlementRecord s,BlockPos at) {
         var id=s.terrain().cells.get(at);var site=id==null?null:s.blueprint(id);
         if(site==null || site.cancellationQueued() || site.terrainProject()==null)return false;
-        var p=site.terrainProject();boolean pending=false,changed=false;
-        for(int i:p.indices(at))if(i>=p.cursor && !p.finished.get(i)) {
-            if(stepSatisfied(level,p,p.steps.get(i))){p.mark(i);changed=true;}else pending=true;
+        var p=site.terrainProject();
+        if (!p.pendingAt(at)) return false;
+        boolean changed=false;
+        for(int i:p.indices(at))if(i>=p.cursor && !p.finished.get(i) && !p.abandoned.get(i)) {
+            if(stepSatisfied(level,p,p.steps.get(i))){p.mark(i);changed=true;}
         }
         if(changed)SettlementSavedData.get(level).touch();
-        return pending;
+        return p.pendingAt(at);
     }
     public static SettlementRecord protectedSettlementAt(ServerLevel level,BlockPos at) {
         for(var s:SettlementSavedData.get(level).settlements())if(s.active() && reserved(s,at))return s;return null;
@@ -1132,9 +1519,9 @@ public final class TerrainService {
             iterator.remove();
         }
     }
-    public static List<String> report(SettlementRecord s) {
+    public static List<String> report(ServerLevel level,SettlementRecord s) {
         var lines=new ArrayList<String>();lines.add("—— 居民整地 ——");lines.add("居住区修整："+(s.terrain().enabled?"开启":"关闭")+"；"+s.terrain().status);
-        lines.add("原房屋标高与外壳保持，近旁平台按高差分级；需真实泥土、圆石、石台阶、石墙、铲及镐。");
+        lines.add("平台按高差分级。填筑格数含已付材料，公共仓库还需补充的数量见工程缺料。");
         lines.add("平台边距 "+TerrainConfig.MARGIN.get()+"格；挖填至维度真实高度边界，不设工程深度额度；过渡范围 "+TerrainConfig.TRANSITION.get()+"格。");
         lines.addAll(PublicGroundService.report(s));
         s.terrain().blockers.values().stream().limit(16).forEach(v->lines.add("勘察阻塞："+v));
@@ -1142,21 +1529,24 @@ public final class TerrainService {
             if(b!=null)failure=s.citizens().stream().filter(c->p.id.equals(c.targetBlueprintId())).map(c->c.workFailure()).filter(v->!v.isBlank()).findFirst().orElse("");
             if(!p.connectionWarning.isBlank())lines.add("通路待处理："+p.connectionWarning);
             lines.add(p.name+" @ "+p.anchor.toShortString()+"："+(p.steps.size()-p.remaining())+"/"+p.steps.size()+ (failure.isEmpty()?"":"；"+failureLabel(failure)));
-            int digging=0;Map<net.minecraft.world.item.Item,Integer> materials=new LinkedHashMap<>();
-            for(int i=p.cursor;i<p.steps.size();i++){if(p.finished.get(i))continue;var step=p.steps.get(i);if(!step.fill())digging++;else materials.merge(step.target().getBlock().asItem(),1,Integer::sum);}
-            lines.add("剩余挖除 "+digging+"格；填筑用料："+String.join("、",materials.entrySet().stream().map(e->materialName(e.getKey())+" × "+e.getValue()).toList()));
+            int digging=0,filling=0;
+            for(int i=p.cursor;i<p.steps.size();i++){
+                if(p.finished.get(i) || p.abandoned.get(i))continue;
+                if(p.steps.get(i).fill())filling++;else digging++;
+            }
+            if(p.wetPit!=null)lines.add(p.wetPit.status(level));
+            var shortage=FillSupply.firstShortage(level,s,p);
+            lines.add("剩余挖除 "+digging+" 格，填筑 "+filling+" 格"+(shortage.isBlank()?"":"，"+shortage));
         }
         return lines;
-    }
-    private static String materialName(net.minecraft.world.item.Item item) {
-        if(item==net.minecraft.world.item.Items.DIRT)return "泥土";if(item==net.minecraft.world.item.Items.COBBLESTONE)return "圆石";
-        if(item==net.minecraft.world.item.Items.COBBLESTONE_STAIRS)return "圆石楼梯";if(item==net.minecraft.world.item.Items.COBBLESTONE_WALL)return "圆石墙";return item.getDescription().getString();
     }
     private static String failureLabel(String value) {
         String[] detail=value.split("\\|",6);String code=detail.length==6?detail[1]:value;
         String label=switch(code){case "MATERIALS_MISSING"->"缺少施工材料";case "PROTECTED_AREA"->"权限或保护事件阻止施工";
             case "CONSTRUCTION_TARGET_CHANGED"->"目标发生改动，请重新勘察";case "FARM_EARTHWORK_NO_SUPPORT"->"等待下方连续支撑";
             case "FARM_EARTHWORK_LAYER_WAITING"->"等待选区较低一层填筑完成";
+            case ConstructionAnimalSafety.YIELD->"等待野生动物自行走离施工位置";
+            case "ANIMAL_GROUND_OCCUPIED"->"动物仍在施工位置，保留脚下地面";
             case "FARM_EARTHWORK_OCCUPIED"->"等待居民或玩家离开施工位置";case "FARM_EARTHWORK_FLUID"->"液体阻挡施工";
             case "BLUEPRINT_AREA_NOT_LOADED"->"等待施工范围加载";case "CONSTRUCTION_SITE_NO_ROUTE"->"居民找不到工地通路";
             case "FARM_EARTHWORK_TOOL_MISSING"->"等待领取整地工具";default->code;};

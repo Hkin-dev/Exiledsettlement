@@ -7,8 +7,28 @@ import java.util.*;
 
 /** Resumable longitudinal grading; this only chooses heights, never edits a block. */
 final class RoadGradePlanner {
+    private static final int FLIGHT=4, LANDING=3;
+
+    /** A straight run has one row per stair and a level landing
+     * between flights. Turns and actual support are checked by advance. */
+    static int minimumRun(int difference) {
+        int rise=Math.abs(difference);
+        return rise==0?0:rise+((rise-1)/FLIGHT)*LANDING;
+    }
+
     // Keep the last non-flat direction across landings: up-flat-down is still a hump.
-    private record Key(int y,int slope,int trend,int flight,int flat) { }
+    private record Key(int y,int slope,int trend,Run run) { }
+
+    /** The same finite set of legal stair runs in both directions.
+     * Once the landing is complete, how many steps led to it is immaterial. */
+    record Run(int steps,int flat) {
+        static final Run LEVEL=new Run(0,LANDING);
+        Run step(int slope) {
+            if(slope==0)return flat+1>=LANDING?LEVEL:new Run(steps,flat+1);
+            return steps==FLIGHT?null:new Run(steps+1,0);
+        }
+        boolean onStair(){return flat==0;}
+    }
     // Geometry is compared before soft terrain cost. Otherwise a wider/longer
     // hollow can always overpower any finite penalty for reversing direction.
     private record Entry(int travel,int reversals,double cost,Key parent) { }
@@ -21,7 +41,16 @@ final class RoadGradePlanner {
     private List<Integer> rowCandidates;
     private Map<Key,Entry> rowLayer;
     private int candidateCursor;
-    RoadGradePlanner(List<BlockPos> line){original=List.copyOf(line);corridor=new ArrayList<>(line);}
+    private final RoadColumnPlan columns;
+    RoadGradePlanner(List<BlockPos> line) { this(line,RoadColumnPlan.UNBOUND); }
+    RoadGradePlanner(List<BlockPos> line,RoadColumnPlan columns){
+        this.columns=columns;
+        original=List.copyOf(line);
+        corridor=new ArrayList<>(line);
+    }
+    List<BlockPos> rowCells(ServerLevel level,SettlementRecord s,List<BlockPos> line,int index) {
+        return AutoRoadService.corridorCell(level,s,line,index,true,columns);
+    }
     boolean done(){return result!=null;}
     List<BlockPos> result(){return result;}
     boolean feasible(){return done() && feasible;}
@@ -75,20 +104,22 @@ final class RoadGradePlanner {
         for(int work=0;candidateCursor<rowCandidates.size() && (work==0 || System.nanoTime()<deadline);work++){
             int y=rowCandidates.get(candidateCursor++);
             var at=p.atY(y);corridor.set(row,at);
-            var cross=AutoRoadService.corridorCell(level,s,corridor,row);
+            var cross=rowCells(level,s,corridor,row);
             if(cross==null)continue;
             double earth=cross.stream().mapToDouble(cell->RoadEarthworkService.effort(level,s,cell)).sum()*1.5D
                     +Math.abs(y-p.getY())*.15D;
-            if(row==0){layer.put(new Key(y,0,0,0,3),new Entry(0,0,earth,null));continue;}
+            if(row==0){layer.put(new Key(y,0,0,Run.LEVEL),new Entry(0,0,earth,null));continue;}
             for(var previous:layers.getLast().entrySet()){
                 int slope=y-previous.getKey().y();if(Math.abs(slope)>1)continue;
                 // A turn and its two adjoining rows form one landing. Otherwise
                 // overlapping three-wide corner cells acquire contradictory heights.
                 if(slope!=0 && (corner(row) || corner(row-1)))continue;
-                int oldFlight=previous.getKey().flight(),oldFlat=previous.getKey().flat();
-                if(slope!=0 && oldFlight>=4 && oldFlat<3)continue;
-                int flight=slope==0?oldFlight:oldFlat>=3?1:oldFlight+1;
-                int flat=slope==0?Math.min(3,oldFlat+1):0;
+                if(slope!=0){
+                    var before=original.get(row-1).atY(previous.getKey().y());
+                    if(!RoadEarthworkService.fitsStair(level,s,slope>0?before:at,slope>0?at:before))continue;
+                }
+                var run=previous.getKey().run().step(slope);
+                if(run==null)continue;
                 int trend=slope==0?previous.getKey().trend():slope;
                 double cost=previous.getValue().cost()+earth+Math.abs(slope)*32D
                         +(slope!=previous.getKey().slope()?12D:0D)
@@ -96,7 +127,7 @@ final class RoadGradePlanner {
                         +(slope!=0 && previous.getKey().trend()!=0 && slope!=previous.getKey().trend()?80D:0D);
                 int reversal=slope!=0 && previous.getKey().trend()!=0 && slope!=previous.getKey().trend()?1:0;
                 var value=new Entry(previous.getValue().travel()+Math.abs(slope),previous.getValue().reversals()+reversal,cost,previous.getKey());
-                var key=new Key(y,slope,trend,flight,flat);var old=layer.get(key);
+                var key=new Key(y,slope,trend,run);var old=layer.get(key);
                 if(old==null || compare(value,old)<0)layer.put(key,value);
             }
         }

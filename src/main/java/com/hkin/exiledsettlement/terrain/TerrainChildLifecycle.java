@@ -9,6 +9,62 @@ public final class TerrainChildLifecycle {
     private static final Map<SettlementRecord,Integer> CURSORS=new WeakHashMap<>();
     private TerrainChildLifecycle() {}
 
+    /**
+     * Older saves can have multiple independent carriers for the same clearance
+     * while a neighbour in the original column is still waiting. The physical
+     * index already identifies the live owner. Transfer only equivalent,
+     * untouched public requests and keep the withdrawn IDs in terrain history.
+     */
+    public static int reconcileSharedClearance(SettlementRecord s) {
+        var terrain = s.terrain();
+        var assigned = new HashSet<UUID>();
+        for (var c : s.citizens()) {
+            assigned.add(c.preferredWorksiteId());
+            assigned.add(c.targetBlueprintId());
+            assigned.add(c.constructionResumeId());
+            assigned.add(c.motherTaskId());
+        }
+        int merged = 0;
+        var owners = new LinkedHashSet<TerrainProject>();
+        for (var project : terrain.unfinishedProjects()) {
+            if (!unstartedClearance(s, project) || assigned.contains(project.id)) continue;
+            var owner = terrain.projects.get(terrain.cells.get(project.steps.getFirst().position()));
+            if (owner == null || owner == project || !unstartedClearance(s, owner)
+                    || owner.road != project.road || owner.publicGroundVersion != project.publicGroundVersion
+                    || owner.layoutVersion != project.layoutVersion || !owner.name.equals(project.name)
+                    || !owner.anchor.equals(project.anchor) || !owner.groundSurfaces.equals(project.groundSurfaces)
+                    || !owner.steps.equals(project.steps) || !terrain.dependingOn(project.id).isEmpty()
+                    || project.steps.stream().anyMatch(step -> !owner.id.equals(terrain.cells.get(step.position()))))
+                continue;
+            // The live publisher also shares one job across intersecting roads.
+            owner.dependencies.addAll(project.dependencies);
+            owners.add(owner);
+            project.cancelled = true;
+            terrain.index(project);
+            s.removeBlueprint(project.id);
+            merged++;
+        }
+        // Ground grade, unlike individual steps, follows the last column published.
+        // Remove a cancelled duplicate's grade without changing a newer live grade.
+        for (var owner : owners) terrain.restoreGroundPlanes(owner);
+        return merged;
+    }
+
+    private static boolean unstartedClearance(SettlementRecord s, TerrainProject p) {
+        if (!p.publicGround || p.explicit || p.bridge || p.playerBridge != null || p.roadReclaim
+                || p.pitFill || p.entranceAccess || p.areaClearance || p.regionOwner != null || safetyExit(p)
+                || p.cancelled || p.completed || p.heightSuperseded || p.cursor != 0 || !p.finished.isEmpty()
+                || !p.abandoned.isEmpty() || !p.retiredPaid.isEmpty() || p.steps.isEmpty()
+                || p.steps.stream().anyMatch(TerrainProject.Step::fill)) return false;
+        var site = s.blueprint(p.id);
+        return site != null && site.terrainProject() == p && !site.cancellationQueued() && !site.refundItem()
+                && site.assignmentRevision() == 0
+                && site.assignmentMode() == com.hkin.exiledsettlement.building.WorksiteAssignmentMode.AUTO
+                && !site.hasTemporaryFootings() && site.clearanceTargets().isEmpty()
+                && site.materials().empty() && site.accessStock().empty()
+                && com.hkin.exiledsettlement.region.RegionWorkScope.same(s, p, null);
+    }
+
     public static boolean cancel(SettlementRecord s,BlueprintRecord parent) {
         if(!parent.cancellationQueued())return false;
         boolean changed=TerrainService.forgetSurvey(s,parent.id());
@@ -111,6 +167,15 @@ public final class TerrainChildLifecycle {
             if(p.completed || safetyExit(p))continue;
             var carrier=s.blueprint(p.id);
             boolean withdrawn=p.cancelled || carrier!=null && carrier.cancellationQueued();
+            if (!withdrawn) {
+                var parent = FoundationSpace.supersededSurvey(s,p);
+                if (parent!=null) {
+                    // Withdraw the invalid derived plan through normal custody. Survey the
+                    // same paid parent again; the lower site clears its own rooms on site.
+                    changed |= TerrainService.forgetSurvey(s,parent.id());
+                    withdrawn = true;
+                }
+            }
             if(!withdrawn && paidRoadMaintenance(s,p))continue;
             if(!withdrawn && independent(p))continue;
             // Nonempty ownership, a region owner or a foundation layout is evidence this was a child.
@@ -118,13 +183,37 @@ public final class TerrainChildLifecycle {
             boolean tracked=!p.dependencies.isEmpty() || p.regionOwner!=null || p.layoutVersion>0 && !p.publicGround;
             if(!withdrawn && (!tracked || hasOwner(s,p,new HashSet<>())))continue;
             changed|=stop(s,p);
-            if(carrier!=null)changed|=cancel(s,carrier);
+            if(carrier!=null) {
+                // Revoke all derived authorisations before dropping the order.
+                // Terrain history owns the completed work. A carrier with no
+                // temporary supports has nothing left for a demolisher to do.
+                changed|=cancel(s,carrier);
+                if(carrier.terrainProject()==p && p.cancelled && carrier.cancellationQueued()
+                        && !carrier.hasTemporaryFootings() && !carrier.refundItem())
+                    changed|=s.removeBlueprint(carrier.id());
+            }
         }
         CURSORS.put(s,cursor+count);
         if(changed)PublicGroundService.requestReview(s);
         return changed;
     }
 
+    /** The committed town grade owns only its own automatic surface orders.
+     * Shared roads, production regions and explicit jobs have different owners. */
+    static boolean plannedByTown(SettlementRecord s,TerrainProject p){
+        return p!=null && p.publicGround && !p.completed && !p.cancelled && !p.explicit
+                && !p.road && !p.roadReclaim && !p.bridge && p.playerBridge==null
+                && !p.areaClearance && !p.entranceAccess && !p.pitFill && p.regionOwner==null
+                && !safetyExit(p) && p.dependencies.stream().allMatch(s.id()::equals)
+                && s.terrain().dependingOn(p.id).isEmpty();
+    }
+    static void retireSurface(SettlementRecord s,TerrainProject p,net.minecraft.core.BlockPos at){
+        if(!plannedByTown(s,p) || !p.groundSurfaces.contains(at))return;
+        s.terrain().retireColumn(p,at);
+        // The ordinary cancellation path drains unused stock and saves blocked refunds.
+        // Never cancel the other columns of a legacy multi-column order.
+        if(p.heightSuperseded && p.done())stop(s,p);
+    }
     private static boolean safetyExit(TerrainProject p){return p.escapeFor!=null || p.escapingCitizen!=null;}
 
     /** Historical roads may still repair paid cells or return retired paving to soil after losing a parent. */

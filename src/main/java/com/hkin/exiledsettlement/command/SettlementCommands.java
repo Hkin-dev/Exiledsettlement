@@ -27,6 +27,8 @@ public final class SettlementCommands {
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("exiledsettlement")
                 .then(SeasonCommands.branch())
+                .then(Commands.literal("autonomy").requires(source -> source.hasPermission(2))
+                        .executes(context -> com.hkin.exiledsettlement.settlement.AutonomyService.report(context.getSource())))
                 .then(Commands.literal("recover_kit").executes(context -> {
                     var player=context.getSource().getPlayerOrException();
                     boolean recovered=com.hkin.exiledsettlement.settlement.FoundingService.recover(player);
@@ -45,6 +47,7 @@ public final class SettlementCommands {
                                         StringArgumentType.getString(context, "name")
                                 ))))
                 .then(Commands.literal("member")
+                        .then(Commands.literal("list").executes(context -> listMembers(context.getSource())))
                         .then(Commands.literal("add")
                                 .then(Commands.argument("player", EntityArgument.player())
                                         .executes(context -> addMember(
@@ -52,11 +55,17 @@ public final class SettlementCommands {
                                                 EntityArgument.getPlayer(context, "player")
                                         ))))
                         .then(Commands.literal("remove")
-                                .then(Commands.argument("player", EntityArgument.player())
-                                        .executes(context -> removeMember(
-                                                context.getSource(),
-                                                EntityArgument.getPlayer(context, "player")
-                                        )))))
+                                .then(Commands.argument("player", StringArgumentType.greedyString())
+                                        .suggests((context, builder) -> {
+                                            var source = context.getSource();
+                                            var settlement = nearestSettlement(source.getPlayerOrException(), true);
+                                            if (settlement == null || !settlement.isOwner(source.getPlayerOrException().getUUID()))
+                                                return builder.buildFuture();
+                                            return net.minecraft.commands.SharedSuggestionProvider.suggest(
+                                                    settlement.memberIds().stream().map(id -> memberName(source, id)), builder);
+                                        })
+                                        .executes(context -> removeMember(context.getSource(),
+                                                StringArgumentType.getString(context, "player"))))))
                 .then(Commands.literal("diagnose")
                         .requires(source -> source.hasPermission(2))
                         .executes(context -> diagnose(context.getSource())))
@@ -201,26 +210,80 @@ public final class SettlementCommands {
         return 1;
     }
 
-    private static int removeMember(CommandSourceStack source, ServerPlayer target)
+    public static String memberName(CommandSourceStack source, UUID id) {
+        var online = source.getServer().getPlayerList().getPlayer(id);
+        if (online != null) return online.getGameProfile().getName();
+        var cache = source.getServer().getProfileCache();
+        return cache == null ? id.toString()
+                : cache.get(id).map(com.mojang.authlib.GameProfile::getName).orElse(id.toString());
+    }
+
+    private static int listMembers(CommandSourceStack source)
             throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-        ServerPlayer player = source.getPlayerOrException();
-        SettlementRecord settlement = nearestSettlement(player, true);
+        var player = source.getPlayerOrException();
+        var settlement = nearestSettlement(player, true);
         if (settlement == null) {
             source.sendFailure(Component.translatable("error.exiledsettlement.no_settlement"));
             return 0;
         }
-        if (!SettlementSavedData.get(player.serverLevel()).removeMember(settlement, player.getUUID(), target.getUUID())) {
+        sendMemberList(player, settlement);
+        return 1;
+    }
+
+    public static void sendMemberList(ServerPlayer player, SettlementRecord settlement) {
+        if (!settlement.isMember(player.getUUID())) return;
+        var source = player.createCommandSourceStack();
+        player.sendSystemMessage(Component.translatable("multiplayer.exiledsettlement.roster",
+                settlement.name(), settlement.memberIds().size() + 1).withStyle(ChatFormatting.GOLD));
+        sendMemberRow(player, source, settlement.ownerId(), true);
+        for (UUID id : settlement.memberIds()) sendMemberRow(player, source, id, false);
+    }
+
+    private static void sendMemberRow(ServerPlayer player, CommandSourceStack source, UUID id, boolean owner) {
+        boolean online = source.getServer().getPlayerList().getPlayer(id) != null;
+        player.sendSystemMessage(Component.translatable("multiplayer.exiledsettlement.row", memberName(source, id),
+                Component.translatable(owner ? "multiplayer.exiledsettlement.owner" : "multiplayer.exiledsettlement.member"),
+                Component.translatable(online ? "multiplayer.exiledsettlement.online" : "multiplayer.exiledsettlement.offline")
+                        .withStyle(online ? ChatFormatting.GREEN : ChatFormatting.GRAY))
+                .withStyle(style -> style.withHoverEvent(new net.minecraft.network.chat.HoverEvent(
+                        net.minecraft.network.chat.HoverEvent.Action.SHOW_TEXT, Component.literal(id.toString())))));
+    }
+
+    private static int removeMember(CommandSourceStack source, String target)
+            throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        var player = source.getPlayerOrException();
+        var settlement = nearestSettlement(player, true);
+        if (settlement == null || !settlement.isOwner(player.getUUID())) {
+            source.sendFailure(Component.translatable(settlement == null
+                    ? "error.exiledsettlement.no_settlement" : "error.exiledsettlement.no_permission"));
+            return 0;
+        }
+        UUID id;
+        if (target.startsWith("@")) {
+            var reader = new com.mojang.brigadier.StringReader(target);
+            var selector = EntityArgument.player().parse(reader);
+            if (reader.canRead()) throw com.mojang.brigadier.exceptions.CommandSyntaxException.BUILT_IN_EXCEPTIONS
+                    .dispatcherUnknownArgument().createWithContext(reader);
+            id = selector.findSinglePlayer(source).getUUID();
+        } else {
+            String name = target.strip();
+            var matches = settlement.memberIds().stream().filter(member -> member.toString().equalsIgnoreCase(name)
+                    || memberName(source, member).equalsIgnoreCase(name)).limit(2).toList();
+            if (matches.size() != 1) {
+                source.sendFailure(Component.translatable("error.exiledsettlement.member_change_failed"));
+                return 0;
+            }
+            id = matches.getFirst();
+        }
+        if (!SettlementSavedData.get(player.serverLevel()).removeMember(settlement, player.getUUID(), id)) {
             source.sendFailure(Component.translatable("error.exiledsettlement.member_change_failed"));
             return 0;
         }
-        source.sendSuccess(
-                () -> Component.translatable("message.exiledsettlement.member.removed", target.getDisplayName(), settlement.name()),
-                true
-        );
-        target.displayClientMessage(
-                Component.translatable("message.exiledsettlement.member.left", settlement.name()).withStyle(ChatFormatting.YELLOW),
-                false
-        );
+        source.sendSuccess(() -> Component.translatable("message.exiledsettlement.member.removed",
+                memberName(source, id), settlement.name()), true);
+        var online = source.getServer().getPlayerList().getPlayer(id);
+        if (online != null) online.displayClientMessage(Component.translatable(
+                "message.exiledsettlement.member.left", settlement.name()).withStyle(ChatFormatting.YELLOW), false);
         return 1;
     }
 
@@ -275,7 +338,9 @@ public final class SettlementCommands {
                 settlement.name(), tick, forced), false);
         for (var site : settlement.blueprints()) {
             String status = site.id() + " " + site.constructionController().diagnostics()
-                    + " owner=" + site.scaffoldWorker() + " " + site.constructionController().movementDiagnostics();
+                    + " owner=" + site.scaffoldWorker() + " " + site.constructionController().movementDiagnostics()
+                    + " ordered=" + site.materials().ordered() + " materials=" + site.materials().balance(player.serverLevel())
+                    + " access=" + site.accessStock().balance(player.serverLevel());
             source.sendSuccess(() -> Component.literal(status), false);
             com.hkin.exiledsettlement.ExiledSettlementMod.LOGGER.info("[construction-site] {}", status);
         }
@@ -362,8 +427,8 @@ public final class SettlementCommands {
         else if(source.hasPermission(2))settlements=SettlementSavedData.get(source.getLevel()).settlements();
         int count=0;
         for(var s:settlements)for(var event:s.mobRecovery().incidents.values()) {
-            long done=event.cells.values().stream().filter(c->c.status==com.hkin.exiledsettlement.building.MobRecoveryState.Status.DONE).count();
-            long total=event.cells.values().stream().filter(c->c.status!=com.hkin.exiledsettlement.building.MobRecoveryState.Status.UNCHANGED).count();
+            long done=event.cells.values().stream().filter(c->c.status()==com.hkin.exiledsettlement.building.MobRecoveryState.Status.DONE).count();
+            long total=event.cells.values().stream().filter(c->c.status()!=com.hkin.exiledsettlement.building.MobRecoveryState.Status.UNCHANGED).count();
             if(total==0)continue;count++;
             source.sendSuccess(()->Component.literal(s.name()+" · P1 生物破坏恢复 "+event.id+" · "+event.cause+" · 已恢复 "+done+"/"+total
                     +" · 工人 "+com.hkin.exiledsettlement.citizen.WorkTaskService.assigned(s,event.id)+"/2"),false);

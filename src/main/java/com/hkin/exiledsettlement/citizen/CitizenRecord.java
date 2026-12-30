@@ -7,6 +7,7 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.core.NonNullList;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ArmorItem;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -18,6 +19,7 @@ import java.util.UUID;
 import java.util.function.Predicate;
 
 public final class CitizenRecord {
+    @Nullable WorkshopTool workshopTool;
     private net.minecraft.world.item.Item constructionTool;
     private net.minecraft.world.level.block.state.BlockState constructionToolTarget;
     public net.minecraft.world.item.Item constructionTool() { return constructionTool; }
@@ -66,9 +68,41 @@ public final class CitizenRecord {
     public static final int INVENTORY_SIZE = 36;
 
     private final UUID id;
+    private final java.util.Map<CitizenProfession,UUID> personalWorkIds=new java.util.EnumMap<>(CitizenProfession.class);
+    /** Pure identity derivation; profession switches reuse exactly the original UUID formula. */
+    public UUID personalWorkId() {
+        return personalWorkIds.computeIfAbsent(profession,
+                role->UUID.nameUUIDFromBytes((id+":"+role).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+    private CitizenWorkState lastOrdinaryWorkState;
+    private WorkTaskService.Task lastOrdinaryTask;
+
+    WorkTaskService.Task ordinaryTask(UUID owner) {
+        if (lastOrdinaryWorkState != workState || lastOrdinaryTask == null || !owner.equals(lastOrdinaryTask.mother())) {
+            UUID child = UUID.nameUUIDFromBytes((owner + ":" + workState).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            lastOrdinaryTask = new WorkTaskService.Task(owner, child, workState == CitizenWorkState.TO_ROAD ? 2 : 1, workState.serializedName());
+            lastOrdinaryWorkState = workState;
+        }
+        return lastOrdinaryTask;
+    }
     private String name;
     @Nullable
     private UUID entityId;
+    private boolean arrivalPositionPending;
+    private final LabourClock labour = new LabourClock();
+    public LabourClock labour() { return labour; }
+    private final ResidentCargo cargo = new ResidentCargo();
+    public ResidentCargo cargo() { return cargo; }
+    private int activeNeedTicks;
+    private int rationLimit = Integer.MAX_VALUE;
+    public void tickNeeds() { if (activeNeedTicks<Integer.MAX_VALUE) activeNeedTicks++; }
+    public boolean takeNeedPeriod(int interval) {
+        if (interval<=0 || activeNeedTicks<interval) return false;
+        activeNeedTicks-=interval;
+        return true;
+    }
+    public void setRationLimit(int value) { rationLimit=Math.max(0,value); }
+    public int rationTarget() { return Math.min(rationLimit,com.hkin.exiledsettlement.settlement.CommunityContent.carriedFoodTarget); }
     @Nullable
     private UUID homeBuildingId;
     @Nullable
@@ -120,40 +154,62 @@ public final class CitizenRecord {
     private final NonNullList<ItemStack> inventory;
     private int pitReserveSlot = -1;
     public final PitEscapeService.State pitEscape = new PitEscapeService.State();
+    // Persist the interrupted commute's workplace, never a path through a mutable world.
+    @Nullable UUID surfaceReturn;
+    // Physical handoff outlives clearWork and the order itself. The mutable
+    // path and helper choice are reconstructed against the loaded terrain.
+    @Nullable BlockPos upperWorksite;
+    boolean leavingWorksite;
     public final PastureBreedingService.State pastureJob = new PastureBreedingService.State();
     public boolean pitReserveSlot(int slot) { return slot >= 0 && slot == pitReserveSlot; }
     public ItemStack pitReserve() { return inventoryItem(pitReserveSlot); }
-    /** Moves actual backpack stock into one protected slot; never creates blocks. */
-    public int reservePitBlocks(Predicate<ItemStack> ordinary, int maximum) {
-        if (profession != CitizenProfession.WORKER) return 0;
-        if (pitReserveSlot >= 0 && !inventory.get(pitReserveSlot).isEmpty() && !ordinary.test(inventory.get(pitReserveSlot))) pitReserveSlot = -1;
-        if (pitReserveSlot < 0) {
-            for (int slot = INVENTORY_SIZE - 1; slot >= 0; slot--) if (inventory.get(slot).isEmpty()) {
-                pitReserveSlot = slot; break;
-            }
-        }
-        if (pitReserveSlot < 0) return 0;
+    /** A single homogeneous, protected stack. Its capacity is independent of
+     * free cargo space and is checked against the actual offered components. */
+    private int pitDestination() {
+        if (pitReserveSlot >= 0) return pitReserveSlot;
+        for (int i = INVENTORY_SIZE - 1; i >= 0; i--) if (inventory.get(i).isEmpty()) return i;
+        return -1;
+    }
+    public int pitCapacityFor(ItemStack offered) {
+        if (profession != CitizenProfession.WORKER || !PitEscapeService.ordinary(offered)) return 0;
+        int slot = pitDestination();
+        if (slot < 0) return 0;
+        var held = inventory.get(slot);
+        if (!held.isEmpty() && !ItemStack.isSameItemSameComponents(held, offered)) return 0;
+        return Math.max(0, Math.min(PitEscapeService.RESERVE, offered.getMaxStackSize()) - held.getCount());
+    }
+    /** Caller retains the unaccepted part. No fallback to a cargo slot. */
+    public int receivePitBlocks(ItemStack offered) {
+        int moved = Math.min(pitCapacityFor(offered), offered.getCount());
+        if (moved <= 0) return 0;
+        int slot = pitReserveSlot = pitDestination();
+        var held = inventory.get(slot);
+        if (held.isEmpty()) inventory.set(slot, offered.copyWithCount(moved));
+        else held.grow(moved);
+        return moved;
+    }
+    public int reservePitBlocks(Predicate<ItemStack> eligible, int maximum) {
+        if (profession != CitizenProfession.WORKER || pitDestination() < 0) return 0;
         int moved = 0;
-        while (inventory.get(pitReserveSlot).getCount() < maximum) {
-            var reserve = inventory.get(pitReserveSlot);
-            var taken = extractInventoryItem(stack -> ordinary.test(stack)
-                    && (reserve.isEmpty() || ItemStack.isSameItemSameComponents(stack, reserve)),
-                    maximum - reserve.getCount());
-            if (taken.isEmpty()) break;
-            if (reserve.isEmpty()) inventory.set(pitReserveSlot, taken);
-            else reserve.grow(taken.getCount());
-            moved += taken.getCount();
+        for (int slot = 0; slot < INVENTORY_SIZE; slot++) {
+            int remaining = Math.min(maximum, PitEscapeService.RESERVE)
+                    - (pitReserveSlot < 0 ? 0 : inventory.get(pitReserveSlot).getCount());
+            if (remaining <= 0) break;
+            var stack = inventory.get(slot);
+            if (stack.isEmpty() || pitReserveSlot(slot) || !eligible.test(stack)) continue;
+            int amount = Math.min(remaining, Math.min(pitCapacityFor(stack), stack.getCount()));
+            if (amount <= 0) continue;
+            // Once dedicated to rescue, it can no longer earn delivery credit.
+            int accepted = receivePitBlocks(stack.copyWithCount(amount));
+            cargo.departed(stack, accepted);
+            stack.shrink(accepted);
+            if (stack.isEmpty() && activeSlot == slot) activeSlot = -1;
+            moved += accepted;
         }
         return moved;
     }
     public ItemStack takePitBlock() {
         return pitReserveSlot < 0 ? ItemStack.EMPTY : inventory.get(pitReserveSlot).split(1);
-    }
-    public void refundPitBlock(ItemStack stack) {
-        if (stack.isEmpty()) return;
-        if (pitReserveSlot >= 0 && inventory.get(pitReserveSlot).isEmpty()) inventory.set(pitReserveSlot, stack.copy());
-        else if (pitReserveSlot >= 0 && ItemStack.isSameItemSameComponents(inventory.get(pitReserveSlot), stack)) inventory.get(pitReserveSlot).grow(stack.getCount());
-        else insertIntoInventory(stack);
     }
     private final java.util.EnumMap<EquipmentSlot, ItemStack> equipment = new java.util.EnumMap<>(EquipmentSlot.class);
     private int activeSlot;
@@ -571,9 +627,22 @@ public final class CitizenRecord {
 
     public ItemStack extractInventoryItem(Predicate<ItemStack> predicate, int count) {
         if (count <= 0) return ItemStack.EMPTY;
-        int slot = findInventorySlot(predicate);
-        if (slot < 0) return ItemStack.EMPTY;
+        return extractInventorySlot(findInventorySlot(predicate), count);
+    }
+
+    public int availableItemCount(Item item) {
+        int total = 0;
+        for (int slot = 0; slot < INVENTORY_SIZE; slot++) {
+            ItemStack stack = inventory.get(slot);
+            if (!pitReserveSlot(slot) && stack.is(item)) total += stack.getCount();
+        }
+        return total;
+    }
+
+    public ItemStack extractInventorySlot(int slot, int count) {
+        if (count <= 0 || slot < 0 || slot >= INVENTORY_SIZE || pitReserveSlot(slot)) return ItemStack.EMPTY;
         ItemStack extracted = inventory.get(slot).split(Math.min(count, inventory.get(slot).getCount()));
+        cargo.departed(extracted,extracted.getCount());
         if (inventory.get(slot).isEmpty() && activeSlot == slot) activeSlot = -1;
         return extracted;
     }
@@ -588,6 +657,7 @@ public final class CitizenRecord {
     public ItemStack removeCarriedItem() {
         if (activeSlot < 0 || activeSlot >= INVENTORY_SIZE) return ItemStack.EMPTY;
         ItemStack removed = inventory.get(activeSlot).copy();
+        cargo.departed(removed,removed.getCount());
         inventory.set(activeSlot, ItemStack.EMPTY);
         activeSlot = -1;
         return removed;
@@ -629,6 +699,14 @@ public final class CitizenRecord {
         return true;
     }
 
+    boolean continueContainerHaul(UUID nextSource) {
+        if (workState != CitizenWorkState.TO_OUTPUT_CONTAINER || sourceBuildingId == null || targetBuildingId == null) return false;
+        sourceBuildingId = nextSource;
+        workFailure = "";
+        activity = CitizenActivity.TO_OUTPUT_CONTAINER;
+        return true;
+    }
+
     public boolean startTask(CitizenWorkState state, BlockPos position, @Nullable UUID entityId, @Nullable UUID blueprintId) {
         if (workState != CitizenWorkState.IDLE || state == CitizenWorkState.IDLE) return false;
         workState = state;
@@ -660,6 +738,8 @@ public final class CitizenRecord {
             case TO_FOOTING_SUPPLY -> CitizenActivity.FETCHING_BUILD_MATERIAL;
             case TO_SAWMILL_SUPPLY -> CitizenActivity.FETCHING_SAWMILL_INPUT;
             case TO_SAWMILL -> CitizenActivity.SAWING;
+            case TO_SMELTER -> CitizenActivity.SMELTING;
+            case TO_GATHER -> CitizenActivity.GATHERING;
             case TO_PUBLIC_ITEM -> CitizenActivity.COLLECTING_PUBLIC_ITEM;
             case TO_OUTPUT_CONTAINER -> CitizenActivity.TO_OUTPUT_CONTAINER;
             case TO_WAREHOUSE -> CitizenActivity.TO_WAREHOUSE;
@@ -881,6 +961,8 @@ public final class CitizenRecord {
         ItemStack current = carriedItem();
         if (ItemStack.matches(current, stack)) return false;
         if (activeSlot >= 0 && activeSlot < INVENTORY_SIZE) {
+            int kept=ItemStack.isSameItemSameComponents(current,stack)?stack.getCount():0;
+            cargo.departed(current,current.getCount()-kept);
             inventory.set(activeSlot, stack.copy());
             if (stack.isEmpty()) activeSlot = -1;
             return true;
@@ -924,7 +1006,9 @@ public final class CitizenRecord {
     }
 
     public boolean clearWork() {
+        labour.pause();
         boolean changed = workState != CitizenWorkState.IDLE
+                || surfaceReturn != null
                 || pastureJob.active()
                 || sourceBuildingId != null
                 || targetBuildingId != null
@@ -934,6 +1018,8 @@ public final class CitizenRecord {
                 || activeSlot >= 0
                 || !workFailure.isEmpty();
         workState = CitizenWorkState.IDLE;
+        workshopTool = null;
+        surfaceReturn = null;
         pastureJob.clear();
         motherTaskId = null;
         roadTaskId = null;
@@ -964,11 +1050,18 @@ public final class CitizenRecord {
     }
 
     public boolean updateProjection(UUID newEntityId, BlockPos newPosition) {
-        boolean changed = !Objects.equals(entityId, newEntityId) || !lastPosition.equals(newPosition);
+        boolean changed = !Objects.equals(entityId, newEntityId) || !lastPosition.equals(newPosition)
+                || (arrivalPositionPending && newEntityId != null);
         entityId = newEntityId;
         lastPosition = newPosition.immutable();
+        if (newEntityId != null) arrivalPositionPending = false;
         return changed;
     }
+
+    public boolean arrivalPositionPending() { return arrivalPositionPending; }
+
+    /** Only newly accepted residents request a first arrival; old missing bodies retain their saved position. */
+    public void requestArrivalPosition() { arrivalPositionPending = true; }
 
     public boolean assignHome(@Nullable UUID buildingId) {
         return assignHome(buildingId, null);
@@ -1054,11 +1147,17 @@ public final class CitizenRecord {
             tag.putString("ConstructionTool",net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(constructionTool).toString());
             if(constructionToolTarget!=null) tag.putString("ConstructionToolTarget",net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(constructionToolTarget.getBlock()).toString());
         }
+        if (workshopTool != null && workState == CitizenWorkState.TO_TOOL_WORKSHOP)
+            tag.putString("WorkshopTool", workshopTool.name());
+        cargo.saveInto(tag);
+        labour.saveInto(tag);
+        if (activeNeedTicks>0) tag.putInt("ActiveNeeds",activeNeedTicks);
         tag.put("Life", life.save());
         tag.put("ProfessionExperience", professionExperience().save());
         tag.put("Thermal",thermal.save(registries));
         tag.putString(ID_TAG, id.toString());
         tag.putString(NAME_TAG, name);
+        if (arrivalPositionPending) tag.putBoolean("ArrivalPositionPending", true);
         if (entityId != null) {
             tag.putString(ENTITY_ID_TAG, entityId.toString());
         }
@@ -1087,10 +1186,16 @@ public final class CitizenRecord {
         putOptionalUuid(tag, "MotherTaskId", motherTaskId);
         putOptionalUuid(tag,"RoadTaskId",roadTaskId);
         putOptionalUuid(tag,"ConstructionResumeId",constructionResumeId);
+        if(upperWorksite!=null){
+            tag.putLong("UpperWorksite",upperWorksite.asLong());
+            tag.putBoolean("LeavingWorksite",leavingWorksite);
+        }
         if(constructionResumePosition!=null)tag.putLong("ConstructionResumePosition",constructionResumePosition.asLong());
         tag.put("WorkerAccess",workerAccess.save());
         tag.putInt("PitReserveSlot", pitReserveSlot);
         tag.put("PitEscape", pitEscape.save());
+        if (surfaceReturn!=null && surfaceReturn.equals(workBuildingId) && SurfaceCommute.fieldTrip(this))
+            putOptionalUuid(tag, "SurfaceReturn", surfaceReturn);
         tag.put("PastureJob", pastureJob.save());
         ListTag inventoryTag = new ListTag();
         for (int slot = 0; slot < INVENTORY_SIZE; slot++) {
@@ -1165,15 +1270,24 @@ public final class CitizenRecord {
                 tag.getString(WORK_FAILURE_TAG),
                 CitizenActivity.fromSerializedName(tag.getString(ACTIVITY_TAG))
         );
+        if (record.workState == CitizenWorkState.TO_TOOL_WORKSHOP && tag.contains("WorkshopTool"))
+            record.workshopTool = WorkshopTool.load(tag.getString("WorkshopTool"));
+        record.arrivalPositionPending=tag.getBoolean("ArrivalPositionPending");
         record.motherTaskId=readOptionalUuid(tag,"MotherTaskId");
         record.roadTaskId=readOptionalUuid(tag,"RoadTaskId");
         record.constructionResumeId=readOptionalUuid(tag,"ConstructionResumeId");
+        if(tag.contains("UpperWorksite",net.minecraft.nbt.Tag.TAG_LONG)){
+            record.upperWorksite=BlockPos.of(tag.getLong("UpperWorksite"));
+            record.leavingWorksite=tag.getBoolean("LeavingWorksite");
+        }
         if(tag.contains("ConstructionResumePosition"))record.constructionResumePosition=BlockPos.of(tag.getLong("ConstructionResumePosition"));
         record.workerAccess.load(tag.getCompound("WorkerAccess"));
         int reserveSlot = tag.contains("PitReserveSlot") ? tag.getInt("PitReserveSlot") : -1;
         record.pitReserveSlot = reserveSlot >= 0 && reserveSlot < INVENTORY_SIZE ? reserveSlot : -1;
         if(record.pitReserveSlot>=0 && !record.pitReserve().isEmpty() && !PitEscapeService.ordinary(record.pitReserve()))record.pitReserveSlot=-1;
         record.pitEscape.load(tag.getCompound("PitEscape"));
+        if (SurfaceCommute.fieldTrip(record) && record.workBuildingId.toString().equals(tag.getString("SurfaceReturn")))
+            record.surfaceReturn=record.workBuildingId;
         record.pastureJob.load(tag.getCompound("PastureJob"));
         record.manualReleasePending = record.hasManualAssignment() && tag.getBoolean(MANUAL_RELEASE_PENDING_TAG);
         var requested=net.minecraft.resources.ResourceLocation.tryParse(tag.getString("ConstructionTool"));
@@ -1197,6 +1311,9 @@ public final class CitizenRecord {
             // A new Equipment compound marks migration, so reload never duplicates them.
             record.equipAvailableInventory();
         }
+        record.cargo.restore(tag,record);
+        record.labour.restore(tag);
+        record.activeNeedTicks=Math.clamp(tag.getInt("ActiveNeeds"),0,Math.max(1,com.hkin.exiledsettlement.settlement.CommunityContent.needIntervalTicks)+200);
         return record;
     }
 

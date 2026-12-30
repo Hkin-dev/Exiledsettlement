@@ -25,8 +25,6 @@ import java.util.*;
 public final class AutoRoadService {
     public static final int SEARCH_NODES = 2048, CELL_WORK_TICKS = 24;
     private static final Direction[] SIDES = {Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST};
-    private static final Map<CitizenRecord, Integer> WORK = new WeakHashMap<>();
-    private static final Map<CitizenRecord, Long> TIMED_WORK = new WeakHashMap<>();
     private static final Map<ServerLevel,Map<BlockPos,Long>> DEFERRED=new WeakHashMap<>();
     private static final Map<ServerLevel, Map<BlockPos, BlockState>> REMOVALS = new WeakHashMap<>();
     private AutoRoadService() { }
@@ -36,7 +34,7 @@ public final class AutoRoadService {
 
     public static void tickLevel(ServerLevel level) {
         var data = SettlementSavedData.get(level);
-        for (var s : data.settlements()) {
+        for (var s : data.simulation(level)) {
             if (!s.active() || !level.hasChunkAt(s.corePosition())) continue;
             if (!s.autoRoads().enabled && !hasPending(s) && s.autoRoads().budgetDay == level.getDayTime() / 24000L) continue;
             tick(level, s); data.touch();
@@ -44,14 +42,15 @@ public final class AutoRoadService {
     }
 
     public static boolean allowed(SettlementRecord s) {
+        if(!s.construction.clear())return false;
         return s.active() && (s.autoRoads().enabled && !s.terrain().publicPaused || hasPending(s)) && s.autoRoads().workReady
                 && !s.community().evacuation;
     }
 
     private static boolean pending(com.hkin.exiledsettlement.blueprint.BlueprintRecord b){return b.terrainProject()==null && b.region()==null && !b.cancellationQueued()
             && (!b.type().isDynamicArea() || b.productionSite()!=null || BlueprintTemplates.fixedProduction(b.type(),b.templateVersion()));}
-    public static boolean needsAccess(SettlementRecord s,com.hkin.exiledsettlement.blueprint.BlueprintRecord b){return pending(b) && !DecorationService.owned(s,b.id());}
-    public static boolean hasPending(SettlementRecord s){return s.blueprints().stream().anyMatch(b->needsAccess(s,b)) || s.autoRoads().routes.values().stream().anyMatch(r->r.manualBridge && !r.suppressed && r.progress<r.cells.size());}
+    public static boolean needsAccess(SettlementRecord s,com.hkin.exiledsettlement.blueprint.BlueprintRecord b){return pending(b) && b.type()!=BuildingType.CITY_WALL && !DecorationService.owned(s,b.id());}
+    public static boolean hasPending(SettlementRecord s){return s.formalBlueprints().stream().anyMatch(b->needsAccess(s,b)) || s.autoRoads().routes.values().stream().anyMatch(r->r.manualBridge && !r.suppressed && r.progress<r.cells.size());}
     public static boolean required(SettlementRecord s,AutoRoadState.Route r){var b=s.blueprint(r.building);return r.manualBridge || b!=null && pending(b);}
     /** Necessary access is a P0 mother dependency, not an optional village-wide grading prerequisite. */
     public static boolean necessaryPlan(SettlementRecord s,UUID parent){
@@ -61,8 +60,10 @@ public final class AutoRoadService {
         return r.constructionGradeFixed && !r.suppressed && necessaryPlan(s,r.building);
     }
     public static BlockPos fixedConstructionSurface(SettlementRecord s,BlockPos p){
-        for(var r:s.autoRoads().routes.values())if(fixedConstructionGrade(s,r)){
-            var cell=r.cellInColumn(p);if(cell!=null)return cell;
+        for (var route : s.autoRoads().routes.values()) {
+            if (!route.constructionGradeFixed || route.suppressed) continue;
+            var cell = route.cellInColumn(p);
+            if (cell != null && necessaryPlan(s, route.building)) return cell;
         }
         return null;
     }
@@ -93,7 +94,7 @@ public final class AutoRoadService {
     }
     public static boolean routeAllowed(SettlementRecord s,AutoRoadState.Route r){return !r.p0Invalidated && (r.manualBridge || required(s,r) || s.autoRoads().enabled && !s.terrain().publicPaused);}
     public static List<BlockPos> entrances(ServerLevel level,SettlementRecord s,com.hkin.exiledsettlement.blueprint.BlueprintRecord b){
-        if(!pending(b))return List.of();var t=BlueprintTemplates.create(b);var result=new ArrayList<BlockPos>();
+        if(!pending(b) || b.type()==BuildingType.CITY_WALL)return List.of();var t=BlueprintTemplates.create(b);var result=new ArrayList<BlockPos>();
         for(var e:t.entrances()) {var p=RoadEntranceService.outside(t,e);
             if(RoadEarthworkService.plannable(level,s,p) && !result.contains(p))result.add(p);}
         return List.copyOf(result);
@@ -108,7 +109,7 @@ public final class AutoRoadService {
             && s.autoRoads().routes.values().stream().filter(r->r.building.equals(parent)).anyMatch(r->!r.suppressed && r.accessConnected);}
     public static void transfer(SettlementRecord s,UUID from,UUID to){for(var r:s.autoRoads().routes.values())if(r.building.equals(from))r.building=to;s.autoRoads().accessSurveyed.remove(from);}
     private static boolean planPending(ServerLevel level,SettlementRecord s){
-        var sites=s.blueprints().stream().filter(b->needsAccess(s,b)).sorted(Comparator.comparing(b->b.id().toString())).toList();
+        var sites=s.formalBlueprints().stream().filter(b->needsAccess(s,b)).sorted(Comparator.comparing(b->b.id().toString())).toList();
         for(var b:sites) {
             var existing=s.autoRoads().routes.entrySet().stream().filter(e->e.getValue().building.equals(b.id())).findFirst().orElse(null);
             if(existing!=null) {
@@ -148,9 +149,12 @@ public final class AutoRoadService {
             SettlementSavedData.get(level).touch();
         }
         commitNecessaryGrades(level,s);
-        if (AutoRoadPlanner.busy(s)) return;
+        // New construction access may preempt an optional search.
+        // Replacing its search cursor does not remove a paid route.
+        if(AutoRoadPlanner.planningAccess(s))return;
         if(planPending(level,s))return;
         if(state.enabled && !s.terrain().publicPaused && BridgeRoadConnections.plan(level,s))return;
+        if(AutoRoadPlanner.busy(s))return;
         if(state.enabled && !s.terrain().publicPaused && AdaptiveRoadService.reviewCommittedConflict(level,s))return;
         if(com.hkin.exiledsettlement.terrain.PublicGroundService.routePlanningPaused(s)){
             var capacity=com.hkin.exiledsettlement.terrain.OptionalWorkBudget.snapshot(s);
@@ -219,7 +223,7 @@ public final class AutoRoadService {
         }
         // School is intentionally appearance-only and never operational.
         // Its physically completed entrance must still receive a real road.
-        if (!roadEligible(b) || !BlueprintTemplates.supports(b.type())) return List.of();
+        if (b.type()==BuildingType.CITY_WALL || !roadEligible(b) || !BlueprintTemplates.hasTemplate(b)) return List.of();
         var endpoints = new ArrayList<BlockPos>();
         var template=BlueprintTemplates.createForBuilding(b);
         for (var entrance : template.entrances()) {
@@ -232,7 +236,7 @@ public final class AutoRoadService {
     /** Access belongs to the completed structure, including a temporarily unusable workplace. */
     public static boolean roadEligible(BuildingRecord building) {
         return building!=null && building.active() && !building.demolitionQueued()
-                && (building.operational() || BlueprintTemplates.supports(building.type())
+                && (building.operational() || BlueprintTemplates.hasTemplate(building)
                     && (!building.type().isDynamicArea() || building.region()==null
                         && (building.productionSite()!=null || BlueprintTemplates.fixedProduction(building.type(),building.templateVersion()))));
     }
@@ -256,6 +260,7 @@ public final class AutoRoadService {
     }
 
     public static boolean safeCell(ServerLevel level, SettlementRecord s, BlockPos p) {
+        if(com.hkin.exiledsettlement.fortification.FortificationService.passage(s,p))return com.hkin.exiledsettlement.fortification.FortificationService.roadReady(level,s,p);
         if(com.hkin.exiledsettlement.building.MobRecoveryService.owns(s,p))return false;
         var bridge=BridgeService.owner(s,p);if(bridge!=null && bridge.accessSurfaces.contains(p))return BridgeService.ready(level,s,p);
         if(com.hkin.exiledsettlement.terrain.TerrainService.pendingAt(level,s,p))return false;
@@ -267,18 +272,28 @@ public final class AutoRoadService {
         if (!ground.getFluidState().isEmpty() || !cover.isAir()
                 || !level.getBlockState(p.above(2)).isAir()) return false;
         if (s.buildings().stream().anyMatch(b -> b.active() && b.containsColumn(p))
-                || s.blueprints().stream().anyMatch(b -> b.terrainProject()==null && !b.cancellationQueued() && b.containsColumn(p))) return false;
+                || s.formalBlueprints().stream().anyMatch(b -> !b.cancellationQueued() && b.containsColumn(p))) return false;
         if (RoadSpaceData.get(level).contains(p) || plannedAt(s,p)) {
             if(RoadSurfaceProfile.usable(level,p))return true;
         }
-        var owner=s.terrain().cells.get(p);var publicProject=owner==null?null:s.terrain().projects.get(owner);var goal=publicProject==null?null:publicProject.template().placementAt(p);
-        return natural(ground) || ground.is(Blocks.DIRT_PATH) || goal!=null && !goal.state().isAir() && com.hkin.exiledsettlement.terrain.TerrainService.satisfied(ground,goal.state()) && AdaptiveRoadService.walkSurface(level,p);
+        if (natural(ground) || ground.is(Blocks.DIRT_PATH)) return true;
+        var owner = s.terrain().cells.get(p);
+        var project = owner == null ? null : s.terrain().projects.get(owner);
+        var goal = project == null ? null : project.placementAt(p);
+        return goal!=null && !goal.state().isAir() && com.hkin.exiledsettlement.terrain.TerrainService.satisfied(ground,goal.state()) && AdaptiveRoadService.walkSurface(level,p);
     }
-    public static boolean laidCell(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos p){
-        if(!RoadSpaceData.get(level).contains(p) || !RoadEarthworkService.surfaceReady(level,s,route,p))return false;
-        var bridge=BridgeService.owner(s,p);
-        if(bridge!=null && bridge.accessSurfaces.contains(p))return BridgeService.ready(level,s,p);
-        return PlayerRoadEdits.retained(level,p) || !natural(level.getBlockState(p));
+    /** Paving already present is a different fact from a clear avenue.
+     * A fallen tree, a new vine or a missing neighbour cannot erase the
+     * first fact; none of them establishes the second. */
+    public static boolean pavementIntact(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos at){
+        if(!level.hasChunkAt(at) || !RoadSpaceData.get(level).contains(at))return false;
+        var bridge=BridgeService.owner(s,at);
+        if(bridge!=null && bridge.accessSurfaces.contains(at))return BridgeService.ready(level,s,at);
+        return (PlayerRoadEdits.retained(level,at) || !natural(level.getBlockState(at)))
+                && RoadEarthworkService.surfaceMatches(level,s,route,at);
+    }
+    public static boolean laidCell(ServerLevel level,SettlementRecord s,AutoRoadState.Route route,BlockPos at){
+        return pavementIntact(level,s,route,at) && RoadEarthworkService.surfaceReady(level,s,route,at);
     }
 
     private static boolean natural(BlockState state) {
@@ -326,7 +341,7 @@ public final class AutoRoadService {
 
     private static boolean wideNode(ServerLevel level, SettlementRecord s, BlockPos center, BlockPos start, BlockPos end) {
         if (AdaptiveRoadService.paidPassage(level,s,center)) return true;
-        if (center.distManhattan(start) <= 2 || center.distManhattan(end) <= 2) return true;
+        if (BridgeRoadConnections.throat(s,center,start,end)) return true;
         for (int dx=-1; dx<=1; dx++) for (int dz=-1; dz<=1; dz++) {
             BlockPos side=surface(level,s,center.getX()+dx,center.getZ()+dz,center.getY(),1);
             if (side==null) return false;
@@ -354,9 +369,13 @@ public final class AutoRoadService {
         return corridorCell(level,s,centerline,i,true);
     }
     static List<BlockPos> corridorCell(ServerLevel level, SettlementRecord s, List<BlockPos> centerline, int i,boolean endpointThroats) {
+        return corridorCell(level,s,centerline,i,endpointThroats,RoadColumnPlan.UNBOUND);
+    }
+    static List<BlockPos> corridorCell(ServerLevel level, SettlementRecord s, List<BlockPos> centerline,
+                                       int i, boolean endpointThroats, RoadColumnPlan columns) {
             var cells = new ArrayList<BlockPos>();
             BlockPos center=centerline.get(i);
-            if (!RoadEarthworkService.plannable(level,s,center)) return null;
+            if (!columns.accepts(center) || !RoadEarthworkService.plannable(level,s,center)) return null;
             cells.add(center);
             if(BridgeService.span(level,s,center)){
                 // Only the registered walking deck participates; never widen into rails or pillars.
@@ -366,22 +385,25 @@ public final class AutoRoadService {
                 return cells;
             }
             boolean passage=AdaptiveRoadService.fixedPassage(level,s,center);
-            boolean interfaceRow=passage || endpointThroats && (center.distManhattan(centerline.getFirst())<=2
-                    || center.distManhattan(centerline.getLast())<=2);
-            BlockPos previous=centerline.get(Math.max(0,i-1)), next=centerline.get(Math.min(centerline.size()-1,i+1));
-            boolean alongX=previous.getX()!=center.getX() || next.getX()!=center.getX();
-            boolean alongZ=previous.getZ()!=center.getZ() || next.getZ()!=center.getZ();
+            boolean interfaceRow=passage || endpointThroats
+                    && BridgeRoadConnections.throat(s,center,centerline.getFirst(),centerline.getLast());
+            var shape=RoadStrip.shape(centerline,i);
             for (int dx=-1;dx<=1;dx++) for (int dz=-1;dz<=1;dz++) {
-                if (dx==0 && dz==0) continue;
-                if (!(alongX && alongZ) && (alongX ? dx!=0 : dz!=0)) continue;
+                if (dx==0 && dz==0 || !shape.contains(dx,dz)) continue;
                 var aligned=center.offset(dx,0,dz);
                 // Ordinary rows have one grade across the whole width. Only an existing
                 // fixed passage or entrance throat may retain its original narrow seam.
                 var edited=RoadSpaceData.get(level).playerSurface(aligned);
-                BlockPos side=edited!=null && PlayerRoadEdits.retained(level,edited)?edited:RoadEarthworkService.plannable(level,s,aligned)?aligned:interfaceRow?surface(level,s,aligned.getX(),aligned.getZ(),center.getY(),1):null;
+                // The edge of a road is a cross section of the same walking
+                // surface. A cheap, isolated surface one block above/below
+                // this row is never a substitute for a missing shoulder.
+                BlockPos side=edited!=null && PlayerRoadEdits.retained(level,edited)?edited
+                        :RoadEarthworkService.plannable(level,s,aligned)?aligned:null;
+                if(side!=null && !columns.accepts(side))side=null;
+            if(side!=null && side.getY()!=center.getY()
+                        && !RoadSurfaceProfile.crosses(level,center,side))side=null;
                 if (side==null) {
-                    if(passage)continue;
-                    if (endpointThroats && (center.distManhattan(centerline.getFirst())<=2 || center.distManhattan(centerline.getLast())<=2)) continue;
+                    if(interfaceRow)continue;
                     return null;
                 }
                 if(!interfaceRow && side.getY()!=center.getY())return null;
@@ -408,9 +430,39 @@ public final class AutoRoadService {
         return s.creativeCoreInstalled() ? new ToolSource(null, Items.WOODEN_SHOVEL) : null;
     }
 
+    private static boolean openJob(SettlementRecord s,AutoRoadState.Route job) {
+        return !job.suppressed && job.progress < job.cells.size() && routeAllowed(s,job);
+    }
+
+    /** A commissioned crossing can outlive its construction marker.
+     * Count open approach work even while a column is waiting for space.
+     * Paving still waits for a real dry work face and available stock. */
+    public static boolean needsCrossingCrew(ServerLevel level,SettlementRecord s) {
+        if(!allowed(s))return false;
+        for(var job:s.autoRoads().routes.values()){
+            if(!openJob(s,job) || !level.hasChunkAt(job.entrance))continue;
+            if(!job.manualBridge && !BridgeRoadConnections.crossing(s,job))continue;
+            if(parentValid(level,s,job) || !job.repairs.isEmpty())return true;
+        }
+        return false;
+    }
+
     /** Called only after normal construction, repair and logistics had the opportunity to claim this worker. */
     public static boolean assign(ServerLevel level, SettlementRecord s, CitizenRecord c, Set<BlockPos> claimed) {
         return assign(level,s,c,claimed,false);
+    }
+    /** A sort is a pure query: overlapping routes count the same live target on every owning route. */
+    private static Map<AutoRoadState.Route,Double> assignmentLoads(SettlementRecord s) {
+        var loads=new IdentityHashMap<AutoRoadState.Route,Double>();
+        var targets=new HashMap<BlockPos,Integer>();
+        for(var resident:s.citizens())if(resident.workState()==CitizenWorkState.TO_ROAD && resident.targetPosition()!=null)
+            targets.merge(resident.targetPosition(),1,Integer::sum);
+        for(var route:s.autoRoads().routes.values()) {
+            long count=0;
+            for(var target:targets.entrySet())if(route.containsCell(target.getKey()))count+=target.getValue();
+            loads.put(route,count/Math.max(1D,Math.ceil((route.cells.size()-route.completed.cardinality())/32D)));
+        }
+        return loads;
     }
     public static boolean assign(ServerLevel level, SettlementRecord s, CitizenRecord c, Set<BlockPos> claimed,boolean priorityOnly) {
         if (com.hkin.exiledsettlement.debug.ConstructionDebugService.workEnabled(level,s))return false;
@@ -421,22 +473,24 @@ public final class AutoRoadService {
                 || c.preferredWorksiteId() != null) return false;
         var capacity=com.hkin.exiledsettlement.terrain.OptionalWorkBudget.snapshot(s);
         var motherCounts=com.hkin.exiledsettlement.citizen.WorkTaskService.counts(s);
+        var assignmentLoads=assignmentLoads(s);
         var jobs=state.routes.values().stream().filter(r->{var parent=s.blueprint(r.building);return !priorityOnly || com.hkin.exiledsettlement.citizen.WorkTaskService.building(s,parent)
                 && motherCounts.getOrDefault(parent.id(),0)<com.hkin.exiledsettlement.citizen.WorkTaskService.defaultWorkers(parent);})
                 .sorted(Comparator.comparingInt((AutoRoadState.Route r)->r.repairs.isEmpty()?1:0).thenComparingInt((AutoRoadState.Route r)->{var parent=s.blueprint(r.building);return com.hkin.exiledsettlement.citizen.WorkTaskService.building(s,parent)
-                    && motherCounts.getOrDefault(parent.id(),0)<com.hkin.exiledsettlement.citizen.WorkTaskService.defaultWorkers(parent)?0:1;}).thenComparingDouble((AutoRoadState.Route r)->
-                s.citizens().stream().filter(other->other.workState()==CitizenWorkState.TO_ROAD && r.containsCell(other.targetPosition())).count()
-                        /Math.max(1D,Math.ceil((r.cells.size()-r.completed.cardinality())/32D)))
+                    && motherCounts.getOrDefault(parent.id(),0)<com.hkin.exiledsettlement.citizen.WorkTaskService.defaultWorkers(parent)?0:1;}).thenComparingDouble(assignmentLoads::get)
                 .thenComparingDouble(r->r.entrance.distSqr(c.lastPosition()))).toList();
         for (var job : jobs) {
-            if (job.suppressed || job.progress >= job.cells.size() || !routeAllowed(s,job)) continue;
+            if (!openJob(s,job)) continue;
             if(BridgeRoadConnections.bridge(s,job.building)!=null && !RoadEarthworkService.accessBlocker(level,s,job).isEmpty()){
                 job.status="先接通桥端落脚面，再铺设道路";continue;
             }
             var b = s.building(job.building);
             boolean validParent=parentValid(level,s,job);
             if (!validParent && job.repairs.isEmpty()) { job.status = "建筑或入口已改变，等待重新接路；保留已建道路"; continue; }
-            while (job.progress < job.cells.size() && laidCell(level,s,job,job.cells.get(job.progress))) job.progress++;
+            while (job.progress < job.cells.size() && laidCell(level,s,job,job.cells.get(job.progress))) {
+                job.completed.set(job.progress);
+                job.advance();
+            }
             if (job.progress == job.cells.size()) { job.status = "连接完成"; continue; }
             BlockPos target = null;
             for(int i=job.repairs.nextSetBit(job.progress);i>=0 && i<job.cells.size();i=job.repairs.nextSetBit(i+1)){
@@ -492,7 +546,7 @@ public final class AutoRoadService {
         // A dirt path is 1/16 block lower than dirt. Keep the existing, collision-checked
         // one-cell movement controller active across polls when vanilla cannot cross that seam.
         if (entity.hasActiveConstructionMovement() && !com.hkin.exiledsettlement.blueprint.TimedConstructionService.columnArrived(level,entity,c.targetPosition())) {
-            WORK.remove(c); entity.continueConstructionStep(.65D);
+            entity.continueConstructionStep(.65D);
             job.status = "工人正在跨过路面接缝"; return;
         }
         // Snow hides the ground from the reach check. Shovel it on site before working the dirt.
@@ -504,21 +558,21 @@ public final class AutoRoadService {
             }
             int slot = shovelSlot(c);
             var snow = level.getBlockState(standing);
+            if(!job.effort.ready(level,c,job.id,standing,ConstructionEffort.Action.COVER,
+                    Blocks.AIR.defaultBlockState(),5,CitizenToolSpeed.multiplier(c,c.inventoryItem(slot))))return;
             var drops = Block.getDrops(snow, level, standing, null, entity, c.inventoryItem(slot));
             if (level.destroyBlock(standing, false, entity)) {
                 for (var drop : drops) {
-                    var excess = c.insertIntoInventory(drop);
+                    var excess = com.hkin.exiledsettlement.citizen.ResidentIntake.salvage(s,c,null,standing,drop);
                     if (!excess.isEmpty()) Block.popResource(level, standing, excess);
                 }
                 c.damageInventoryItem(slot, 1);
                 entity.swing(InteractionHand.MAIN_HAND);
                 data.touch(); job.status = "工人已清除路面雪层";
             }
-            WORK.remove(c); return;
+            return;
         }
         if (!com.hkin.exiledsettlement.blueprint.TimedConstructionService.columnArrived(level,entity,c.targetPosition())) {
-            TIMED_WORK.remove(c);
-            WORK.remove(c);
             String failure = entity.navigateTo(standing, .65D);
             if (("NO_PATH".equals(failure) || "STUCK".equals(failure))
                     && entity.beginAdjacentConstructionMovement(standing, .65D)) failure = "";
@@ -531,12 +585,13 @@ public final class AutoRoadService {
                     failure == null ? "" : failure); return;
         }
         entity.stopSettlementNavigation();
-        long now=level.getGameTime();TIMED_WORK.putIfAbsent(c,now);
         entity.swing(InteractionHand.MAIN_HAND);
         activity(data, c, entity, CitizenActivity.ROAD_BUILDING, ""); job.status = "正在铺设土径";
-        if (now-TIMED_WORK.get(c)<com.hkin.exiledsettlement.citizen.CitizenToolSpeed.interval(c,com.hkin.exiledsettlement.blueprint.TimedConstructionService.INTERVAL)) return;
+        if(!job.effort.ready(level,c,job.id,c.targetPosition(),ConstructionEffort.Action.PAVE,
+                Blocks.DIRT_PATH.defaultBlockState(),com.hkin.exiledsettlement.blueprint.TimedConstructionService.INTERVAL,
+                CitizenToolSpeed.multiplier(c)))return;
         var result = layCell(level, s, c, entity, c.targetPosition());
-        if (!result.success()) { job.status = result.reason(); activity(data, c, entity, CitizenActivity.BLOCKED, "ROAD_BLOCKED"); WORK.remove(c); return; }
+        if (!result.success()) { job.status = result.reason(); activity(data, c, entity, CitizenActivity.BLOCKED, "ROAD_BLOCKED"); return; }
         job.mark(c.targetPosition()); job.status = job.progress == job.cells.size() ? "连接完成" : "继续铺路";
         data.touch(); finish(level, data, c, entity);
     }
@@ -558,15 +613,19 @@ public final class AutoRoadService {
             com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"road_reuse",p,level.getBlockState(p).getBlock().asItem().toString(),0);
             return OperationResult.success(0);
         }
-        var snapshot = BlockSnapshot.create(level.dimension(), level, p, Block.UPDATE_CLIENTS);
-        if (!PlayerRoadEdits.retained(level,p) && natural(level.getBlockState(p)) && !level.setBlock(p, Blocks.DIRT_PATH.defaultBlockState(), Block.UPDATE_ALL))
-            return OperationResult.failure("路面放置失败");
-        if (EventHooks.onBlockPlace(worker, snapshot, Direction.UP)) {
-            snapshot.restore(Block.UPDATE_ALL); return OperationResult.failure("领地保护拒绝修路");
+        try(var intent=s.construction.start(level,s,state.routeAt(p).id,"paving",p,Blocks.DIRT_PATH.defaultBlockState(),null,0)){
+            if(!intent.ready())return OperationResult.failure("施工记录待核对");
+            var snapshot = BlockSnapshot.create(level.dimension(), level, p, Block.UPDATE_CLIENTS);
+            if (!PlayerRoadEdits.retained(level,p) && natural(level.getBlockState(p)) && !level.setBlock(p, Blocks.DIRT_PATH.defaultBlockState(), Block.UPDATE_ALL))
+                return OperationResult.failure("路面放置失败");
+            if (EventHooks.onBlockPlace(worker, snapshot, Direction.UP)) {
+                snapshot.restore(Block.UPDATE_ALL); return OperationResult.failure("领地保护拒绝修路");
+            }
+            RoadSpaceData.get(level).addAll(List.of(p), RoadTier.LEVEL_1);
+            c.damageInventoryItem(slot, 1); state.spent++;
+            com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"road_lay",p,level.getBlockState(p).getBlock().asItem().toString(),1);
+            intent.commit();
         }
-        RoadSpaceData.get(level).addAll(List.of(p), RoadTier.LEVEL_1);
-        c.damageInventoryItem(slot, 1); state.spent++;
-        com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"road_lay",p,level.getBlockState(p).getBlock().asItem().toString(),1);
         return OperationResult.success(1);
     }
 
@@ -605,8 +664,7 @@ public final class AutoRoadService {
     }
 
     private static void finish(ServerLevel level, SettlementSavedData data, CitizenRecord c, SettlementCitizenEntity e) {
-        TIMED_WORK.remove(c);
-        WORK.remove(c); WarehouseInventoryService.releaseInteractionPosition(level, e);
+        WarehouseInventoryService.releaseInteractionPosition(level, e);
         SettlementCoreInteractionService.release(level, e);
         if (c.clearWork()) data.touch(); e.stopSettlementNavigation();
         CitizenEquipmentService.syncVisibleEquipment(c, e); e.setActivity(CitizenActivity.IDLE);
@@ -729,8 +787,8 @@ public final class AutoRoadService {
         for(var p:s.terrain().projects.values())if(BridgeRoadConnections.bridge(s,p.id)!=null){
             var ends=BridgeRoadConnections.entrances(s,p.id);
             long registered=p.accessSurfaces.stream().filter(RoadSpaceData.get(level)::contains).count();
-            lines.add("桥面路网 "+registered+"/"+p.accessSurfaces.size()+"格；端一 "+ends.getFirst().toShortString()+"："+BridgeRoadConnections.portStatus(s,p.id,ends.getFirst())
-                    +"；端二 "+ends.getLast().toShortString()+"："+BridgeRoadConnections.portStatus(s,p.id,ends.getLast()));
+            lines.add("桥面路网 "+registered+"/"+p.accessSurfaces.size()+"格；端一 "+ends.getFirst().toShortString()+"："+BridgeRoadConnections.portStatus(level,s,p.id,ends.getFirst())
+                    +"；端二 "+ends.getLast().toShortString()+"："+BridgeRoadConnections.portStatus(level,s,p.id,ends.getLast()));
         }
         lines.add("装饰性模块禁放区同时禁止自动修路；明确撤销的路线不重建。普通挖除、换料会复查并继续维护；需要固定路线请使用手动画路功能。");
         for (var r : state.routes.values().stream().filter(r -> r.suppressed || r.progress < r.cells.size()).limit(8).toList()) {

@@ -47,7 +47,7 @@ public final class BrickKilnGameTests {
     @GameTest(templateNamespace="exiledsettlement_kiln",template="empty")
     public static void catalogRotationsFacilitiesAndRealBodyClearance(GameTestHelper h) {
         h.assertTrue(Arrays.stream(SettlementCoreMenu.BUILDING_CATALOG).filter(e->e.type()==BuildingType.BRICK_KILN).count()==1,"Kiln missing or duplicate");
-        h.assertTrue(SettlementCoreMenu.BUILDING_CATALOG.length==24,"Unrelated catalog changed");
+        h.assertTrue(SettlementCoreMenu.BUILDING_CATALOG.length==24 + com.hkin.exiledsettlement.decoration.DecorationCatalog.ENTRIES.size(),"Unexpected catalog size");
         h.assertTrue(CitizenProfession.CHEF.ordinal()==12 && BuildingType.CHURCH.ordinal()==36,"Historical ordinals changed");
         int index=0;
         for(var facing:Direction.Plane.HORIZONTAL) {

@@ -53,15 +53,15 @@ public final class TerrainEvolveCommands {
             source.sendFailure(Component.translatable("error.exiledsettlement.no_settlement"));return 0;
         }
         if(value!=null && value==-1){
-            var result=InstantTerrainService.enable(level,settlement);
-            if(result!=null)source.sendSuccess(()->Component.translatable("message.exiledsettlement.debug.terrain_evolve.finished",
-                    result.columns(),result.changedBlocks(),result.roadCells(),result.failedRoads(),result.planningMillis(),result.totalMillis()),true);
+            InstantTerrainService.enable(level,settlement);
             source.sendSuccess(()->InstantTerrainService.statusMessage(level,settlement),true);
-            return result==null?0:Math.max(1,result.changedBlocks());
+            source.sendSuccess(()->TerrainEvolveDebugService.instantStatus(level,settlement),false);
+            return 1;
         }
         if(value!=null && (value==-2 || value==-3)){
             if(value==-2)InstantTerrainService.disable(level,settlement);
             source.sendSuccess(()->InstantTerrainService.statusMessage(level,settlement),value==-2);
+            if(value==-3)source.sendSuccess(()->TerrainEvolveDebugService.instantStatus(level,settlement),false);
             return InstantTerrainService.enabled(level,settlement)?1:0;
         }
         if(value!=null && value==0)InstantTerrainService.disable(level,settlement);
@@ -75,6 +75,7 @@ public final class TerrainEvolveCommands {
                 multiplier,TerrainEvolveDebugService.steps(level,settlement),state,terrain.publicGround.status);
         source.sendSuccess(()->message,value!=null);
         source.sendSuccess(()->InstantTerrainService.statusMessage(level,settlement),false);
+        if(InstantTerrainService.enabled(level,settlement))source.sendSuccess(()->TerrainEvolveDebugService.instantStatus(level,settlement),false);
         return multiplier;
     }
 }

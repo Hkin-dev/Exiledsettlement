@@ -15,7 +15,7 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /** The icons and hover details retain each potion's complete contents. */
-public final class BrewingProductScreen extends Screen {
+public final class BrewingProductScreen extends SettlementPanel {
     private static final int WIDTH = 380;
     private static final int HEIGHT = 314;
     private static final int PAGE_SIZE = 6;
@@ -57,16 +57,16 @@ public final class BrewingProductScreen extends Screen {
 
     @Override
     protected void init() {
-        int left = width / 2 - WIDTH / 2, top = height / 2 - HEIGHT / 2;
+        int left = viewWidth() / 2 - WIDTH / 2, top = viewHeight() / 2 - HEIGHT / 2;
         String[] groups = {"normal", "splash", "lingering"};
         for (int index = 0; index < groups.length; index++) {
             final int group = index;
-            var button = addRenderableWidget(Button.builder(
+            var button = addRenderableWidget(SettlementStyle.tab(Button.builder(
                     Component.translatable("gui.exiledsettlement.brewing." + groups[index]), ignored -> {
                         category = group;
                         page = 0;
                         rebuildWidgets();
-                    }).bounds(left + 12 + index * 120, top + 31, 116, 20).build());
+                    }).bounds(left + 12 + index * 120, top + 31, 116, 20).build()));
             button.active = category != group;
         }
         List<ResourceLocation> products = products();
@@ -77,7 +77,7 @@ public final class BrewingProductScreen extends Screen {
             ResourceLocation id = products.get(index);
             Component label = Component.empty().append(id.equals(selected) ? "✓ " : "").append(productName(id));
             addRenderableWidget(Button.builder(label, ignored -> {
-                minecraft.setScreen(parent);
+                minecraft.popGuiLayer();
                 select.accept(id);
             }).bounds(left + 38, top + 74 + (index - start) * 26, 328, 23).build());
         }
@@ -92,22 +92,22 @@ public final class BrewingProductScreen extends Screen {
         }).bounds(left + 254, top + 241, 30, 20).build());
         next.active = page + 1 < pages;
         addRenderableWidget(Button.builder(Component.translatable("gui.back"), ignored -> onClose())
-                .bounds(width / 2 - 50, top + 277, 100, 20).build());
+                .bounds(viewWidth() / 2 - 50, top + 277, 100, 20).build());
     }
 
     @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
-        int left = width / 2 - WIDTH / 2, top = height / 2 - HEIGHT / 2;
-        renderBackground(graphics, mouseX, mouseY, partialTick);
-        graphics.fill(left, top, left + WIDTH, top + HEIGHT, 0xEE201C18);
-        graphics.drawCenteredString(font, title, width / 2, top + 13, 0xFFFFFFFF);
-        graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.brewing.picker_hint"),
-                width / 2, top + 57, 0xFFD6CBB9);
+    protected void renderPanel(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+        int left = viewWidth() / 2 - WIDTH / 2, top = viewHeight() / 2 - HEIGHT / 2;
+
+        SettlementStyle.frame(graphics,left,top,WIDTH,HEIGHT,29);
+        SettlementStyle.heading(graphics,font,title.getString(),viewWidth()/2,top+10,WIDTH-24);
+        SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.brewing.picker_hint"),
+                viewWidth() / 2, top + 57, SettlementStyle.SUB);
         List<ResourceLocation> products = products();
         int pages = Math.max(1, (products.size() + PAGE_SIZE - 1) / PAGE_SIZE);
-        graphics.drawCenteredString(font, Component.translatable("gui.exiledsettlement.brewing.page", page + 1, pages),
-                width / 2, top + 247, 0xFFFFFFFF);
-        super.render(graphics, mouseX, mouseY, partialTick);
+        SettlementStyle.centered(graphics,font, Component.translatable("gui.exiledsettlement.brewing.page", page + 1, pages),
+                viewWidth() / 2, top + 247, SettlementStyle.INK);
+        drawWidgets(graphics, mouseX, mouseY, partialTick);
         int start = page * PAGE_SIZE, end = Math.min(products.size(), start + PAGE_SIZE);
         ItemStack hovered = ItemStack.EMPTY;
         for (int index = start; index < end; index++) {
@@ -120,6 +120,6 @@ public final class BrewingProductScreen extends Screen {
         if (!hovered.isEmpty()) graphics.renderTooltip(font, hovered, mouseX, mouseY);
     }
 
-    @Override public void onClose() { minecraft.setScreen(parent); }
+    @Override public void onClose() { minecraft.popGuiLayer(); }
     @Override public boolean isPauseScreen() { return false; }
 }

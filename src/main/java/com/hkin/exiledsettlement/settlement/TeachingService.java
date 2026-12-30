@@ -50,6 +50,12 @@ public final class TeachingService {
                 floors.isEmpty() ? 0 : 1, floors);
     }
 
+    static boolean benefits(CitizenRecord citizen) {
+        return citizen.alive() && !citizen.professionExperience().maxed(citizen.profession());
+    }
+    static boolean hasStudents(SettlementRecord town) {
+        return town.citizens().stream().anyMatch(TeachingService::benefits);
+    }
     public static boolean work(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
                                CitizenRecord teacher, SettlementCitizenEntity entity) {
         if (teacher.profession() != CitizenProfession.TEACHER || !teacher.canWork()
@@ -74,14 +80,16 @@ public final class TeachingService {
                 teacher.professionExperience().interrupt(); return true;
             }
             BlockPos previous = station;
+            try (var scope = ConstructionPlanningBudget.begin(entity, school.id())) {
             station = school.servicePositions().stream().filter(p -> !p.equals(previous))
                     .filter(p -> standingSpace(level, p) && entity.canStandAtPosition(p))
                     .sorted(Comparator.comparingDouble(p -> entity.distanceToSqr(Vec3.atBottomCenterOf(p))))
-                    .filter(p -> {
-                        if (entity.blockPosition().equals(p)) return true;
-                        var path = entity.getNavigation().createPath(p, 0);
-                        return path != null && path.canReach();
-                    }).findFirst().orElse(null);
+                    .filter(entity::hasReachablePathTo).findFirst().orElse(null);
+            } catch (ConstructionPlanningBudget.Deferred waiting) {
+                // CPU admission is not a failed school route. The pure query
+                // resumes with its memo; only real arrival below permits teaching.
+                teacher.professionExperience().interrupt(); return true;
+            }
             if (station != null) { STATIONS.put(teacher, station); ROUTE_RETRY.remove(teacher); }
             else { STATIONS.remove(teacher); ROUTE_RETRY.put(teacher, level.getGameTime() + 100); }
         }
@@ -98,11 +106,12 @@ public final class TeachingService {
         }
         if (teacher.professionExperience().teach(CommunityLifeService.day(level), level.getGameTime())) {
             List<CitizenRecord> eligible = settlement.citizens().stream()
-                    .filter(CitizenRecord::alive).filter(c -> !c.professionExperience().maxed(c.profession())).toList();
+                    .filter(TeachingService::benefits).toList();
             boolean awarded = false;
             if (!eligible.isEmpty()) {
                 CitizenRecord recipient = eligible.get(level.random.nextInt(eligible.size()));
                 awarded = recipient.professionExperience().addPoint(recipient.profession());
+                if(awarded) settlement.ledger().taught(teacher,school,recipient);
             }
             teacher.professionExperience().finishPoint(awarded);
         }

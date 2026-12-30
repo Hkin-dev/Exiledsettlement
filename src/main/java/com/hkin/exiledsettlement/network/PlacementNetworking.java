@@ -42,7 +42,7 @@ import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 import java.util.List;
 
 public final class PlacementNetworking {
-    private static final String NETWORK_VERSION = "30";
+    private static final String NETWORK_VERSION = "43";
     private static final BuildingSnapshotRequestLimiter BUILDING_SNAPSHOT_LIMITER = new BuildingSnapshotRequestLimiter();
 
     private PlacementNetworking() {
@@ -50,8 +50,16 @@ public final class PlacementNetworking {
 
     public static void registerPayloads(RegisterPayloadHandlersEvent event) {
         PayloadRegistrar registrar = event.registrar(NETWORK_VERSION);
+        registrar.playToServer(PlanFortificationPayload.TYPE,PlanFortificationPayload.STREAM_CODEC,
+                (p,c)->{if(c.player() instanceof ServerPlayer player)com.hkin.exiledsettlement.terrain.PlayerWorksService.selectFortification(player,p.layout());});
         registrar.playToClient(WorkTargetsPayload.TYPE,WorkTargetsPayload.STREAM_CODEC,
                 (payload,context)->com.hkin.exiledsettlement.client.ClientWorkTargets.receive(payload));
+        registrar.playToServer(WarehouseClickPayload.TYPE, WarehouseClickPayload.STREAM_CODEC, (click, context) -> {
+            if (context.player() instanceof ServerPlayer player
+                    && player.containerMenu instanceof com.hkin.exiledsettlement.building.WarehouseDisplayMenu menu
+                    && menu.containerId == click.menuId())
+                menu.clickDisplayedSlot(player, click.displayRevision(), click.slot(), click.button(), click.action());
+        });
         registrar.playToServer(WarehouseRequestPayload.TYPE,WarehouseRequestPayload.STREAM_CODEC,
                 (p,c)->{if(c.player() instanceof ServerPlayer player)com.hkin.exiledsettlement.building.WarehouseManagementService.request(player,p);});
         registrar.playToClient(WarehouseSnapshotPayload.TYPE,WarehouseSnapshotPayload.STREAM_CODEC,
@@ -167,8 +175,16 @@ public final class PlacementNetworking {
             return;
         }
         OperationResult<?> result = PlacementSessionService.place(player, payload.anchor(), payload.facing());
-        if (!result.success()) {
-            SettlementMessages.sendFailure(player, result.reason(), true);
+        if (!result.success()) placementFailure(player, result.reason());
+    }
+
+    private static void placementFailure(ServerPlayer player, String reason) {
+        // The order has already sent the missing items and quantities in chat.
+        // Clear the transient selection hint so it cannot cover the placement HUD.
+        if ("MATERIALS_MISSING".equals(reason)) {
+            player.displayClientMessage(net.minecraft.network.chat.Component.empty(), true);
+        } else {
+            SettlementMessages.sendFailure(player, reason, true);
         }
     }
 
@@ -176,7 +192,7 @@ public final class PlacementNetworking {
         if (!(context.player() instanceof ServerPlayer player)) return;
         OperationResult<?> result = PlacementSessionService.placeArea(
                 player, payload.first(), payload.second(), payload.facing());
-        if (!result.success()) SettlementMessages.sendFailure(player, result.reason(), true);
+        if (!result.success()) placementFailure(player, result.reason());
     }
 
     private static void handleCancel(CancelPlacementPayload payload, IPayloadContext context) {
@@ -290,13 +306,6 @@ public final class PlacementNetworking {
         int preferredWorkers = demolitionWorksite ? (int) settlement.citizens().stream()
                 .filter(CitizenRecord::alive)
                 .filter(citizen -> building.id().equals(citizen.preferredWorksiteId())).count() : 0;
-        int assignedWorkers = (int) settlement.citizens().stream()
-                .filter(CitizenRecord::alive)
-                .filter(citizen -> demolitionWorksite
-                        ? building.id().equals(citizen.targetBuildingId())
-                        && citizen.workState() == CitizenWorkState.TO_DEMOLITION
-                        : building.id().equals(citizen.workBuildingId()))
-                .count();
         java.util.List<CitizenRecord> assignedCitizens = settlement.citizens().stream()
                 .filter(CitizenRecord::alive)
                 .filter(citizen -> demolitionWorksite
@@ -304,6 +313,7 @@ public final class PlacementNetworking {
                         && citizen.workState() == CitizenWorkState.TO_DEMOLITION
                         : building.id().equals(citizen.workBuildingId()))
                 .toList();
+        int assignedWorkers = assignedCitizens.size();
         var siteBounds = new net.minecraft.world.phys.AABB(
                 net.minecraft.world.phys.Vec3.atLowerCornerOf(building.minCorner()),
                 net.minecraft.world.phys.Vec3.atLowerCornerOf(building.maxCorner().offset(1, 1, 1)))
@@ -404,25 +414,27 @@ public final class PlacementNetworking {
         if (building == null || !building.active()) {
             BlueprintRecord blueprint = settlement.blueprint(buildingId);
             if (blueprint == null) return;
+            if(!refreshOnly) {
+                var reason=com.hkin.exiledsettlement.fortification.FortificationConstruction.reason(player.serverLevel(),BlueprintTemplates.create(blueprint));
+                if(!reason.isEmpty())player.displayClientMessage(net.minecraft.network.chat.Component.literal(reason),false);
+            }
             PacketDistributor.sendToPlayer(player, new OpenBuildingManagementPayload(
                     settlement.id(), settlement.corePosition(), blueprintEntry(player.serverLevel(), settlement, blueprint),
                     settlement.toolStockLimit(), settlement.equipmentStockLimit(),
-                    java.util.List.of(), worksitePersonnel(settlement, blueprint.id()), refreshOnly));
+                    constructionShortages(settlement,blueprint), worksitePersonnel(settlement, blueprint.id()), refreshOnly,
+                    com.hkin.exiledsettlement.fortification.WallJunctions.summary(BlueprintTemplates.create(blueprint))));
             return;
         }
         java.util.List<OpenBuildingManagementPayload.InventoryEntry> inventory = (building.type().isStorage() || building.type()==BuildingType.MINE)
                 ? WarehouseInventoryService.summarize(player.serverLevel(), building).entrySet().stream()
                 .map(item -> new OpenBuildingManagementPayload.InventoryEntry(
-                        BuiltInRegistries.ITEM.getKey(item.getKey()), item.getValue(), 0, 0))
+                        BuiltInRegistries.ITEM.getKey(item.getKey()), item.getValue()))
                 .toList()
                 : building.type() == BuildingType.TOWN_HALL
                 ? com.hkin.exiledsettlement.settlement.SettlementInventoryLedgerService
-                .snapshot(player.serverLevel(), settlement).entrySet().stream()
-                .sorted(java.util.Map.Entry.comparingByKey(java.util.Comparator.comparing(ResourceLocation::toString)))
-                .map(item -> new OpenBuildingManagementPayload.InventoryEntry(item.getKey(), item.getValue(),
-                        settlement.producedTotals().getOrDefault(item.getKey(), 0),
-                        settlement.consumedTotals().getOrDefault(item.getKey(), 0)))
-                .toList()
+                .census(player.serverLevel(), settlement).entrySet().stream()
+                    .map(e -> new OpenBuildingManagementPayload.InventoryEntry(e.getKey(),e.getValue()))
+                    .toList()
                 : java.util.List.of();
         CitizenProfession staffingProfession = CitizenProfession.forWorkplace(building.type());
         java.util.List<OpenBuildingManagementPayload.PersonnelEntry> personnel = building.demolitionQueued()
@@ -449,7 +461,18 @@ public final class PlacementNetworking {
                 .toList();
         PacketDistributor.sendToPlayer(player, new OpenBuildingManagementPayload(
                 settlement.id(), settlement.corePosition(), entry(player, settlement, building),
-                settlement.toolStockLimit(), settlement.equipmentStockLimit(), inventory, personnel, refreshOnly));
+                settlement.toolStockLimit(), settlement.equipmentStockLimit(), inventory, personnel, refreshOnly,
+                com.hkin.exiledsettlement.fortification.FortificationService.type(building.type())
+                        ?com.hkin.exiledsettlement.fortification.WallJunctions.summary(BlueprintTemplates.createForBuilding(building))
+                        :building.type()==BuildingType.MINE?com.hkin.exiledsettlement.building.MineWaterproofingService.summary(building):""));
+    }
+
+    static java.util.List<OpenBuildingManagementPayload.InventoryEntry> constructionShortages(
+            SettlementRecord settlement,BlueprintRecord site) {
+        var waits = com.hkin.exiledsettlement.citizen.CitizenWorkService.materialWaits(settlement,site);
+        return com.hkin.exiledsettlement.blueprint.PrimaryMaterials.display(waits,site.primaryMaterials())
+                .entrySet().stream().limit(512).map(e->new OpenBuildingManagementPayload.InventoryEntry(
+                        BuiltInRegistries.ITEM.getKey(e.getKey()),e.getValue())).toList();
     }
 
     private static java.util.List<OpenBuildingManagementPayload.PersonnelEntry> worksitePersonnel(
@@ -502,7 +525,11 @@ public final class PlacementNetworking {
         }
         if (blueprint != null) {
             boolean changed = switch (payload.action()) {
-                case CANCEL_CONSTRUCTION -> BlueprintService.cancelConstruction(settlement, blueprint);
+                case CANCEL_CONSTRUCTION -> {
+                    boolean cancelled=BlueprintService.cancelConstruction(settlement, blueprint);
+                    settlement.refundConstruction(player.serverLevel());
+                    yield cancelled;
+                }
                 case TOGGLE_GROUND -> com.hkin.exiledsettlement.region.RegionGroundService.toggle(settlement,blueprint.id());
                 case SET_WORKSITE_MODE -> false; // Handled transactionally above.
                 default -> false;
@@ -526,6 +553,7 @@ public final class PlacementNetworking {
             }
         }
         boolean changed = switch (payload.action()) {
+            case INSPECT_FORTIFICATION -> com.hkin.exiledsettlement.fortification.WallJunctions.inspectRepair(player.serverLevel(),building);
             case QUEUE_DEMOLITION -> settlement.queueBuildingDemolition(building.id());
             case DEPOSIT_ALL -> depositAll(player, building);
             case WITHDRAW_STACK -> withdraw(player, building, payload.itemId());

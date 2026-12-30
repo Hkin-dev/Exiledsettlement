@@ -215,6 +215,10 @@ public final class CitizenClothingService {
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"creative_core_garment",s.corePosition(),wanted.toString(),1);
         data.touch();
     }
+    private static void addSpace(Set<BlockPos> stations,BlockPos at){
+        stations.add(at);
+        for(var d:Direction.Plane.HORIZONTAL)stations.add(at.relative(d));
+    }
     public static boolean warm(ServerLevel level,SettlementSavedData data,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e) {
         var t=c.thermal();var home=s.building(c.homeBuildingId());long now=level.getGameTime();
         Item wanted=desired(c,level);
@@ -230,7 +234,7 @@ public final class CitizenClothingService {
         if(home!=null && home.active() && home.operational()) {
             if(home.contains(e.blockPosition()) && CitizenTemperatureService.sheltered(level,e.blockPosition())) {
                 if(!HomeHeatData.get(level).warm(home.id(),now) && c.hasInventoryItem(fuel)) {
-                    c.extractInventoryItem(fuel,1);HomeHeatData.get(level).light(home.id(),now);s.community().coldFuelBurned++;data.touch();
+                    CitizenTemperatureService.light(level,s,home,c);data.touch();
                 }
                 if(HomeHeatData.get(level).warm(home.id(),now)) {
                     e.stopSettlementNavigation();c.setActivity(CitizenActivity.WARMING,"住宅正在供热，体温逐渐恢复");e.setActivity(CitizenActivity.WARMING);return true;
@@ -247,18 +251,27 @@ public final class CitizenClothingService {
                     fetch(level,s,c,e,fuel,1);data.touch();return true;
                 }
             }
-            var points=new ArrayList<BlockPos>();
-            if(c.bedPosition()!=null)points.add(c.bedPosition());
-            for(var entrance:BlueprintTemplates.createForBuilding(home).entrances())points.add(entrance.position().relative(entrance.outward().getOpposite()));
-            BlockPos reachable=points.stream().filter(e::canStandAtPosition).filter(e::hasReachablePathTo)
-                    .min(Comparator.comparingDouble(p->p.distSqr(e.blockPosition()))).orElse(null);
+            // An entrance is a route hint, not evidence of a roof. The
+            // destination must satisfy the same physical predicate as
+            // warming at home. Treat nearby floor next to a bed as a
+            // station as well; a bed itself can be occupied.
+            var points=new LinkedHashSet<BlockPos>();
+            if(c.bedPosition()!=null)addSpace(points,c.bedPosition());
+            for(var entrance:BlueprintTemplates.entrancesForBuilding(home))
+                addSpace(points,entrance.position().relative(entrance.outward().getOpposite()));
+            for(var p:home.servicePositions())addSpace(points,p);
+            BlockPos reachable=e.findReachableStation(points.stream()
+                    .filter(p->level.hasChunkAt(p) && home.contains(p) && !s.community().danger(p))
+                    .filter(p->CitizenTemperatureService.sheltered(level,p))
+                    .filter(e::canStandAtPosition)
+                    .sorted(Comparator.comparingDouble(p->p.distSqr(e.blockPosition()))).toList());
             if(reachable!=null) {
                 CommunityLifeService.move(c,e,reachable,CitizenActivity.WARMING,HomeHeatData.get(level).warm(home.id(),now)||c.hasInventoryItem(fuel)?"携带燃料回家取暖":"住宅缺燃料，先避风");return true;
             }
         }
         // A failed home route must not strand a cold resident outside indefinitely.
         for(var b:s.buildings())if(b.active() && b.operational() && BlueprintTemplates.supports(b.type()) && !s.community().danger(b.position())) {
-            for(var entrance:BlueprintTemplates.createForBuilding(b).entrances()) {
+            for(var entrance:BlueprintTemplates.entrancesForBuilding(b)) {
                 var at=entrance.position().relative(entrance.outward().getOpposite());
                 if(CitizenTemperatureService.sheltered(level,at) && e.canStandAtPosition(at) && e.hasReachablePathTo(at)) {
                     CommunityLifeService.move(c,e,at,CitizenActivity.WARMING,"住宅路线不可达，先到附近建筑避风");return true;
@@ -277,10 +290,18 @@ public final class CitizenClothingService {
         var t=c.thermal();
         float environment=Math.max(5,CitizenTemperatureService.ambient(level,bed)+6);
         float felt=environment-t.wet*8+insulation(t.garment,t.wet,0);
-        return 37-Math.max(0,12-felt)*.11F>=ThermalSettings.resume;
+        float equilibrium=37-Math.max(0,12-felt)*.11F;
+        return equilibrium>CitizenTemperatureService.returnThreshold(equilibrium,true);
     }
     private static void consume(CitizenRecord c,Predicate<ItemStack> match,int count) {
         while(count>0){var part=c.extractInventoryItem(match,count);if(part.isEmpty())throw new IllegalStateException("Missing paid clothing material");count-=part.getCount();}
+    }
+    private static int fuelTarget(CitizenRecord c) {
+        return c.homeBuildingId()!=null && c.thermal().ambient<12?1:0;
+    }
+    public static boolean heatingFuel(ItemStack item) {return item.is(Items.COAL)||item.is(Items.CHARCOAL);}
+    public static int missingHeatingFuel(CitizenRecord c) {
+        return Math.max(0,fuelTarget(c)-count(c,CitizenClothingService::heatingFuel));
     }
     public static int reserved(CitizenRecord c,int slot) {
         var stack=c.inventoryItem(slot);Predicate<ItemStack> match;int reserve;
@@ -288,10 +309,12 @@ public final class CitizenClothingService {
         if(c.life().task.equals("tailor:wool") && stack.is(ItemTags.WOOL)){match=s->s.is(ItemTags.WOOL);reserve=4;}
         else if(c.life().task.equals("tailor:leather") && stack.is(Items.LEATHER)){match=s->s.is(Items.LEATHER);reserve=4;}
         else if(c.life().task.startsWith("tailor:") && stack.is(Items.STRING)){match=s->s.is(Items.STRING);reserve=2;}
-        else if(c.homeBuildingId()!=null && c.thermal().ambient<12 && (stack.is(Items.COAL)||stack.is(Items.CHARCOAL))) {
-            match=s->s.is(Items.COAL)||s.is(Items.CHARCOAL);reserve=1;
+        else if(heatingFuel(stack)) {
+            match=CitizenClothingService::heatingFuel;reserve=fuelTarget(c);
         } else return 0;
-        for(int i=0;i<slot;i++)if(match.test(c.inventoryItem(i)))reserve-=c.inventoryItem(i).getCount();
+        int end=c.life().deliverySlots==0?slot:CitizenRecord.INVENTORY_SIZE;
+        for(int i=0;i<end && reserve>0;i++)if(c.life().reserveBefore(i,slot) && match.test(c.inventoryItem(i)))
+            reserve-=c.inventoryItem(i).getCount();
         return Math.min(stack.getCount(),Math.max(0,reserve));
     }
 }

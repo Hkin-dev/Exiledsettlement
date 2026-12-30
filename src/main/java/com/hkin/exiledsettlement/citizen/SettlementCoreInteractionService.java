@@ -82,7 +82,7 @@ public final class SettlementCoreInteractionService {
         CitizenNavigationReservationService.abandonStation(level, entity.getUUID(), level.getGameTime());
     }
 
-    private static List<BlockPos> interactionCandidates(
+    static List<BlockPos> interactionCandidates(
             ServerLevel level, BlockPos core, SettlementCitizenEntity entity
     ) {
         return ringCandidates(level, core, entity, 1, 4, true);

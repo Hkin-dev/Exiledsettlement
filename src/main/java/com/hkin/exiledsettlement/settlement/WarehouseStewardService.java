@@ -10,7 +10,6 @@ import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.*;
-import net.minecraft.world.item.crafting.*;
 import net.minecraft.world.level.block.*;
 import net.neoforged.neoforge.common.util.BlockSnapshot;
 import net.neoforged.neoforge.event.EventHooks;
@@ -218,7 +217,7 @@ public final class WarehouseStewardService {
             int missing=l.cookingInputCount-count(c,in);
             if(missing<=0)l.cookingStage=1;
             else {
-                if(!CommunityLifeService.atStorage(level,c,e,b,in,CitizenActivity.COOKING))return true;
+                if(!CommunityLifeService.atStorage(level,c,e,b,in,CitizenActivity.SORTING_STOCK))return true;
                 int allowed=missing;
                 if(l.task.equals(PREFIX+"compost"))allowed=Math.min(allowed,Math.max(0,stock(level,s,in)-seedReserve(level,s)));
                 if(allowed<=0){finish(level,data,c,e);return false;}
@@ -237,14 +236,22 @@ public final class WarehouseStewardService {
             }
         } else if(l.cookingStage==1) {
             if(l.task.equals(PREFIX+"discard")) {
-                if(!CommunityLifeService.atStorage(level,c,e,b,in,CitizenActivity.COOKING))return true;
+                if(!CommunityLifeService.atStorage(level,c,e,b,in,CitizenActivity.SORTING_STOCK))return true;
                 var rule=WarehouseInventoryService.stock(level,b).rule(id(in));
                 if(!rule.discard()){l.cookingStage=2;data.touch();return true;}
                 l.workTicks+=(int)(CitizenWorkService.WORK_INTERVAL_TICKS * c.professionExperience().multiplier(c.profession()));
                 if(l.workTicks>=100) {
                     int held=Math.min(l.cookingInputCount,count(c,in));
                     int n=Math.min(held,Math.max(0,WarehouseInventoryService.countItem(level,b,in)+held-rule.keep()));
-                    if(n>0){consumeInput(c,in,n);SaveAcceptanceService.action(level,c,"warehouse_discard",b.position(),id(in),n);}
+                    if(n>0){
+                        int left=n;
+                        for(int slot=0;slot<CitizenRecord.INVENTORY_SIZE && left>0;slot++){
+                            if(c.inventoryItem(slot).is(in))left-=c.extractInventorySlot(slot,left).getCount();
+                        }
+                        n-=left;
+                        s.ledger().record(TownLedger.Flow.DISCARD,c.id(),b.id(),in,n);
+                        SaveAcceptanceService.action(level,c,"warehouse_discard",b.position(),id(in),n);
+                    }
                     l.cookingOutputCount=held-n;
                     if(l.cookingOutputCount==0){finish(level,data,c,e);return true;}
                     l.cookingStage=2;
@@ -253,7 +260,7 @@ public final class WarehouseStewardService {
             }
             if(l.task.equals(PREFIX+"compost"))return compost(level,data,s,c,e);
             if(l.task.equals(PREFIX+"snow")){l.cookingStage=2;data.touch();return true;}
-            if(!CommunityLifeService.atStorage(level,c,e,b,in,CitizenActivity.COOKING))return true;
+            if(!CommunityLifeService.atStorage(level,c,e,b,in,CitizenActivity.SORTING_STOCK))return true;
             l.workTicks+=(int)(CitizenWorkService.WORK_INTERVAL_TICKS * c.professionExperience().multiplier(c.profession()));
             if(l.workTicks>=100) {
                 if(count(c,in)<l.cookingInputCount){l.cookingStage=0;l.workTicks=0;}
@@ -272,7 +279,6 @@ public final class WarehouseStewardService {
                         start(level,c,b,"personal",Items.WHEAT,3,Items.BREAD,1);data.touch();return true;
                     }
                     if(personal){finish(level,data,c,e);return true;}
-                    l.cookingStage=2;
                 } else CommunityLifeService.blocked(c,e,"仓管合成暂停：配方不匹配或产物无背包空间");
             }
         } else if(l.cookingStage==3 && l.task.equals(PREFIX+"compost")) {
@@ -284,13 +290,13 @@ public final class WarehouseStewardService {
             }
             var drops=level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class,
                     new net.minecraft.world.phys.AABB(l.stewardTarget).inflate(3),
-                    i -> i.getItem().is(Items.BONE_MEAL) && !i.hasPickUpDelay()
+                    i -> i.getItem().is(Items.BONE_MEAL) && ResidentIntake.available(i)
                             && CitizenInteractionRange.visible(e,i.blockPosition()));
             var drop=drops.stream().min(Comparator.comparingDouble(i -> i.distanceToSqr(e))).orElse(null);
-            if(drop!=null && c.inventoryCapacityFor(drop.getItem())>0) {
-                var rem=c.insertIntoInventory(drop.getItem().copyWithCount(1));
-                if(rem.isEmpty()){drop.getItem().shrink(1);if(drop.getItem().isEmpty())drop.discard();
-                    l.cookingStage=2;l.cookingOutputCount=1;SaveAcceptanceService.action(level,c,"steward_compost_pickup",drop.blockPosition(),id(out),1);}
+            if(drop!=null && ResidentIntake.take(s,c,e,drop,1)==1) {
+                l.cookingStage=2;
+                l.cookingOutputCount=1;
+                SaveAcceptanceService.action(level,c,"steward_compost_pickup",drop.blockPosition(),id(out),1);
             } else {
                 l.workTicks+=CitizenWorkService.WORK_INTERVAL_TICKS;
                 if(l.workTicks>=200)finish(level,data,c,e); // Another resident may already have picked up the real output.
@@ -298,7 +304,7 @@ public final class WarehouseStewardService {
         } else {
             int n=Math.min(l.cookingOutputCount,count(c,out));
             if(n<=0){finish(level,data,c,e);return false;}
-            var available=c.inventory().stream().filter(i -> i.is(out)).findFirst().orElse(ItemStack.EMPTY);
+            var available=c.inventoryItem(c.findInventorySlot(i -> i.is(out)));
             n=Math.min(n,available.getCount());
             ItemStack stack=available.copyWithCount(n);
             var dest=destination(level,s,c,stack,l.task.equals(PREFIX+"snow"));
@@ -323,47 +329,15 @@ public final class WarehouseStewardService {
                 && (!snow || overflow(b)) && WarehouseInventoryService.canAccept(level,b,stack))
                 .min(Comparator.comparingDouble(b -> b.position().distSqr(c.lastPosition()))).orElse(null);
     }
-    /** Native crafting recipe and a simulated post-consumption backpack, before any mutation. */
     public static boolean completeCraft(ServerLevel level,SettlementRecord s,CitizenRecord c) {
-        var l=c.life();Item in=item(l.cookingInput),out=item(l.cookingOutput);int n=l.cookingInputCount;
-        if(l.cookingStage!=1 || count(c,in)<n)return false;
-        var made=craftOutput(level,c);
-        if(made.isEmpty())return false;
-        int room=0,left=n;
-        for(var i:c.inventory()) {
-            int consume=i.is(in)?Math.min(left,i.getCount()):0;left-=consume;
-            if(i.isEmpty() || i.getCount()==consume)room+=made.getMaxStackSize();
-            else if(ItemStack.isSameItemSameComponents(i,made))room+=i.getMaxStackSize()-i.getCount();
-        }
-        if(room<made.getCount())return false;
-        consumeInput(c,in,n);
-        if(!c.insertIntoInventory(made).isEmpty())throw new IllegalStateException("Preflighted craft did not fit");
-        if(out==Items.BREAD)s.community().mealsProduced+=made.getCount();
-        l.cookingStage=2;return true;
+        var l=c.life();
+        return !FoodBatch.pantry(level,s,c,item(l.cookingInput),item(l.cookingOutput),false).isEmpty();
     }
-    /** A hungry resident eats the physical recipe result at the station, even with a full backpack. */
+    /** A hungry resident eats the physical recipe result at the counter, even with a full backpack. */
     public static ItemStack takeCraftedMeal(ServerLevel level,SettlementRecord s,CitizenRecord c) {
         var l=c.life();
-        if(!l.task.equals(PREFIX+"personal") || l.cookingStage!=1 || count(c,Items.WHEAT)<l.cookingInputCount)return ItemStack.EMPTY;
-        var made=craftOutput(level,c);
-        if(!made.is(Items.BREAD) || made.getCount()!=1)return ItemStack.EMPTY;
-        consumeInput(c,Items.WHEAT,l.cookingInputCount);s.community().mealsProduced++;l.cookingStage=2;return made;
-    }
-    private static void consumeInput(CitizenRecord c,Item in,int n) {
-        int left=n;while(left>0)left-=c.extractInventoryItem(i -> i.is(in),left).getCount();
-    }
-    private static ItemStack craftOutput(ServerLevel level,CitizenRecord c) {
-        var l=c.life();Item in=item(l.cookingInput),out=item(l.cookingOutput);int n=l.cookingInputCount;
-        int width=in==Items.WHEAT && out==Items.HAY_BLOCK?3:in==Items.WHEAT?3:1;
-        int height=out==Items.HAY_BLOCK?3:1;
-        List<ItemStack> inputs=new ArrayList<>();for(int i=0;i<width*height;i++)inputs.add(new ItemStack(in));
-        CraftingInput input=CraftingInput.of(width,height,inputs);
-        var recipe=level.getRecipeManager().getRecipeFor(RecipeType.CRAFTING,input,level).orElse(null);
-        if(recipe==null || n!=width*height)return ItemStack.EMPTY;
-        var made=recipe.value().assemble(input,level.registryAccess());
-        if(!made.is(out) || made.getCount()!=l.cookingOutputCount
-                || recipe.value().getRemainingItems(input).stream().anyMatch(i -> !i.isEmpty()))return ItemStack.EMPTY;
-        return made;
+        if(!l.task.equals(PREFIX+"personal"))return ItemStack.EMPTY;
+        return FoodBatch.pantry(level,s,c,item(l.cookingInput),item(l.cookingOutput),true);
     }
     private static boolean compost(ServerLevel level,SettlementSavedData data,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e) {
         var l=c.life();var p=l.stewardTarget;
@@ -374,7 +348,7 @@ public final class WarehouseStewardService {
             var stand=Direction.Plane.HORIZONTAL.stream().map(p::relative).filter(e::canStandAtPosition)
                     .min(Comparator.comparingDouble(q -> q.distSqr(c.lastPosition()))).orElse(null);
             if(stand==null){CommunityLifeService.blocked(c,e,"堆肥桶没有可达作业面");return true;}
-            CommunityLifeService.move(c,e,stand,CitizenActivity.COOKING,"");return true;
+            CommunityLifeService.move(c,e,stand,CitizenActivity.COMPOSTING,"");return true;
         }
         e.getNavigation().stop();var state=level.getBlockState(p);int value=state.getValue(ComposterBlock.LEVEL);
         if(value==7)return true;
@@ -397,13 +371,13 @@ public final class WarehouseStewardService {
             if(!seed.isEmpty())c.insertIntoInventory(seed);
             else {l.cookingInputCount--;SaveAcceptanceService.action(level,c,"steward_compost_seed",p,id(Items.WHEAT_SEEDS),1);}
         }
-        c.setActivity(CitizenActivity.COOKING,"");e.setActivity(CitizenActivity.COOKING);
+        c.setActivity(CitizenActivity.COMPOSTING,"");e.setActivity(CitizenActivity.COMPOSTING);
         data.touch();return true;
     }
     public static void finish(ServerLevel level,SettlementSavedData data,CitizenRecord c,SettlementCitizenEntity e) {
         c.life().clearTask();c.life().stewardTarget=null;WarehouseInventoryService.releaseInteractionPosition(level,e);data.touch();
     }
-    private static int count(CitizenRecord c,Item item){return c.inventory().stream().filter(i -> i.is(item)).mapToInt(ItemStack::getCount).sum();}
+    private static int count(CitizenRecord c,Item item){return c.availableItemCount(item);}
     private static String id(Item item){return BuiltInRegistries.ITEM.getKey(item).toString();}
     private static Item item(String id){var key=net.minecraft.resources.ResourceLocation.tryParse(id);return key==null?Items.AIR:BuiltInRegistries.ITEM.get(key);}
 

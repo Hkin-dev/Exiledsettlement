@@ -16,6 +16,7 @@ import java.util.*;
 /** Loaded-only, bounded life simulation. All resident transfers use the existing physical station API. */
 public final class CommunityLifeService {
     private CommunityLifeService() { }
+    private static final Map<CitizenRecord,Long> NEXT_RATION_REQUEST=new WeakHashMap<>();
     private static final Set<Item> FUELS = Set.of(Items.COAL, Items.CHARCOAL);
     private static final List<String> FOOD_GROUPS = List.of("grain", "vegetable", "fruit", "protein");
     private static final Map<CitizenRecord, Boolean> OVERRIDES = new WeakHashMap<>();
@@ -46,10 +47,24 @@ public final class CommunityLifeService {
         data.touch();
     }
     public static void prepareWork(ServerLevel level, SettlementSavedData data, SettlementRecord settlement) {
-        com.hkin.exiledsettlement.debug.ForceWorkDebugService.sync(level,settlement);
-        migrateCalendar(level, data, settlement);
+        prepareWork(level, data, settlement, false);
+    }
+
+    public static void prepareWork(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
+                                   boolean staggerResidents) {
+        long now = level.getGameTime();
+        int interval = CitizenWorkService.WORK_INTERVAL_TICKS;
+        if (!staggerResidents || now % interval == 0) {
+            com.hkin.exiledsettlement.debug.ForceWorkDebugService.sync(level, settlement);
+            migrateCalendar(level, data, settlement);
+        }
         for (var citizen : settlement.citizens()) {
+            if (staggerResidents && !com.hkin.exiledsettlement.util.TickCadence.due(now, citizen.id(), interval, 0)) continue;
             var entity = CitizenProjectionService.findProjection(level, citizen);
+            if (entity != null && !level.isPositionEntityTicking(entity.blockPosition())) {
+                OVERRIDES.remove(citizen);
+                continue;
+            }
             if(entity!=null && citizen.workerAccess.personalSource
                     && (citizen.workerAccess.block!=null || citizen.workerAccess.advance!=null)){
                 boolean allowed=citizen.canWork() && citizen.profession()==CitizenProfession.WORKER && !entity.isDefending()
@@ -61,7 +76,10 @@ public final class CommunityLifeService {
                 }
                 citizen.workerAccess.clear();
             }
-            OVERRIDES.put(citizen, entity != null && (CitizenInteractionService.held(entity) || personal(level, data, settlement, citizen, entity)));
+            OVERRIDES.put(citizen, entity != null && (CitizenInteractionService.held(entity)
+                    || com.hkin.exiledsettlement.citizen.WorksiteReturn.tick(level,data,settlement,citizen,entity)
+                    || com.hkin.exiledsettlement.citizen.HollowExit.personal(level,data,settlement,citizen,entity)
+                    || personal(level, data, settlement, citizen, entity)));
         }
     }
     public static long day(ServerLevel level) { return Math.max(0, level.getDayTime() / 24000L); }
@@ -84,7 +102,7 @@ public final class CommunityLifeService {
         var data = SettlementSavedData.get(level);
         HomeHeatData.get(level).clean(data.settlements().stream().flatMap(s->s.buildings().stream())
                 .filter(b->b.active() && b.type().isHouse()).map(BuildingRecord::id).collect(java.util.stream.Collectors.toSet()),level.getGameTime());
-        for (var settlement : data.settlements()) {
+        for (var settlement : data.simulation(level)) {
             if (!settlement.active() || !level.hasChunkAt(settlement.corePosition())) continue;
             tick(level, data, settlement);
         }
@@ -123,13 +141,14 @@ public final class CommunityLifeService {
             data.touch();
         }
         if (now < state.lastNeedTick) state.lastNeedTick = now;
-        if (now - state.lastNeedTick >= CommunityContent.needIntervalTicks) {
+        if (now - state.lastNeedTick >= (settlement.autonomous()?100:CommunityContent.needIntervalTicks)) {
             state.lastNeedTick = now;
             for (var citizen : settlement.citizens()) {
                 if (!citizen.alive()) continue;
                 if(com.hkin.exiledsettlement.debug.ForceWorkDebugService.forced(citizen))continue;
-                var entity = CitizenProjectionService.findProjection(level, citizen);
-                if (entity == null) continue; // No fabricated consumption/path completion for unloaded entities.
+                // At the edge of simulation an entity can be present but unable to take a single step to food.
+                var entity = CitizenProjectionService.findTickingProjection(level, citizen);
+                if (entity == null || settlement.autonomous() && !citizen.takeNeedPeriod(CommunityContent.needIntervalTicks)) continue;
                 citizen.adjustNeeds(-CommunityContent.nutritionLoss, 0, 0);
                 if (citizen.nutrition() == 0) {
                     citizen.adjustNeeds(0, 0, -2);
@@ -231,7 +250,7 @@ public final class CommunityLifeService {
         }
         if (settlement.aliveCitizenCount() >= settlement.level().populationCap()
                 || settlement.housingCapacity() <= settlement.aliveCitizenCount()) return;
-        int food = SettlementInventoryService.countCategory(level, settlement, WarehouseCategory.FOOD);
+        int food=FoodSupply.read(level,settlement).units();
         if (food < state.foodReserve + 12) return;
         for (var a : List.copyOf(settlement.citizens())) {
             var b = settlement.citizen(a.life().partner);
@@ -282,8 +301,17 @@ public final class CommunityLifeService {
     public static boolean personal(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
                                    CitizenRecord citizen, SettlementCitizenEntity entity) {
         if(citizen.alive() && !entity.hasActiveConstructionMovement() && com.hkin.exiledsettlement.citizen.ResidentEgressService.leaveForBed(level,settlement,citizen,entity))return true;
-        if (!citizen.alive() || entity.hasActiveConstructionMovement() || !entity.onGround()) return false;
+        if (!citizen.alive() || entity.hasActiveConstructionMovement()) return false;
         if (entity.isDefending() && !settlement.community().evacuation) return false;
+        // Travel to a store, a hand-off, and work all require footing. Eating
+        // one's own supplies only needs a safe opportunity to breathe. Don't
+        // abandon a swim or an existing assignment to take a carried ration.
+        if (entity.isUnderWater()) return false;
+        if (!entity.onGround()) {
+            return entity.isInWater() && !entity.isPassenger() && !entity.isSleeping()
+                    && !entity.isDefending() && citizen.nutrition() <= 70
+                    && carriedMeal(level,data,settlement,citizen,entity,day(level));
+        }
         var state = settlement.community(); var life = citizen.life(); long day = day(level);
         var workplace = settlement.building(citizen.workBuildingId());
         if (state.evacuation || state.danger(citizen.lastPosition())
@@ -323,8 +351,7 @@ public final class CommunityLifeService {
         }
         if (citizen.nutrition() <= 70) {
             if (entity.isSleeping()) entity.stopSleeping();
-            citizen.clearWork();
-            return eat(level, data, settlement, citizen, entity, day);
+            if (serve(level,data,settlement,citizen,entity,day)!=Meal.NO_SOURCE) return true;
         }
         if (citizen.thermal().warming) {
             if (CitizenWorkService.schedulePhase(level.getDayTime(), citizen) == CitizenWorkService.SchedulePhase.SLEEP
@@ -346,6 +373,7 @@ public final class CommunityLifeService {
             move(citizen, entity, rest, CitizenActivity.RECOVERING, "生病休养；保持进食和保暖，恢复后复工");
             data.touch(); return true;
         }
+        if (FirstMeals.gather(level,settlement,citizen,entity))return true;
         if (citizen.workState() == CitizenWorkState.IDLE && life.task.isEmpty()
                 && replenishRations(level, data, settlement, citizen, entity)) return true;
         } else if(life.task.startsWith("tailor:"))return CitizenClothingService.personal(level,data,settlement,citizen,entity);
@@ -402,7 +430,7 @@ public final class CommunityLifeService {
     }
     public static boolean pausesConstruction(SettlementRecord settlement, CitizenRecord citizen) {
         if(com.hkin.exiledsettlement.debug.ForceWorkDebugService.forced(citizen))return false;
-        if (!settlement.community().policy.equals("emergency")) return false;
+        if (!settlement.community().emergencySupply()) return false;
         if (citizen.targetBlueprintId() != null) return true;
         return switch (citizen.workState()) {
             case TO_CONSTRUCTION_SUPPLY, TO_FOOTING_SUPPLY, TO_BLUEPRINT,
@@ -410,51 +438,82 @@ public final class CommunityLifeService {
             default -> false;
         };
     }
-    private static boolean eat(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
-                               CitizenRecord citizen, SettlementCitizenEntity entity, long day) {
-        var ownFood = citizen.extractInventoryItem(stack -> personalFood(citizen, stack), 1);
-        if (!ownFood.isEmpty()) {
-            consumeMeal(level, data, settlement, citizen, entity, ownFood, day);
-            return true;
+    private static boolean carriedMeal(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
+                                       CitizenRecord citizen, SettlementCitizenEntity entity, long day) {
+        int slot=TravelRations.meal(settlement,citizen);
+        if (slot<0) return false;
+        boolean fresh=citizen.cargo().fresh(citizen.inventoryItem(slot),1)>0;
+        var ration=citizen.extractInventorySlot(slot,1);
+        if (ration.isEmpty()) return false;
+        if(fresh) settlement.ledger().selfFed(citizen,ration);
+        SurfaceHaulRoute.cancelMeal(citizen,entity);
+        consumeMeal(level, data, settlement, citizen, entity, ration, day);
+        return true;
+    }
+
+    // Hunger is a need, not a perpetual diversion. Only a meal that can
+    // actually be eaten, made or collected owns this resident's next action.
+    public static boolean mealInReach(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
+                                      CitizenRecord citizen, SettlementCitizenEntity entity, long day) {
+        if (carriedMeal(level,data,settlement,citizen,entity,day)) return true;
+        if (citizen.nutrition()<=20) {
+            var shared = sharedEmergencyRation(level,settlement,citizen,entity);
+            if (!shared.isEmpty()) {
+                SurfaceHaulRoute.cancelMeal(citizen,entity);
+                consumeMeal(level, data, settlement, citizen, entity, shared, day);
+                return true;
+            }
         }
-        BuildingRecord supply = nearestFood(level, settlement, citizen);
+        return false;
+    }
+
+    private enum Meal { EATEN, SUPPLY_TRIP, BAKING, NO_SOURCE }
+    private static Meal serve(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
+                               CitizenRecord citizen, SettlementCitizenEntity entity, long day) {
+        if (mealInReach(level,data,settlement,citizen,entity,day)) return Meal.EATEN;
         if(settlement.creativeCoreInstalled()){
+            citizen.clearWork();
+            SurfaceHaulRoute.cancelMeal(citizen,entity);
             if(com.hkin.exiledsettlement.citizen.CreativeResidentSupply.atCore(level,settlement,citizen,entity,CitizenActivity.FETCHING_MEAL)){
                 if(citizen.inventoryCapacityFor(new ItemStack(Items.BREAD))<1){
                     consumeMeal(level,data,settlement,citizen,entity,new ItemStack(Items.BREAD),day);
                     com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"creative_core_meal",settlement.corePosition(),Items.BREAD.toString(),1);
-                }else com.hkin.exiledsettlement.citizen.CreativeResidentSupply.give(level,settlement,citizen,entity,Items.BREAD,Math.max(1,CommunityContent.carriedFoodTarget));
+                }else com.hkin.exiledsettlement.citizen.CreativeResidentSupply.give(level,settlement,citizen,entity,Items.BREAD,Math.max(1,citizen.rationTarget()));
             }
-            data.touch();return true;
+            data.touch();return Meal.SUPPLY_TRIP;
         }
-        if (supply == null) {
-            if(WarehouseStewardService.personalBread(level,data,settlement,citizen,entity))return true;
-            blocked(citizen, entity, "没有可用食物或3份小麦：请补充公共库存，仓管可拆取干草块"); return true;
+        BuildingRecord supply=ResidentFoodStock.source(level,settlement,citizen,entity,false);
+        if(supply==null){
+            SurfaceHaulRoute.cancelMeal(citizen,entity);
+            if(WarehouseStewardService.personalBread(level,data,settlement,citizen,entity))return Meal.BAKING;
+            return Meal.NO_SOURCE;
         }
-        Item selected = CommunityStock.items(level, settlement, supply).keySet().stream()
-                .filter(item -> food(new ItemStack(item)))
-                .max(Comparator.comparingInt(item -> foodPriority(citizen, new ItemStack(item), day))).orElse(null);
-        if (selected != null && atStorage(level, citizen, entity, supply, selected, CitizenActivity.FETCHING_MEAL)) {
-            int capacity = citizen.inventoryCapacityFor(new ItemStack(selected));
-            int amount = capacity == 0 ? 1 : Math.min(capacity, Math.max(1, CommunityContent.carriedFoodTarget));
-            ItemStack taken = WarehouseInventoryService.extractItemForResident(level, supply, entity, selected, amount,
-                    stack -> food(stack) ? Math.max(1, citizen.inventoryCapacityFor(stack)) : 0);
+        var selected = ResidentFoodStock.meals(level,settlement,citizen,supply).stream()
+                .max(Comparator.comparingInt(stack -> foodPriority(citizen,stack,day))).orElse(ItemStack.EMPTY);
+        if(selected.isEmpty())return Meal.NO_SOURCE;
+        citizen.clearWork();
+        if (atStorage(level,citizen,entity,supply,selected.getItem(),CitizenActivity.FETCHING_MEAL,settlement)) {
+            // Eat one now. Restocking for a later shift is a separate, lower-priority action.
+            ItemStack taken=WarehouseInventoryService.extractItemForResident(level,supply,entity,selected.getItem(),1,
+                    stack -> ItemStack.isSameItemSameComponents(stack,selected)?1:0);
             if (!taken.isEmpty()) {
-                if (citizen.inventoryCapacityFor(taken) < 1) {
-                    // Eating at the physical station needs no backpack slot; carried work materials stay intact.
-                    consumeMeal(level, data, settlement, citizen, entity, taken, day);
-                } else citizen.insertIntoInventory(taken);
+                consumeMeal(level,data,settlement,citizen,entity,taken,day);
+                return Meal.EATEN;
             }
+            WarehouseInventoryService.releaseInteractionPosition(level,entity);
         }
-        data.touch(); return true;
+        data.touch();return Meal.SUPPLY_TRIP;
     }
     static void consumeMeal(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
                                     CitizenRecord citizen, SettlementCitizenEntity entity, ItemStack meal, long day) {
+        SurfaceHaulRoute.mealEaten(citizen);
+        ResidentFoodStock.finished(citizen);
         var nutrition = meal.get(DataComponents.FOOD);
         citizen.adjustNeeds(Math.max(15, nutrition.nutrition() * 8), 0, 0);
         for (int i = 0; i < FOOD_GROUPS.size(); i++) if (meal.is(TagKey.create(Registries.ITEM,
                 ResourceLocation.fromNamespaceAndPath("exiledsettlement", "food/" + FOOD_GROUPS.get(i))))) citizen.life().dietDays[i] = day;
         settlement.community().mealsEaten++;
+        settlement.ledger().record(TownLedger.Flow.EAT,citizen.id(),null,meal.getItem(),1);
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,citizen,"resident_eat",entity.blockPosition(),BuiltInRegistries.ITEM.getKey(meal.getItem()).toString(),1);
         citizen.setActivity(CitizenActivity.EATING, ""); entity.setActivity(CitizenActivity.EATING);
         WarehouseInventoryService.releaseInteractionPosition(level, entity);
@@ -465,13 +524,35 @@ public final class CommunityLifeService {
                 && !stack.is(Items.ROTTEN_FLESH) && !stack.is(Items.POISONOUS_POTATO)
                 && !stack.is(Items.SPIDER_EYE) && !stack.is(Items.PUFFERFISH);
     }
-    public static int carriedFood(CitizenRecord citizen) {
-        int count = 0;
-        for (int slot = 0; slot < CitizenRecord.INVENTORY_SIZE; slot++) {
-            var stack = citizen.inventoryItem(slot);
-            if (food(stack)) count += Math.max(0, stack.getCount() - PriestProductionService.reservedCount(citizen, slot));
+
+    /** A well-fed neighbour within arm's reach may spare one personal ration and keep their last one. */
+    private static ItemStack sharedEmergencyRation(ServerLevel level,SettlementRecord town,
+            CitizenRecord hungry,SettlementCitizenEntity receiver) {
+        long now=level.getGameTime();
+        if (now<NEXT_RATION_REQUEST.getOrDefault(hungry,0L)) return ItemStack.EMPTY;
+        NEXT_RATION_REQUEST.put(hungry,now+40);
+        var nearby=level.getEntitiesOfClass(SettlementCitizenEntity.class,receiver.getBoundingBox().inflate(2),
+                e->e!=receiver && e.isAlive() && !e.isSleeping() && !e.isDefending()
+                        && receiver.distanceToSqr(e)<=4 && !CitizenInteractionService.held(e)
+                        && town.id().equals(CitizenProjectionService.settlementId(e)));
+        for (var peer:nearby) {
+            var donor=town.citizen(CitizenProjectionService.citizenId(peer));
+            if (donor==null || !donor.alive() || donor.nutrition()<=70 || carriedFood(donor)<2
+                    || !level.isPositionEntityTicking(peer.blockPosition()) || !receiver.hasLineOfSight(peer)) continue;
+            for (int slot=0;slot<CitizenRecord.INVENTORY_SIZE;slot++) {
+                if (reservedFood(donor,slot)<=0) continue;
+                var meal=donor.extractInventorySlot(slot,1);
+                if (!meal.isEmpty()) {
+                    com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,donor,"shared_personal_ration",
+                            receiver.blockPosition(),BuiltInRegistries.ITEM.getKey(meal.getItem()).toString(),1);
+                    return meal;
+                }
+            }
         }
-        return count;
+        return ItemStack.EMPTY;
+    }
+    public static int carriedFood(CitizenRecord citizen) {
+        return TravelRations.carried(citizen);
     }
     /** Brewing ingredients may be edible, but only the unreserved surplus is a meal. */
     public static boolean personalFood(CitizenRecord citizen, ItemStack stack) {
@@ -486,41 +567,38 @@ public final class CommunityLifeService {
     }
     /** One shared allowance across all food stacks, including edible farm produce. */
     public static int reservedFood(CitizenRecord citizen, int slot) {
-        if (!food(citizen.inventoryItem(slot))) return 0;
-        int remaining = CommunityContent.carriedFoodTarget;
-        for (int i = 0; i < slot && remaining > 0; i++) {
-            ItemStack stack = citizen.inventoryItem(i);
-            if (food(stack)) remaining -= Math.max(0, stack.getCount() - PriestProductionService.reservedCount(citizen, i));
-        }
-        return Math.min(Math.max(0, citizen.inventoryItem(slot).getCount() - PriestProductionService.reservedCount(citizen, slot)),
-                Math.max(0, remaining));
+        return TravelRations.reserved(citizen,slot);
+    }
+    static int missingRations(CitizenRecord citizen) {
+        return Math.max(0,citizen.rationTarget()-carriedFood(citizen));
     }
     /** Only use an already reached stock station; never grant food or move the resident here. */
     public static void topUpRations(ServerLevel level, SettlementRecord settlement, CitizenRecord citizen,
                                     SettlementCitizenEntity entity, BuildingRecord source) {
-        int missing = CommunityContent.carriedFoodTarget - carriedFood(citizen);
+        int missing = missingRations(citizen);
         if(settlement.creativeCoreInstalled() && missing>0){com.hkin.exiledsettlement.citizen.CreativeResidentSupply.give(level,settlement,citizen,entity,Items.BREAD,missing);return;}
-        if (missing <= 0 || source == null || !source.active() || !source.operational()
+        if (missing <= 0 || source == null || !source.active() || !source.operational() || source.demolitionQueued()
                 || settlement.community().danger(source.position())
                 || !WarehouseInventoryService.canInteract(level, source, entity)) return;
-        Item selected = rationItem(level, settlement, source, citizen);
-        if (selected == null) return;
-        int count = Math.min(missing, citizen.inventoryCapacityFor(new ItemStack(selected)));
+        var selected = rationItem(level, source, citizen);
+        if (selected.isEmpty()) return;
+        int count = Math.min(missing, citizen.inventoryCapacityFor(selected));
+        count=FoodSupply.spareToCarry(level,settlement,source,citizen,selected,count);
         if (count > 0) citizen.insertIntoInventory(
-                WarehouseInventoryService.extractItemForResident(level, source, entity, selected, count,
-                        stack -> food(stack) ? citizen.inventoryCapacityFor(stack) : 0));
+                WarehouseInventoryService.extractItemForResident(level, source, entity, selected.getItem(), count,
+                        stack -> ItemStack.isSameItemSameComponents(stack,selected) ? citizen.inventoryCapacityFor(stack) : 0));
         CitizenEquipmentService.topUpPersonalTools(level, settlement, citizen, entity, source);
     }
-    private static Item rationItem(ServerLevel level, SettlementRecord settlement, BuildingRecord source, CitizenRecord citizen) {
-        return CommunityStock.items(level, settlement, source).keySet().stream()
-                .filter(item -> food(new ItemStack(item)) && citizen.inventoryCapacityFor(new ItemStack(item)) > 0)
-                .max(Comparator.comparingInt(item -> foodPriority(citizen, new ItemStack(item), day(level)))).orElse(null);
+    private static ItemStack rationItem(ServerLevel level, BuildingRecord source, CitizenRecord citizen) {
+        return ResidentFoodStock.samples(level,source).stream()
+                .filter(stack -> citizen.inventoryCapacityFor(stack) > 0)
+                .max(Comparator.comparingInt(stack -> foodPriority(citizen,stack,day(level)))).orElse(ItemStack.EMPTY);
     }
     private static boolean replenishRations(ServerLevel level, SettlementSavedData data, SettlementRecord settlement,
                                             CitizenRecord citizen, SettlementCitizenEntity entity) {
         long now = level.getGameTime();
         RationTrip trip = RATION_TRIPS.get(citizen);
-        if (CommunityContent.carriedFoodTarget <= 0 || carriedFood(citizen) >= CommunityContent.carriedFoodTarget
+        if (citizen.rationTarget() <= 0 || carriedFood(citizen) >= citizen.rationTarget()
                 || CitizenWorkService.schedulePhase(level.getDayTime(), citizen) != CitizenWorkService.SchedulePhase.REST) {
             if (RATION_TRIPS.remove(citizen) != null) WarehouseInventoryService.releaseInteractionPosition(level, entity);
             return false;
@@ -528,26 +606,26 @@ public final class CommunityLifeService {
         if(settlement.creativeCoreInstalled()){
             if(citizen.inventoryCapacityFor(new ItemStack(Items.BREAD))<=0)return false;
             if(com.hkin.exiledsettlement.citizen.CreativeResidentSupply.atCore(level,settlement,citizen,entity,CitizenActivity.FETCHING_MEAL))
-                com.hkin.exiledsettlement.citizen.CreativeResidentSupply.give(level,settlement,citizen,entity,Items.BREAD,CommunityContent.carriedFoodTarget-carriedFood(citizen));
+                com.hkin.exiledsettlement.citizen.CreativeResidentSupply.give(level,settlement,citizen,entity,Items.BREAD,citizen.rationTarget()-carriedFood(citizen));
             data.touch();return true;
         }
         if (trip == null) {
             if (RATION_RETRY.getOrDefault(citizen, -1L) > now) return false;
             RATION_RETRY.put(citizen, now + 1200L);
-            BuildingRecord source = nearestFood(level, settlement, citizen);
-            if (source == null || rationItem(level, settlement, source, citizen) == null) return false;
+            BuildingRecord source = ResidentFoodStock.source(level,settlement,citizen,entity,true);
+            if (source == null || rationItem(level,source,citizen).isEmpty()) return false;
             trip = new RationTrip(source.id(), now);
             RATION_TRIPS.put(citizen, trip);
         }
         BuildingRecord source = settlement.building(trip.warehouse());
-        Item item = source == null ? null : rationItem(level, settlement, source, citizen);
-        if (now - trip.started() > 400L || source == null || !source.active() || !source.operational()
-                || settlement.community().danger(source.position()) || item == null) {
+        ItemStack ration = source == null ? ItemStack.EMPTY : rationItem(level,source,citizen);
+        if (now - trip.started() > 400L || source == null || !source.active() || !source.operational() || source.demolitionQueued()
+                || settlement.community().danger(source.position()) || ration.isEmpty()) {
             RATION_TRIPS.remove(citizen);
             entity.stopSettlementNavigation();
             return false;
         }
-        if (atStorage(level, citizen, entity, source, item, CitizenActivity.FETCHING_MEAL)) {
+        if (atStorage(level, citizen, entity, source, ration.getItem(), CitizenActivity.FETCHING_MEAL)) {
             topUpRations(level, settlement, citizen, entity, source);
             RATION_TRIPS.remove(citizen);
             WarehouseInventoryService.releaseInteractionPosition(level, entity);
@@ -561,18 +639,19 @@ public final class CommunityLifeService {
                 && food.is(TagKey.create(Registries.ITEM, ResourceLocation.fromNamespaceAndPath("exiledsettlement", "food/" + FOOD_GROUPS.get(i))))) score += 20;
         return score;
     }
-    private static BuildingRecord nearestFood(ServerLevel level, SettlementRecord settlement, CitizenRecord c) {
-        var home=settlement.building(c.homeBuildingId());
-        if(home!=null && home.active() && home.operational() && !settlement.community().danger(home.position())
-                && CommunityStock.items(level,settlement,home).keySet().stream().anyMatch(i->food(new ItemStack(i))))return home;
-        return SettlementInventoryService.warehouses(settlement).stream().filter(b -> !settlement.community().danger(b.position()))
-                .filter(b -> CommunityStock.items(level, settlement, b).keySet().stream().anyMatch(i -> food(new ItemStack(i))))
-                .min(Comparator.comparingDouble(b -> b.position().distSqr(c.lastPosition()))).orElse(null);
-    }
     public static boolean atStorage(ServerLevel level, CitizenRecord citizen, SettlementCitizenEntity entity,
                                     BuildingRecord source, Item item, CitizenActivity activity) {
+        return atStorage(level,citizen,entity,source,item,activity,null);
+    }
+    private static boolean atStorage(ServerLevel level, CitizenRecord citizen, SettlementCitizenEntity entity,
+                                    BuildingRecord source, Item item, CitizenActivity activity, SettlementRecord mealTown) {
         BlockPos station = WarehouseInventoryService.approachPosition(level, source, entity);
         if (station == null) station = WarehouseInventoryService.reserveExtractionPosition(level, source, entity, item);
+        if (mealTown != null && SurfaceHaulRoute.walkForMeal(level,mealTown,citizen,entity,source,item,station)) {
+            citizen.setActivity(activity,"");
+            entity.setActivity(activity);
+            return false;
+        }
         if (station == null) { blocked(citizen, entity, "库存装卸点不可达或被占用"); return false; }
         move(citizen, entity, station, activity, "");
         return WarehouseInventoryService.canInteract(level, source, entity);

@@ -37,10 +37,33 @@ public final class FoundingCampService {
             return OperationResult.failure("FOUNDING_CAMP_UNAVAILABLE");
         if (!facing.getAxis().isHorizontal() || anchor.distSqr(player.blockPosition()) > 96 * 96)
             return OperationResult.failure("FOUNDING_CAMP_SITE");
+        return deployAt(player, anchor, facing, token, false);
+    }
+
+    /** Forge actors belonging to other mods are external editors. */
+    private static final class Founder extends net.neoforged.neoforge.common.util.FakePlayer {
+        private Founder(ServerLevel level,java.util.UUID id){
+            super(level,new com.mojang.authlib.GameProfile(id,"ExileCommunity"));
+        }
+    }
+    public static boolean ownSurvey(net.minecraft.world.entity.Entity actor){return actor instanceof Founder;}
+    static OperationResult<SettlementRecord> natural(ServerLevel level, BlockPos anchor, Direction facing) {
+        if(level.dimension()!=net.minecraft.world.level.Level.OVERWORLD || !AutonomyConfig.GENERATE.get())
+            return OperationResult.failure("NOT_FRESH_OVERWORLD");
+        var id = java.util.UUID.nameUUIDFromBytes(("exiledsettlement/" + level.getSeed() + "/" + anchor.asLong())
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        // Each candidate has a distinct identity. Keep the actor local to the
+        // transaction so discarded candidates do not stay in the global player cache.
+        var actor = new Founder(level,id);
+        return deployAt(actor, anchor, facing, new ItemStack(ModItems.STARTER_CAMP_BLUEPRINT.get()), true);
+    }
+
+    private static OperationResult<SettlementRecord> deployAt(ServerPlayer player, BlockPos anchor, Direction facing,
+                                                              ItemStack token, boolean natural) {
         var level = player.serverLevel();
         var data = SettlementSavedData.get(level);
         var template = BlueprintTemplates.create(BuildingType.STARTER_CAMP, anchor, facing);
-        var supplies=FoundingCampSupplies.stacks();
+        var supplies=natural ? FoundingCampSupplies.pioneerStacks() : FoundingCampSupplies.stacks();
         if(supplies.stream().mapToInt(ItemStack::getCount).sum()>WarehouseStock.CAPACITY)
             return OperationResult.failure("FOUNDING_CAMP_SITE");
         var core = template.placements().stream().filter(p -> p.state().is(ModBlocks.SETTLEMENT_CORE.get()))
@@ -49,6 +72,13 @@ public final class FoundingCampService {
                 .map(BlueprintPlacement::position).toList();
         var store = stores.getFirst();
         var chunk = new ChunkPos(core);
+        if(natural){
+            if(!NaturalSettlements.openArea(level,template.minCorner(),template.maxCorner()))
+                return OperationResult.failure("NOT_FRESH_OVERWORLD");
+            if(level.getSharedSpawnPos().atY(0).distSqr(core.atY(0))<96*96
+                    || data.settlements().stream().anyMatch(t->t.corePosition().atY(0).distSqr(core.atY(0))<256*256))
+                return OperationResult.failure("TOO_CLOSE");
+        }
         int radius = SettlementRecord.DEFAULT_BOUNDARY_RADIUS_CHUNKS;
         // Do not reactivate an old settlement or overlap any current claimed land.
         if (data.findByCore(core).isPresent()) return OperationResult.failure("OVERLAPS_OTHER_SETTLEMENT");
@@ -59,6 +89,8 @@ public final class FoundingCampService {
         }
         var plan = FoundingCampPlacementRules.plan(level, template);
         if (!plan.valid()) return OperationResult.failure(plan.reason());
+        var start=natural?new PioneerSite(level,template,plan,core,store,supplies).inspect():null;
+        if(start!=null && !start.problem().isEmpty()) return OperationResult.failure(start.problem());
         for (var placement : plan.placements()) {
             var pos = placement.position();
             if (!level.mayInteract(player, pos) || !player.mayUseItemAt(pos, Direction.UP, token))
@@ -68,15 +100,21 @@ public final class FoundingCampService {
                     return OperationResult.failure("FOUNDING_CAMP_OCCUPIED");
             }
         }
+        var surveyed=new java.util.HashMap<BlockPos,net.minecraft.world.level.block.state.BlockState>();
+        for(var p:plan.placements())surveyed.put(p.position(),level.getBlockState(p.position()));
         List<BlockSnapshot> snapshots = new ArrayList<>();
         try {
             for (var placement : plan.placements()) {
                 var pos = placement.position();
+                if(!level.hasChunkAt(pos) || !level.getBlockState(pos).equals(surveyed.get(pos))){
+                    rollback(snapshots);
+                    return OperationResult.failure("FOUNDING_CAMP_SITE_CHANGED");
+                }
                 if (level.getBlockState(pos).equals(placement.state())) continue;
                 if (!level.getBlockState(pos).isAir()) {
                     var breaking = new net.neoforged.neoforge.event.level.BlockEvent.BreakEvent(level,pos,level.getBlockState(pos),player);
                     net.neoforged.neoforge.common.NeoForge.EVENT_BUS.post(breaking);
-                    if (breaking.isCanceled()) { rollback(snapshots); return OperationResult.failure("NO_PERMISSION"); }
+                    if (breaking.isCanceled() || !level.getBlockState(pos).equals(surveyed.get(pos))) { rollback(snapshots); return OperationResult.failure("NO_PERMISSION"); }
                 }
                 var snapshot = BlockSnapshot.create(level.dimension(), level, pos, FLAGS);
                 snapshots.add(snapshot);
@@ -86,7 +124,10 @@ public final class FoundingCampService {
                     return OperationResult.failure("NO_PERMISSION");
                 }
             }
-            if (stores.stream().anyMatch(p -> !(level.getBlockEntity(p) instanceof Container))) {
+            // A later hook can also revoke an earlier placement. Verify
+            // every final state before publishing the town or its supplies.
+            if (plan.placements().stream().anyMatch(p->!level.getBlockState(p.position()).equals(p.state()))
+                    || stores.stream().anyMatch(p -> !(level.getBlockEntity(p) instanceof Container))) {
                 rollback(snapshots);
                 return OperationResult.failure("FOUNDING_CAMP_SITE");
             }
@@ -95,7 +136,8 @@ public final class FoundingCampService {
             com.hkin.exiledsettlement.ExiledSettlementMod.LOGGER.error("Founding camp placement rolled back", failure);
             return OperationResult.failure("FOUNDING_CAMP_SITE");
         }
-        var created = data.createOrRecover(core, player);
+        var created = natural ? data.createOrRecover(core, player.getUUID(), "行旅营地 " + chunk.x + "·" + chunk.z)
+                : data.createOrRecover(core, player);
         if (!created.success()) { rollback(snapshots); return created; }
         var settlement = created.value();
         var camp = settlement.addBuilding(BuildingType.STARTER_CAMP, anchor, facing,
@@ -107,13 +149,27 @@ public final class FoundingCampService {
         var warehouse = settlement.addBuilding(BuildingType.WAGON, store, facing, storageMin, storageMax, 0,4);
         warehouse.updateFunction(true, BuildingStatus.OPERATIONAL, WarehouseStock.CAPACITY, stores);
         var inventory = WarehouseInventoryService.stock(level,warehouse);
-        for (var stack : supplies) inventory.insert(stack);
-        entitlement.putBoolean("ExiledFoundingRedeemed", true);
-        entitlement.putUUID("ExiledFoundingSettlement", settlement.id());
-        token.shrink(1);
+        var received=new java.util.LinkedHashMap<net.minecraft.world.item.Item,Integer>();
+        for (var stack : supplies) {
+            int count=stack.getCount();
+            var item=stack.getItem();
+            var remainder=inventory.insert(stack);
+            received.merge(item,count-remainder.getCount(),Integer::sum);
+        }
+        received.forEach((item,n)->settlement.ledger().record(TownLedger.Flow.FOUNDING,null,warehouse.id(),item,n));
+        if (natural) {
+            settlement.markNatural();
+            AutonomyService.initialField(settlement,start.plot());
+        }
+        else {
+            var entitlement = FoundingService.record(player);
+            entitlement.putBoolean("ExiledFoundingRedeemed", true);
+            entitlement.putUUID("ExiledFoundingSettlement", settlement.id());
+            token.shrink(1);
+        }
         data.touch();
         BuildingFunctionService.validateSingle(level, data, settlement, camp);
-        var spawns = template.placements().stream().map(BlueprintPlacement::position).distinct()
+        var spawns = start!=null?start.starts():template.placements().stream().map(BlueprintPlacement::position).distinct()
                 .filter(p -> p.getY()==anchor.getY() && level.getBlockState(p).isAir()
                         && level.getBlockState(p.above()).isAir()
                         && level.getBlockState(p.below()).isFaceSturdy(level,p.below(),Direction.UP))
@@ -122,7 +178,7 @@ public final class FoundingCampService {
         for (var citizen:settlement.citizens()) if (spawnIndex<spawns.size()) citizen.updateProjection(null,spawns.get(spawnIndex++));
         CitizenProjectionService.ensureSettlementCitizens(level, settlement);
         CommunityLifeService.milestone(settlement.community(), CommunityLifeService.day(level), "founding", "完成聚落开拓");
-        player.displayClientMessage(Component.translatable("message.exiledsettlement.founding_camp_deployed"), false);
+        if (!natural) player.displayClientMessage(Component.translatable("message.exiledsettlement.founding_camp_deployed"), false);
         return created;
     }
 

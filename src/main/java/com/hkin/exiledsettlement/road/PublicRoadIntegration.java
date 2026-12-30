@@ -27,7 +27,7 @@ public final class PublicRoadIntegration {
             var last=line.getLast();
             if(last.getX()==end.getX() && last.getZ()==end.getZ())line.set(line.size()-1,end);
             else if(Math.abs(last.getX()-end.getX())+Math.abs(last.getZ()-end.getZ())==1)line.add(end);
-            planner=new RoadGradePlanner(line);
+            planner=new RoadGradePlanner(line,RoadColumnPlan.otherRoutes(s,route));
         }
         boolean inputsChanged(SettlementRecord s){return inputs.size()!=s.autoRoads().routes.size()
                 || inputs.entrySet().stream().anyMatch(e->!e.getValue().matches(s.autoRoads().routes.get(e.getKey())));}
@@ -69,7 +69,7 @@ public final class PublicRoadIntegration {
         for(int i=1;i<line.size();i++)if(Math.abs(line.get(i).getY()-line.get(i-1).getY())>1){
             route.reviewAfter=0;route.status="门前高差需要安全改线，保留原路等待复查";WORK.remove(s);return true;}
         for(int i=0;i<8 && work.row<line.size();i++){
-            var cells=AutoRoadService.corridorCell(level,s,line,work.row++);
+            var cells=work.planner.rowCells(level,s,line,work.row++);
             if(cells==null || cells.stream().anyMatch(p->!level.hasChunkAt(p))){route.status="公共通路联合规划：局部条件未满足，保留实际通路";WORK.remove(s);return true;}
             for(var p:cells){var old=work.heights.putIfAbsent(BlockPos.asLong(p.getX(),0,p.getZ()),p.getY());
                 if(old!=null && old!=p.getY()){route.status="公共通路联合规划：转角高程冲突，等待改线";WORK.remove(s);return true;}}

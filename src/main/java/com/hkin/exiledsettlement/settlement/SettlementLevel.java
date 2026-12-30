@@ -5,11 +5,11 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Locale;
 
 public enum SettlementLevel {
-    CAMP(6, 3, 32, 2),
-    HAMLET(12, 6, 40, 3),
-    VILLAGE(24, 10, 48, 4),
-    TOWN(40, 14, 56, 5),
-    CITY(64, Integer.MAX_VALUE, 64, 6);
+    CAMP(12, 3, 32, 2),
+    HAMLET(24, 6, 40, 4),
+    VILLAGE(64, 10, 48, 6),
+    TOWN(128, 14, 56, 9),
+    CITY(256, Integer.MAX_VALUE, 64, 12);
 
     private final int populationCap;
     private final int buildingsForNextLevel;

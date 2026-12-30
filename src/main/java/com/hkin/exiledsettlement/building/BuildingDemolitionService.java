@@ -39,6 +39,7 @@ public final class BuildingDemolitionService {
         var template = BlueprintTemplates.createForBuilding(building);
         return template.placements().stream()
                 .filter(placement -> placement.mode() != BlueprintPlacementMode.CLEARANCE)
+                .filter(placement -> !com.hkin.exiledsettlement.fortification.WallJunctions.retained(level,building.id(),building.type(),placement.position()))
                 .filter(placement -> matchesTemplateBlock(level, placement))
                 .filter(placement -> !BlueprintPlacementGroups.claimed(template, placement, excludedPositions))
                 .map(BlueprintPlacement::position)
@@ -49,6 +50,7 @@ public final class BuildingDemolitionService {
     }
 
     public static boolean isRemovable(ServerLevel level, BuildingRecord building, BlockPos position) {
+        if(com.hkin.exiledsettlement.fortification.WallJunctions.retained(level,building.id(),building.type(),position))return false;
         if (!building.active() || !building.demolitionQueued() || building.type() == BuildingType.WAGON) return false;
         return BlueprintTemplates.createForBuilding(building).placements().stream()
                 .filter(placement -> placement.mode() != BlueprintPlacementMode.CLEARANCE)
@@ -80,6 +82,7 @@ public final class BuildingDemolitionService {
                 net.minecraft.world.level.block.Block.UPDATE_KNOWN_SHAPE);
         var drops = net.minecraft.world.level.block.Block.getDrops(current, level, position,
                 level.getBlockEntity(position), worker, net.minecraft.world.item.ItemStack.EMPTY);
+        placement.limitLegacyRefund(drops);
         if (!level.setBlock(position, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
                 net.minecraft.world.level.block.Block.UPDATE_KNOWN_SHAPE)
                 || net.neoforged.neoforge.event.EventHooks.onBlockPlace(worker, snapshot, net.minecraft.core.Direction.UP)) {

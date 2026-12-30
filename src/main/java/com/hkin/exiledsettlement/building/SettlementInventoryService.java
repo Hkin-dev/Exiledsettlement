@@ -16,27 +16,36 @@ public final class SettlementInventoryService {
 
     public static List<BuildingRecord> warehouses(SettlementRecord settlement) {
         return settlement.buildings().stream()
-                .filter(BuildingRecord::active)
-                .filter(BuildingRecord::operational)
-                .filter(building -> building.type().isStorage())
+                .filter(SettlementInventoryService::operationalStorage)
                 .toList();
     }
 
+    public static boolean operationalStorage(@Nullable BuildingRecord building) {
+        return building != null && building.active() && building.operational() && building.type().isStorage();
+    }
+
     public static boolean hasCreativeSupply(ServerLevel level, SettlementRecord settlement) {
-        return settlement.creativeCoreInstalled() || warehouses(settlement).stream()
-                .anyMatch(warehouse -> WarehouseInventoryService.hasCreativeSupply(level, warehouse));
+        return PublicStores.creative(settlement,PublicStores.open(level,settlement));
     }
 
     public static int countCategory(ServerLevel level, SettlementRecord settlement, WarehouseCategory category) {
-        return warehouses(settlement).stream()
-                .mapToInt(warehouse -> WarehouseInventoryService.countCategory(level, warehouse, category))
-                .sum();
+        int units=0;
+        for(var bin:PublicStores.open(level,settlement)){
+            if(bin.box() instanceof WarehouseStock) {
+                for(var entry:bin.units(false).entrySet())
+                    if(WarehouseCategory.classify(new ItemStack(entry.getKey()))==category)units+=entry.getValue();
+            }else for(int i=0;i<bin.box().getContainerSize();i++){
+                var stack=bin.box().getItem(i);
+                if(!stack.isEmpty() && WarehouseCategory.classify(stack)==category)units+=stack.getCount();
+            }
+        }
+        return units;
     }
 
     public static int countItem(ServerLevel level, SettlementRecord settlement, Item item) {
-        return warehouses(settlement).stream()
-                .mapToInt(warehouse -> WarehouseInventoryService.countItem(level, warehouse, item))
-                .sum();
+        int units=0;
+        for(var bin:PublicStores.open(level,settlement))units+=bin.units(false).getOrDefault(item,0);
+        return units;
     }
 
     public static boolean atToolLimit(ServerLevel level, SettlementRecord settlement) {
@@ -55,6 +64,7 @@ public final class SettlementInventoryService {
             ServerLevel level, SettlementRecord settlement, BlockPos from, Item requested
     ) {
         return warehouses(settlement).stream()
+                .filter(b->PublicStores.eligible(level,settlement,b))
                 .filter(warehouse -> WarehouseInventoryService.countItem(level, warehouse, requested) > 0
                         || WarehouseInventoryService.hasCreativeSupply(level, warehouse))
                 .min(Comparator.comparingDouble(building -> building.position().distSqr(from)))

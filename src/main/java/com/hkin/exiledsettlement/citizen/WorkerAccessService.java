@@ -44,13 +44,24 @@ public final class WorkerAccessService {
         return allowed(level,s,p,null);
     }
     public static boolean allowed(ServerLevel level,SettlementRecord s,BlockPos p,CitizenRecord worker) {
+        return allowed(level,s,p,worker,false);
+    }
+    static boolean allowed(ServerLevel level,SettlementRecord s,BlockPos p,CitizenRecord worker,boolean prune) {
+        if(!level.hasChunkAt(p))return false;
         var state=level.getBlockState(p);
         if(!level.hasChunkAt(p) || !s.contains(p) || p.equals(s.corePosition()) || s.community().danger(p)
                 || com.hkin.exiledsettlement.blueprint.BuildingWorkPolicy.automaticForbidden(s,com.hkin.exiledsettlement.blueprint.BuildingWorkPolicy.assigned(s,worker),p)
                 || com.hkin.exiledsettlement.blueprint.BuildingWorkPolicy.suppressed(s,com.hkin.exiledsettlement.blueprint.BuildingWorkPolicy.assigned(s,worker),p)
                 || !state.getFluidState().isEmpty() || level.getBlockEntity(p)!=null || state.getDestroySpeed(level,p)<0
-                || !(TerrainService.natural(state)||TerrainService.soft(state)) || RoadSpaceData.get(level).contains(p) || BridgeService.column(s,p))return false;
+                || !(TerrainService.natural(state)||TerrainService.soft(state)
+                || prune && com.hkin.exiledsettlement.blueprint.SiteClearance.wildLeaf(state)) || RoadSpaceData.get(level).contains(p) || BridgeService.column(s,p))return false;
         if(s.buildings().stream().anyMatch(b->b.active() && b.contains(p)))return false;
+        // Cutting a shortcut under a trunk leaves a suspended canopy with no identifiable root.
+        // Keep its footing for the normal protected tree-clearance job or walk around it.
+        if (state.is(BlockTags.DIRT) || state.is(net.minecraft.world.level.block.Blocks.MUD)) {
+            var above = level.getBlockState(p.above());
+            if (ResidentTreeFelling.vegetation(above) && !TreeSurvey.leaf(above)) return false;
+        }
         // Access is a consumer of the shared work geometry, not permission to
         // undo its mother's footing. Completion does not release a live fill.
         if(requiredFill(level,s,p))return false;
@@ -60,15 +71,27 @@ public final class WorkerAccessService {
             var target=BlueprintTemplates.create(b).placementAt(p);
             if(task==null || !b.id().equals(task.mother()) || target==null || BlueprintService.matchesPlacedState(state,target.state()))return false;
         }
-        if(s.terrain().projectsAt(p).stream().anyMatch(order->!order.completed && !order.cancelled
-                && (task==null || !order.dependencies.contains(task.mother())) && !sharedPublicClearance(level,s,order,p)))return false;
+        if(s.terrain().projectsAtStream(p).anyMatch(order->!order.completed && !order.cancelled
+                && (task==null || !order.dependencies.contains(task.mother())) && !sharedPublicClearance(level,s,order,p,worker)))return false;
         return true;
     }
-    private static boolean sharedPublicClearance(ServerLevel level,SettlementRecord s,TerrainProject order,BlockPos at){
+    private static boolean sharedPublicClearance(ServerLevel level,SettlementRecord s,TerrainProject order,BlockPos at,CitizenRecord worker){
         if(!order.publicGround || order.bridge || order.roadReclaim || order.areaClearance)return false;
         var site=s.blueprint(order.id);var height=PublicGroundService.targetAt(s,at);
         if(site==null || height==null || at.getY()<=height)return false;
-        var goal=order.template().placementAt(at);if(goal==null || !goal.state().isAir())return false;
+        var goal=order.placementAt(at);if(goal==null || !goal.state().isAir())return false;
+        // The shortcut and normal excavation would remove the very same block.
+        // An autonomous cut also needs its own checked return station.
+        if(worker!=null && worker.workState()==CitizenWorkState.TO_BLUEPRINT
+                && TerrainLayerService.automaticGround(s,s.blueprint(worker.targetBlueprintId()),worker.targetPosition())
+                && TerrainLayerService.automaticGround(s,site,at)){
+            if(PublicWorkAreas.unattended(s,site) || !TerrainService.allowed(s,site)
+                    || site.permission.waiting(level) || site.cancellationQueued())return false;
+            for(var other:s.citizens())if(other!=worker && other.alive() &&
+                    (at.equals(other.targetPosition()) || at.equals(other.workerAccess.block)))return false;
+            var current=TerrainService.at(level,site,at);
+            return current!=null && !order.steps.get(-current.index()-1).fill();
+        }
         return order.indices(at).stream().anyMatch(i->!order.finished.get(i) && !order.steps.get(i).fill()
                 && TerrainService.guard(level,s,site,order.steps.get(i)).isEmpty());
     }
@@ -87,13 +110,13 @@ public final class WorkerAccessService {
         // even when surveying needed no replacement order at that position.
         for(var column:s.terrain().projectsAt(p.above()))if(!column.cancelled && !column.heightSuperseded
                 && !column.roadReclaim && !column.areaClearance){
-            var above=column.template().placementAt(p.above());
+            var above=column.placementAt(p.above());
             if(above!=null && !above.state().isAir() && Block.isShapeFullBlock(above.state().getCollisionShape(level,p.above()))
                     && (!column.publicGround || height==null || p.getY()<height))return true;
         }
         if(owner==null || owner.cancelled || owner.heightSuperseded)return false;
         if(owner.publicGround && height!=null && p.getY()>height)return false;
-        var goal=owner.template().placementAt(p);
+        var goal=owner.placementAt(p);
         return goal!=null && !goal.state().isAir();
     }
     public static boolean request(ServerLevel level,SettlementCitizenEntity entity,BlockPos goal,int failures) {
@@ -110,7 +133,9 @@ public final class WorkerAccessService {
         var sid=CitizenProjectionService.settlementId(entity);var cid=CitizenProjectionService.citizenId(entity);
         var s=SettlementSavedData.get(level).settlements().stream().filter(a->a.id().equals(sid)).findFirst().orElse(null);
         var c=s==null?null:s.citizen(cid);
+        if(c!=null && SurfaceHaulRoute.request(level,s,c,entity,goal))return true;
         if(c==null || c.profession()!=CitizenProfession.WORKER || c.workState()==CitizenWorkState.IDLE && !personal)return false;
+        if(personalExit(s,c))return false;
         if(c.pitEscape.exit!=null || c.workerAccess.block!=null || c.workerAccess.advance!=null)return true;
         var p=previewCut(level,s,c,entity.navigationFeetPosition(),goal,entity);
         if(p!=null && deferred(level,c,p,entity.navigationFeetPosition()))p=null;
@@ -136,38 +161,42 @@ public final class WorkerAccessService {
         if(!e.onGround() || e.isInWater() || e.hasActiveConstructionMovement() || e.isConstructionAccessRetreating()
                 || c.findInventorySlot(stack->stack.is(ItemTags.SHOVELS))<0
                 || !level.getBlockState(feet.below()).isFaceSturdy(level,feet.below(),Direction.UP))return null;
-        for(int rise=1;rise<=16;rise++){
-            var landing=feet.above(rise);boolean exit=false;
-            for(var d:Direction.Plane.HORIZONTAL)for(int dy:new int[]{0,1,-1}){var next=landing.relative(d).above(dy);
-                // Leaving a pit may temporarily increase distance to a low
-                // supply goal. A physically usable exit is still real progress.
-                if(e.canStandAtPosition(next)
-                        && level.getFluidState(next).isEmpty() && level.getFluidState(next.below()).isEmpty()
-                        && e.canTraverseRecordedConstructionEdge(landing,next))exit=true;
+        // Both ordinary detours and emergency access must see the same
+        // registered cells, non-reserved stock and physical exit.
+        for(var p:s.terrain().projectsAt(feet)){
+            var site=s.blueprint(p.id);
+            if(site==null || site.cancellationQueued() || !TerrainService.allowed(s,site))continue;
+            FoundationSupportService.review(level,s,site);
+            if(p.publicGround && s.autonomous()){
+                if(PitEscapeService.publicBank(level,s,c,e,site,feet)!=null)return site;
+                continue;
             }
-            if(!exit && !paidExitClearance(level,s,c,e,landing,goal))continue;
-            for(var site:s.blueprints()){
-                var p=site.terrainProject();
-                if(p==null || site.cancellationQueued() || p.cancelled || p.completed || p.bridge || p.areaClearance || p.roadReclaim
-                        || !TerrainService.allowed(s,site))continue;
-                FoundationSupportService.review(level,s,site);
-                var needed=new HashMap<Item,Integer>();boolean valid=true;
-                for(int dy=0;dy<rise;dy++){
-                    var at=feet.above(dy);var step=p.indices(at).stream().filter(i->i>=p.cursor && !p.finished.get(i))
-                            .map(p.steps::get).filter(a->FoundationPlacement.applies(p,a)).findFirst().orElse(null);
-                    if(step==null || !level.getBlockState(at).isAir() || !TerrainService.guard(level,s,site,step).isEmpty()) {valid=false;break;}
-                    var item=BuriedFillMaterials.choose(level,s,p,step,c).getBlock().asItem();needed.merge(item,1,Integer::sum);
-                }
-                if(valid && level.getBlockState(landing).getCollisionShape(level,landing).isEmpty()
-                        && level.getBlockState(landing.above()).getCollisionShape(level,landing.above()).isEmpty()
-                        && needed.entrySet().stream().allMatch(a->c.inventory().stream().filter(stack->stack.is(a.getKey())).mapToInt(ItemStack::getCount).sum()>=a.getValue()))return site;
+            Integer top=foundationColumnSurface(site,feet);
+            if(top==null)continue;
+            for(int y=feet.getY();y<=top;y++){
+                if(!level.getBlockState(feet.atY(y)).isAir())break;
+                if(canRaiseFoundation(level,s,c,e,site,feet,y,goal))return site;
             }
         }
         return null;
     }
     public static boolean accessFill(SettlementRecord s,BlueprintRecord site,TerrainProject.Step step){
-        return step.fill() && s.citizens().stream().anyMatch(c->c.profession()==CitizenProfession.WORKER
-                && site.id().equals(c.workerAccess.fillSite) && step.position().equals(c.workerAccess.block));
+        if(!step.fill())return false;
+        for(var c:s.citizens())
+            if(c.profession()==CitizenProfession.WORKER && site.id().equals(c.workerAccess.fillSite)
+                    && step.position().equals(c.workerAccess.block))return true;
+        return false;
+    }
+    /** Positions held by workers on this worksite during a synchronous read-only layer filter. */
+    public static Set<BlockPos> accessFillPositions(SettlementRecord s,BlueprintRecord site){
+        Set<BlockPos> positions=null;
+        for(var c:s.citizens()){
+            var work=c.workerAccess;
+            if(c.profession()!=CitizenProfession.WORKER || !site.id().equals(work.fillSite) || work.block==null)continue;
+            if(positions==null)positions=new HashSet<>();
+            positions.add(work.block.immutable());
+        }
+        return positions==null?Set.of():positions;
     }
     /** The registered fill cap is below the worker's eventual feet, not the building anchor. */
     public static Integer foundationColumnSurface(BlueprintRecord site,BlockPos feet){
@@ -181,40 +210,56 @@ public final class WorkerAccessService {
     /** A complete paid column lets a worker leave a low foundation without abandoning its layer. */
     public static boolean canRaiseFoundation(ServerLevel l,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e,
             BlueprintRecord site,BlockPos feet,int surface){
+        return canRaiseFoundation(l,s,c,e,site,feet,surface,c.targetPosition()==null?s.corePosition():c.targetPosition());
+    }
+    private static boolean canRaiseFoundation(ServerLevel l,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e,
+            BlueprintRecord site,BlockPos feet,int surface,BlockPos goal){
         var p=site.terrainProject();
-        if(p==null || p.bridge || p.areaClearance || p.roadReclaim || p.cancelled || p.completed
+        if(p==null || p.bridge || p.areaClearance || p.roadReclaim || p.cancelled || p.completed || p.heightSuperseded
+                || site.cancellationQueued() || !TerrainService.allowed(s,site)
                 || feet.getY()>surface || surface-feet.getY()>16 || !l.hasChunkAt(feet)
                 || !l.getBlockState(feet.below()).isFaceSturdy(l,feet.below(),Direction.UP))return false;
-        var needed=new HashMap<Item,Integer>();
-        for(int y=feet.getY();y<=surface;y++) {
-            var at=feet.atY(y);var step=p.indices(at).stream().filter(i->i>=p.cursor && !p.finished.get(i))
-                    .map(p.steps::get).filter(a->FoundationPlacement.applies(p,a)).findFirst().orElse(null);
-            if(step==null || !FoundationPlacement.replaces(l,p,step) || !TerrainService.guard(l,s,site,step).isEmpty()
-                    || !l.getBlockState(at).getCollisionShape(l,at).isEmpty())return false;
-            var state=l.getBlockState(at);
-            var tag=state.is(BlockTags.MINEABLE_WITH_PICKAXE)?ItemTags.PICKAXES:state.is(BlockTags.MINEABLE_WITH_AXE)?ItemTags.AXES:ItemTags.SHOVELS;
-
-            var item=BuriedFillMaterials.choose(l,s,p,step,c).getBlock().asItem();needed.merge(item,1,Integer::sum);
-        }
+        if(!fundedColumn(l,s,site,feet,surface))return false;
         var landing=feet.atY(surface+1);
         boolean exit=false;for(var d:Direction.Plane.HORIZONTAL)for(int dy:new int[]{0,1,-1}){
             var next=landing.relative(d).above(dy);
             if(e.canStandAtPosition(next) && l.getFluidState(next).isEmpty() && l.getFluidState(next.below()).isEmpty()
                     && e.canTraverseRecordedConstructionEdge(landing,next))exit=true;
         }
-        return (exit || paidExitClearance(l,s,c,e,landing,c.targetPosition()==null?s.corePosition():c.targetPosition()))
+        return (exit || paidExitClearance(l,s,c,e,landing,goal))
                 && l.getFluidState(landing).isEmpty() && l.getFluidState(landing.above()).isEmpty()
                 && l.getBlockState(landing).getCollisionShape(l,landing).isEmpty()
-                && l.getBlockState(landing.above()).getCollisionShape(l,landing.above()).isEmpty()
-                && needed.entrySet().stream().allMatch(a->c.inventory().stream().filter(stack->stack.is(a.getKey()))
-                    .mapToInt(ItemStack::getCount).sum()>=a.getValue());
+                && l.getBlockState(landing.above()).getCollisionShape(l,landing.above()).isEmpty();
+    }
+    /** One physical allocation per height, from the first missing
+     * support to the last lift. A preview neither charges nor reserves. */
+    static boolean fundedColumn(ServerLevel l,SettlementRecord s,BlueprintRecord site,
+                                 BlockPos feet,int surface) {
+        var p=site.terrainProject();
+        if(feet.getY()>surface || !TerrainSurface.bearing(l,feet.below()))return false;
+        var supply=com.hkin.exiledsettlement.terrain.FillSupply.publicStock(l,s);
+        TerrainProject.Step previous=null;
+        for(int y=feet.getY();y<=surface;y++) {
+            var at=feet.atY(y);
+            var step=p.indices(at).stream().filter(i->i>=p.cursor && !p.finished.get(i) && !p.abandoned.get(i))
+                    .map(p.steps::get).filter(a->FoundationPlacement.applies(p,a)).findFirst().orElse(null);
+            if(step==null || !FoundationPlacement.replaces(l,p,step)
+                    || !l.getBlockState(at).getCollisionShape(l,at).isEmpty()
+                    || !TerrainService.previewAccessFill(l,s,site,step,previous))return false;
+            // Prove that every step to the landing has a distinct unit. The placement
+            // revalidates and pays from this project's stock even if another worker takes over.
+            if(supply.assign(p,step).source()==com.hkin.exiledsettlement.terrain.FillSupply.Source.MISSING
+                    && !com.hkin.exiledsettlement.building.SettlementInventoryService.hasCreativeSupply(l,s))return false;
+            previous=step;
+        }
+        return true;
     }
     /** A registered paid head-clearance can provide the next workface above a supported column. */
     private static boolean paidExitClearance(ServerLevel l,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity e,BlockPos landing,BlockPos goal){
         var cut=previewCut(l,s,c,landing,goal,e);if(cut==null)return false;
-        boolean registered=s.terrain().projectsAt(cut).stream().anyMatch(p->{
+        boolean registered=s.terrain().projectsAtStream(cut).anyMatch(p->{
             if(p.cancelled || p.completed || p.heightSuperseded || p.bridge || p.roadReclaim || p.areaClearance)return false;
-            var site=s.blueprint(p.id);var target=p.template().placementAt(cut);
+            var site=s.blueprint(p.id);var target=p.placementAt(cut);
             return site!=null && TerrainService.allowed(s,site) && target!=null && target.state().isAir()
                     && p.indices(cut).stream().anyMatch(i->i>=p.cursor && !p.finished.get(i) && !p.abandoned.get(i)
                             && !p.steps.get(i).fill() && TerrainService.guard(l,s,site,p.steps.get(i)).isEmpty());
@@ -323,8 +368,19 @@ public final class WorkerAccessService {
         }
         out.add("neighbours",cells);return out;
     }
+    private static boolean personalExit(SettlementRecord settlement,CitizenRecord resident) {
+        var site=resident.targetBlueprintId()==null?null:settlement.blueprint(resident.targetBlueprintId());
+        return site!=null && BedEgressRoutes.owns(site.terrainProject());
+    }
+
     public static boolean tick(ServerLevel level,SettlementSavedData data,SettlementRecord s,CitizenRecord c,SettlementCitizenEntity entity) {
+        if(SurfaceHaulRoute.follow(level,s,c,entity))return true;
         var cut=c.workerAccess;
+        // The registered exit owns all its cuts. A separate saved access action must not
+        // enlarge it to reach a work face outside that surveyed passage.
+        if((cut.advance!=null || cut.block!=null) && personalExit(s,c)) {
+            cut.clear();data.touch();return false;
+        }
         if(cut.advance!=null){
             if(entity.navigationFeetPosition().equals(cut.advance) && entity.onGround()){
                 cut.clear();data.touch();return false;
@@ -340,12 +396,16 @@ public final class WorkerAccessService {
         var p=cut.block;if(p==null)return false;
         if(cut.fillSite!=null){
             var site=s.blueprint(cut.fillSite);
-            if(site==null || site.cancellationQueued() || !p.equals(entity.navigationFeetPosition())
+            if(site==null || site.cancellationQueued() || !TerrainService.allowed(s,site)
+                    || !p.equals(entity.navigationFeetPosition())
                     || !entity.onGround() || entity.isInWater() || !CitizenInteractionRange.contains(entity,p)){
                 cut.clear();data.touch();return false;
             }
-            if(level.getGameTime()-cut.lastTick<10)return true;
+            // Count the same attended footing operation as a regular site worker.
+            // Do not clear its station between the first sample and its next pulse.
+            if(level.getGameTime()-cut.lastTick>=160){cut.clear();data.touch();return false;}
             CitizenWorkService.advanceAccessFill(level,data,s,site,c,entity,p);
+            if(cut.block!=null && TerrainService.at(level,site,p)!=null)return true;
             cut.clear();entity.navigationGeometryChanged(level.getGameTime());data.touch();return true;
         }
         var state=level.getBlockState(p);
@@ -388,7 +448,7 @@ public final class WorkerAccessService {
         }
         var result=SiteClearance.clear(level,p,entity,tool,part->allowed(level,s,part,c));
         if(!result.failure().isEmpty()){c.updateWorkFailure(result.failure());cut.clear();data.touch();return true;}
-        for(var drop:result.drops()){var left=c.insertIntoInventory(drop);if(!left.isEmpty())Block.popResource(level,p,left);}
+        for(var drop:result.drops()){var left=ResidentIntake.salvage(s,c,c.targetBlueprintId(),p,drop);if(!left.isEmpty())Block.popResource(level,p,left);}
         if(slot>=0)c.damageInventoryItem(slot,1);
         com.hkin.exiledsettlement.debug.SaveAcceptanceService.action(level,c,"worker_access_cut",p,cut.original,1);
         CitizenWorkService.recordActualEngineeringAction(level,entity);

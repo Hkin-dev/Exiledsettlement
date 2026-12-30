@@ -73,6 +73,9 @@ public final class HomeLogisticsGameTests {
     @GameTest(templateNamespace="exiledsettlement_timed",template="empty")
     public static void savedDeliveryResumesWithRealCarriedQuantityAndCancelsSafely(GameTestHelper h) {
         var f=fixture(h);var l=h.getLevel();var c=f.s.addMigrant();c.setManualAssignment(CitizenProfession.WAREHOUSE_KEEPER,f.warehouse.id());c.assignHome(f.home.id());
+        c.setRationLimit(2);
+        c.insertIntoInventory(new ItemStack(Items.COOKED_BEEF,2));
+        h.assertTrue(!HomeDeliveryService.assign(l,f.s,c,f.warehouse),"Keeper's private rations became a shipment");
         f.s.community().stewardEnabled=true;WarehouseInventoryService.insert(l,f.warehouse,new ItemStack(Items.BREAD,16));
         h.assertTrue(HomeDeliveryService.assign(l,f.s,c,f.warehouse),"No household delivery assigned");
         HomeDeliveryService.work(l,SettlementSavedData.get(l),f.s,c,f.e);
@@ -82,6 +85,7 @@ public final class HomeLogisticsGameTests {
         f.e.moveTo(f.at.getX()+18.5,f.at.getY(),f.at.getZ()+.5,0,0);
         HomeDeliveryService.work(l,SettlementSavedData.get(l),f.s,c,f.e);
         h.assertTrue(WarehouseInventoryService.countItem(l,f.home,Items.BREAD)==16 && c.inventory().stream().noneMatch(i->i.is(Items.BREAD)),"Second leg duplicated or lost inventory");
+        h.assertTrue(c.availableItemCount(Items.COOKED_BEEF)==2,"Lost personal meals during delivery");
         c.life().load(saved);c.insertIntoInventory(new ItemStack(Items.BREAD,7));c.assignProfession(CitizenProfession.WORKER,null);
         HomeDeliveryService.work(l,SettlementSavedData.get(l),f.s,c,f.e);
         h.assertTrue(c.life().task.isEmpty() && c.inventory().stream().filter(i->i.is(Items.BREAD)).mapToInt(ItemStack::getCount).sum()==7,"Canceled job deleted carried goods");

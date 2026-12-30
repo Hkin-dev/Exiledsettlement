@@ -21,7 +21,7 @@ public final class ConstructionForceWork {
     private ConstructionForceWork() {}
     public static boolean put(ServerLevel level,SettlementRecord s,BlockPos at,BlockState target) {
         if(!ConstructionDebugService.workEnabled(level,s) || !clearForEvolve(level,s,at))return false;
-        return putAuthorized(level,s,at,target);
+        return putAuthorized(level,s,at,target,false);
     }
     public static boolean putTerrain(ServerLevel level,SettlementRecord s,BlueprintRecord site,BlockPos at,BlockState target) {
         boolean evolve=TerrainEvolveDebugService.authorizes(level,s,site);
@@ -29,7 +29,11 @@ public final class ConstructionForceWork {
         // Leave a local escape margin around living bodies, including their footing.
         // Never turn fast terrain publication into an enclosing wall beside a resident.
         if(evolve && !level.getEntitiesOfClass(LivingEntity.class,new AABB(at).inflate(1),e->e.isAlive()&&!e.isSpectator()).isEmpty())return false;
-        return putAuthorized(level,s,at,target);
+        // A removed public-ground cell is not a prohibition on an explicitly registered
+        // building's exact blueprint cell. Keep the suppression for all public maintenance.
+        boolean ownedBuilding=site!=null && s.blueprint(site.id())==site && site.terrainProject()==null
+                && !site.cancellationQueued() && BlueprintTemplates.create(site).placementAt(at)!=null;
+        return putAuthorized(level,s,at,target,ownedBuilding);
     }
     public static boolean clearForEvolve(ServerLevel level,SettlementRecord s,BlockPos at) {
         return !TerrainEvolveDebugService.running(level,s) || level.getEntitiesOfClass(LivingEntity.class,
@@ -49,7 +53,7 @@ public final class ConstructionForceWork {
         }
         for(var at:List.copyOf(s.roadRepairPositions()))jobs.add(()->repairRoad(level,s,at));
         for(var incident:s.mobRecovery().incidents.values())for(var cell:incident.cells.values())
-            if(cell.status==MobRecoveryState.Status.PENDING)jobs.add(()->cell.status==MobRecoveryState.Status.PENDING
+            if(cell.status()==MobRecoveryState.Status.PENDING)jobs.add(()->cell.status()==MobRecoveryState.Status.PENDING
                     && MobRecoveryService.debugPlace(level,s,incident,cell).isEmpty());
         return jobs;
     }
@@ -63,10 +67,11 @@ public final class ConstructionForceWork {
         }
         return false;
     }
-    private static boolean putAuthorized(ServerLevel level,SettlementRecord s,BlockPos at,BlockState target) {
+    private static boolean putAuthorized(ServerLevel level,SettlementRecord s,BlockPos at,BlockState target) {return putAuthorized(level,s,at,target,false);}
+    private static boolean putAuthorized(ServerLevel level,SettlementRecord s,BlockPos at,BlockState target,boolean ownedBuilding) {
         if(!level.hasChunkAt(at)
                 || level.isOutsideBuildHeight(at) || !s.contains(at) || at.equals(s.corePosition())
-                || s.community().danger(at) || s.decorations().forbidden(at) || s.terrain().suppressed.contains(at.asLong()))return false;
+                || s.community().danger(at) || s.decorations().forbidden(at) || !ownedBuilding&&s.terrain().suppressed.contains(at.asLong()))return false;
         var before=level.getBlockState(at);
         if(BlueprintService.matchesPlacedState(before,target)){BlueprintBlockStateResolver.refreshAround(level,at);return true;}
         if(!target.getCollisionShape(level,at).isEmpty()
@@ -128,15 +133,16 @@ public final class ConstructionForceWork {
             break;
         }
         for(var incident:s.mobRecovery().incidents.values()) {
-            for(var cell:incident.cells.values())if(cell.status==MobRecoveryState.Status.PENDING) {
+            for(var cell:incident.cells.values())if(cell.status()==MobRecoveryState.Status.PENDING) {
                 if(MobRecoveryService.debugPlace(level,s,incident,cell).isEmpty())break;
             }
         }
     }
     private static boolean road(ServerLevel level,SettlementRecord s,AutoRoadState.Route route) {
         if(route.suppressed || !AutoRoadService.routeAllowed(s,route))return false;
-        // Rotate a bounded scan so an inaccessible first cell cannot hide later work.
-        for(int n=0;n<Math.min(64,route.cells.size());n++) {
+        // Instant mode must visit the complete route before declaring this carrier blocked.
+        int scan=com.hkin.exiledsettlement.terrain.InstantTerrainService.enabled(level,s)?route.cells.size():Math.min(64,route.cells.size());
+        for(int n=0;n<scan;n++) {
             int i=Math.floorMod(route.workCursor++,route.cells.size());
             if(route.completed.get(i) && !route.repairs.get(i))continue;
             var at=route.cells.get(i);
@@ -156,7 +162,7 @@ public final class ConstructionForceWork {
         return false;
     }
     private static boolean repairBuilding(ServerLevel level,SettlementRecord s,BuildingRecord b) {
-        if(!BlueprintTemplates.supports(b.type()))return false;
+        if(!BlueprintTemplates.hasTemplate(b))return false;
         var template=BlueprintTemplates.createForBuilding(b);
         for(var at:List.copyOf(b.repairPositions())) {
             if(!level.hasChunkAt(at) || MobRecoveryService.owns(s,at))continue;

@@ -45,7 +45,7 @@ public final class PastureCaptureService {
     public static final String LEAD_TAG = "exiledsettlement.pastureCaptureLead";
     private static final int NO_PROGRESS_TICKS = 400;
     private static final int ATTEMPT_TICKS = 2400;
-    private static final int RETRY_TICKS = 200;
+    private static final int RETRY_TICKS = 600;
     private static final int LEASH_RESTORE_TICKS = 120;
     private static final Map<CitizenRecord, Attempt> ATTEMPTS = new WeakHashMap<>();
     private static final Map<CitizenRecord, Map<UUID, Long>> DEFERRED = new WeakHashMap<>();
@@ -55,12 +55,27 @@ public final class PastureCaptureService {
 
     private static final class Attempt {
         final UUID animal;
-        final long started;
+        long started;
         long progress;
         Vec3 workerPosition, animalPosition;
         BlueprintEntrance gate;
         BlockPos destination;
         long checkDestinationAt;
+        boolean approachingStalledAnimal;
+        long allowAnimalToSettleUntil;
+        final java.util.Set<BlockPos> rejected = new java.util.HashSet<>();
+        long closerAt;
+        double best = Double.MAX_VALUE;
+        boolean returning;
+
+        boolean stalled(double distance, long now) {
+            if (distance < best - .5D) {
+                if (best < Double.MAX_VALUE) started = now;
+                best = distance;
+                closerAt = now;
+            }
+            return now - closerAt >= 200;
+        }
 
         Attempt(CitizenRecord citizen, SettlementCitizenEntity worker, Animal target, long now) {
             animal = citizen.targetItemEntityId();
@@ -71,7 +86,7 @@ public final class PastureCaptureService {
 
         boolean expired(SettlementCitizenEntity worker, Animal target, long now) {
             if (workerPosition.distanceToSqr(worker.position()) > 0.25D
-                    || target != null && (animalPosition == null
+                    || target != null && target.getLeashHolder() == worker && (animalPosition == null
                     || animalPosition.distanceToSqr(target.position()) > 0.25D)) {
                 progress = now;
                 workerPosition = worker.position();
@@ -100,7 +115,9 @@ public final class PastureCaptureService {
         BuildingRecord pasture = settlement.building(citizen.targetBuildingId());
         Entity target = citizen.targetItemEntityId() == null ? null : level.getEntity(citizen.targetItemEntityId());
         Animal animal = target instanceof Animal value ? value : null;
-        if (!settlement.active() || !CitizenWorkService.usable(pasture, BuildingType.PASTURE_AREA)
+        if (!settlement.active() || citizen.profession() != CitizenProfession.HERDSMAN
+                || !CitizenWorkService.usable(pasture, BuildingType.PASTURE_AREA)
+                || !pasture.id().equals(citizen.workBuildingId())
                 || pasture.demolitionQueued()) {
             fail(level, data, citizen, worker, "PASTURE_UNAVAILABLE");
             return;
@@ -114,17 +131,18 @@ public final class PastureCaptureService {
             fail(level, data, citizen, worker, "PASTURE_CAPTURE_NO_PROGRESS");
             return;
         }
-        if (animal == null) {
+        if (animal == null || !level.isPositionEntityTicking(animal.blockPosition())) {
             worker.stopSettlementNavigation();
             status(data, citizen, worker, CitizenActivity.BLOCKED, "PASTURE_ANIMAL_UNLOADED");
             return;
         }
         if (!eligible(settlement, pasture, animal)
+                || !animal.isLeashed() && !PastureSearch.availableAt(level, settlement, animal.blockPosition())
                 || animal.isLeashed() && animal.getLeashHolder() != worker) {
             fail(level, data, citizen, worker, "PASTURE_ANIMAL_PROTECTED");
             return;
         }
-        if (!insideBody(pasture, animal) && !PastureResidentService.ownedBy(settlement, pasture, animal)
+        if (!insideBody(pasture, animal)
                 && population(level, pasture) >= BuildingProductionService.animalCapacity(pasture)) {
             fail(level, data, citizen, worker, "PASTURE_FULL");
             return;
@@ -150,6 +168,7 @@ public final class PastureCaptureService {
         }
         if (animal.isLeashed()) RESTORE_WAIT.remove(animal);
         if (animal.isLeashed() && insideBody(pasture, worker) && insideBody(pasture, animal)
+                && (attempt.gate == null || clearOfGate(animal, attempt.gate))
                 && PastureResidentService.inside(pasture, animal.blockPosition())) {
             complete(level, data, settlement, citizen, worker, pasture, animal);
             return;
@@ -157,12 +176,13 @@ public final class PastureCaptureService {
         if (attempt.gate == null || !usableGate(level, attempt.gate)) {
             long savedGate = paid.getLong("Gate");
             attempt.gate = paid.contains("Gate")
-                    ? BlueprintTemplates.createForBuilding(pasture).entrances().stream()
+                    ? BlueprintTemplates.entrancesForBuilding(pasture).stream()
                         .filter(gate -> gate.position().asLong() == savedGate && usableGate(level, gate))
                         .findFirst().orElse(null)
                     : null;
-            if (attempt.gate == null) attempt.gate = entrance(level, pasture, animal.blockPosition());
+            if (attempt.gate == null) attempt.gate = entrance(level, pasture, animal.blockPosition(), attempt.rejected);
             attempt.destination = null;
+            attempt.checkDestinationAt = 0;
         }
         if (level.getGameTime() >= attempt.checkDestinationAt) {
             if (attempt.destination == null || !standing(level, attempt.destination)) {
@@ -172,8 +192,7 @@ public final class PastureCaptureService {
         }
         BlockPos goal = attempt.destination;
         if (attempt.gate == null || goal == null) {
-            worker.stopSettlementNavigation();
-            status(data, citizen, worker, CitizenActivity.BLOCKED, "PASTURE_NO_SAFE_ENTRANCE");
+            fail(level, data, citizen, worker, "PASTURE_NO_SAFE_ENTRANCE");
             return;
         }
         if (citizen.updateTargetPosition(goal)) data.touch();
@@ -183,16 +202,24 @@ public final class PastureCaptureService {
                 return;
             }
             if (worker.distanceToSqr(animal) > 6.25D || !worker.hasLineOfSight(animal)) {
+                if (attempt.stalled(worker.distanceTo(animal), level.getGameTime())) {
+                    fail(level, data, citizen, worker, "PASTURE_CAPTURE_NO_PROGRESS");
+                    return;
+                }
                 CitizenWorkService.move(data, citizen, worker, animal.blockPosition(), CitizenActivity.CAPTURING);
                 return;
             }
             ItemStack availableLead = citizen.inventory().stream().filter(stack -> stack.is(Items.LEAD))
                     .findFirst().orElse(ItemStack.EMPTY);
-            if (!ResidentAnimalInteraction.allowed(level, settlement, citizen, worker, animal, availableLead)) {
+            if (!ResidentAnimalInteraction.captureAllowed(level, settlement, citizen, worker, animal, availableLead)) {
                 fail(level, data, citizen, worker, "PROTECTED_AREA");
                 return;
             }
             if (!eligible(settlement, pasture, animal) || animal.isLeashed()
+                    || !animal.canBeLeashed() || !PastureSearch.availableAt(level, settlement, animal.blockPosition())
+                    || !PastureResidentService.ownedBy(settlement, pasture, animal)
+                        && CitizenWorkService.protectedFromHunting(level, settlement, animal)
+                    || population(level, pasture) >= BuildingProductionService.animalCapacity(pasture)
                     || !worker.isAlive() || !citizen.alive() || !settlement.active()
                     || citizen.workState() != CitizenWorkState.TO_CAPTURE
                     || !animal.getUUID().equals(citizen.targetItemEntityId())
@@ -224,18 +251,63 @@ public final class PastureCaptureService {
             data.touch();
         }
         worker.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.LEAD));
-        PastureEscortGoal.attach(level, settlement, citizen, worker, pasture, animal, goal);
-        if (insideBody(pasture, worker) && insideBody(pasture, animal)
+        PastureEscortGoal.attach(level, settlement, citizen, worker, pasture, animal, goal, attempt.gate);
+        if (insideBody(pasture, worker) && insideBody(pasture, animal) && clearOfGate(animal, attempt.gate)
                 && PastureResidentService.inside(pasture, animal.blockPosition())) {
             complete(level, data, settlement, citizen, worker, pasture, animal);
             return;
         }
-        if (worker.distanceToSqr(animal) > 36.0D) {
+        double separation = worker.distanceToSqr(animal);
+        long now = level.getGameTime();
+        if (!attempt.returning) {
+            attempt.returning = true;
+            attempt.best = Double.MAX_VALUE;
+            attempt.progress = now;
+        }
+        if (attempt.stalled(Math.sqrt(animal.blockPosition().distSqr(goal)), now)) {
+            if (insideBody(pasture, worker)) {
+                fail(level, data, citizen, worker, "PASTURE_CAPTURE_NO_PROGRESS");
+                return;
+            }
+            attempt.rejected.add(attempt.gate.position());
+            var next = entrance(level, pasture, animal.blockPosition(), attempt.rejected);
+            if (next == null) {
+                fail(level, data, citizen, worker, "PASTURE_CAPTURE_NO_PROGRESS");
+                return;
+            }
+            attempt.gate = next;
+            if (paidFor(paid, settlement, citizen, pasture)) paid.putLong("Gate", next.position().asLong());
+            attempt.destination = null;
+            attempt.checkDestinationAt = 0;
+            attempt.best = Double.MAX_VALUE;
+            attempt.progress = now;
+            worker.stopSettlementNavigation();
+            return;
+        }
+        if (separation > 36.0D && now - attempt.progress >= 40) {
+            attempt.approachingStalledAnimal = true;
+        }
+        if (attempt.approachingStalledAnimal) {
+            // A taut lead can suspend the sheep just off its ground path at a
+            // ledge. Walk back until it has slack and can choose its own footing.
+            if (separation > 16.0D) {
+                CitizenWorkService.move(data, citizen, worker, animal.blockPosition(), CitizenActivity.CAPTURING);
+                return;
+            }
+            attempt.approachingStalledAnimal = false;
+            attempt.allowAnimalToSettleUntil = now + 30;
+        }
+        if (separation > 36.0D || now < attempt.allowAnimalToSettleUntil) {
             worker.stopSettlementNavigation();
             status(data, citizen, worker, CitizenActivity.CAPTURING, "PASTURE_WAITING_FOR_ANIMAL");
             return;
         }
-        BlockPos approach = attempt.gate.position().relative(attempt.gate.outward(), 1);
+        BlockPos approach = gateFoot(level, attempt.gate.position(), attempt.gate.outward());
+        if (approach == null) {
+            worker.stopSettlementNavigation();
+            status(data, citizen, worker, CitizenActivity.BLOCKED, "PASTURE_NO_SAFE_ENTRANCE");
+            return;
+        }
         boolean gateOpen = gateOpen(level, attempt.gate.position());
         if (!insideBody(pasture, worker) && (!gateOpen || worker.distanceToSqr(
                 approach.getX() + .5D, approach.getY(), approach.getZ() + .5D) > 4.0D)) {
@@ -408,6 +480,11 @@ public final class PastureCaptureService {
     private static void fail(ServerLevel level, SettlementSavedData data, CitizenRecord citizen,
                              SettlementCitizenEntity worker, String reason) {
         UUID id = citizen.targetItemEntityId();
+        if (id != null && "PASTURE_CAPTURE_NO_PROGRESS".equals(reason)) {
+            var town = data.findById(CitizenProjectionService.settlementId(worker)).orElse(null);
+            var pasture = town == null ? null : town.building(citizen.targetBuildingId());
+            if (pasture != null) PastureSearch.deferRoute(pasture, id, level.getGameTime() + RETRY_TICKS);
+        }
         if (id != null) DEFERRED.computeIfAbsent(citizen, unused -> new java.util.HashMap<>())
                 .put(id, level.getGameTime() + RETRY_TICKS);
         CitizenWorkService.clear(data, citizen, worker);
@@ -438,8 +515,8 @@ public final class PastureCaptureService {
                     .map(cell -> cell.ground().above()).filter(at -> standing(level, at)).forEach(choices::add);
         } else {
             for (BlockPos at : BlockPos.betweenClosed(
-                    new BlockPos(pasture.minCorner().getX() + 1, pasture.position().getY(), pasture.minCorner().getZ() + 1),
-                    new BlockPos(pasture.maxCorner().getX() - 1, pasture.position().getY(), pasture.maxCorner().getZ() - 1))) {
+                    new BlockPos(pasture.workingLand().min().getX() + 1, pasture.position().getY(), pasture.workingLand().min().getZ() + 1),
+                    new BlockPos(pasture.workingLand().max().getX() - 1, pasture.position().getY(), pasture.workingLand().max().getZ() - 1))) {
                 if (standing(level, at)) choices.add(at.immutable());
             }
         }
@@ -464,16 +541,41 @@ public final class PastureCaptureService {
 
     @Nullable
     private static BlueprintEntrance entrance(ServerLevel level, BuildingRecord pasture, BlockPos from) {
-        return BlueprintTemplates.createForBuilding(pasture).entrances().stream()
-                .filter(gate -> usableGate(level, gate))
+        return entrance(level, pasture, from, java.util.Set.of());
+    }
+
+    @Nullable
+    private static BlueprintEntrance entrance(ServerLevel level, BuildingRecord pasture, BlockPos from,
+                                               java.util.Set<BlockPos> rejected) {
+        return BlueprintTemplates.entrancesForBuilding(pasture).stream()
+                .filter(gate -> !rejected.contains(gate.position()) && usableGate(level, gate))
                 .min(Comparator.comparingDouble(gate -> gate.position().distSqr(from))).orElse(null);
     }
 
     private static boolean usableGate(ServerLevel level, BlueprintEntrance entrance) {
-        return level.hasChunkAt(entrance.position())
-                && level.getBlockState(entrance.position()).getBlock() instanceof FenceGateBlock
-                && standing(level, entrance.position().relative(entrance.outward()))
-                && standing(level, entrance.position().relative(entrance.outward().getOpposite()));
+        BlockPos gate = entrance.position();
+        return level.hasChunkAt(gate)
+                && level.getBlockState(gate).getBlock() instanceof FenceGateBlock
+                && level.getBlockState(gate).getValue(FenceGateBlock.FACING).getAxis() == entrance.outward().getAxis()
+                && FarmEarthworkPlan.support(level, gate.below())
+                && level.getFluidState(gate).isEmpty() && clearForGate(level, gate.above())
+                && gateFoot(level, gate, entrance.outward()) != null
+                && gateFoot(level, gate, entrance.outward().getOpposite()) != null;
+    }
+
+    /** Both bodies cross the open gate on its actual footing. A one-block rise needs headroom over the lower side. */
+    @Nullable
+    static BlockPos gateFoot(ServerLevel level, BlockPos gate, Direction side) {
+        BlockPos beside = gate.relative(side);
+        if (!level.hasChunkAt(beside)) return null;
+        if (standing(level, beside)) return beside;
+        if (standing(level, beside.above()) && clearForGate(level, gate.above(2))) return beside.above();
+        if (standing(level, beside.below()) && clearForGate(level, beside.above())) return beside.below();
+        return null;
+    }
+
+    private static boolean clearForGate(ServerLevel level, BlockPos pos) {
+        return level.getFluidState(pos).isEmpty() && level.getBlockState(pos).getCollisionShape(level, pos).isEmpty();
     }
 
     private static boolean gateOpen(ServerLevel level, BlockPos at) {
@@ -482,8 +584,12 @@ public final class PastureCaptureService {
         return state.getBlock() instanceof FenceGateBlock && state.getValue(FenceGateBlock.OPEN);
     }
 
+    static boolean clearOfGate(Animal animal, BlueprintEntrance gate) {
+        return inwardDistance(animal.blockPosition(), gate, gate.outward().getOpposite()) >= 2;
+    }
+
     static boolean insideBody(BuildingRecord pasture, Entity entity) {
-        AABB box = entity.getBoundingBox().deflate(.02D, 0, .02D);
+        AABB box = entity.getBoundingBox().deflate(1.0E-6D, 0, 1.0E-6D);
         return interior(pasture, BlockPos.containing(box.minX, entity.getY(), box.minZ))
                 && interior(pasture, BlockPos.containing(box.minX, entity.getY(), box.maxZ))
                 && interior(pasture, BlockPos.containing(box.maxX, entity.getY(), box.minZ))
@@ -501,8 +607,7 @@ public final class PastureCaptureService {
             return cell != null && pasture.region().contains(at)
                     && cell.use() != ProductionRegion.Use.BOUNDARY && cell.use() != ProductionRegion.Use.GATE;
         }
-        return at.getX() > pasture.minCorner().getX() && at.getX() < pasture.maxCorner().getX()
-                && at.getZ() > pasture.minCorner().getZ() && at.getZ() < pasture.maxCorner().getZ()
+        return pasture.workingLand().inside(at)
                 && at.getY() >= pasture.minCorner().getY() && at.getY() <= pasture.maxCorner().getY() + 2;
     }
 
@@ -512,8 +617,7 @@ public final class PastureCaptureService {
             if (pasture.type() != BuildingType.PASTURE_AREA || !pasture.active()) continue;
             PastureResidentService.reconcile(level, settlement, pasture);
             BuildingBlueprintTemplate template = BlueprintTemplates.createForBuilding(pasture);
-            BlueprintEntrance active = null;
-            SettlementCitizenEntity actor = null;
+            var arrivals = new java.util.LinkedHashMap<BlueprintEntrance, SettlementCitizenEntity>();
             for (CitizenRecord citizen : settlement.citizens()) {
                 if (!citizen.alive() || citizen.workState() != CitizenWorkState.TO_CAPTURE
                         || !pasture.id().equals(citizen.targetBuildingId())) continue;
@@ -523,10 +627,11 @@ public final class PastureCaptureService {
                         || !animal.isLeashed() || animal.getLeashHolder() != worker
                         || insideBody(pasture, worker) && insideBody(pasture, animal)) continue;
                 Attempt attempt = ATTEMPTS.get(citizen);
-                active = attempt != null && attempt.gate != null ? attempt.gate
+                var active = attempt != null && attempt.gate != null ? attempt.gate
                         : entrance(level, pasture, animal.blockPosition());
-                actor = worker;
-                if (active != null) break;
+                if (active != null && (worker.blockPosition().distSqr(active.position()) <= 9
+                        || insideBody(pasture, worker) && animal.blockPosition().distSqr(active.position()) <= 49))
+                    arrivals.put(active, worker);
             }
             for (var placement : template.gatePlacements()) {
                 BlockPos at = placement.position();
@@ -535,9 +640,12 @@ public final class PastureCaptureService {
                 boolean occupied = gateOccupied(level, at);
                 // Occupancy can hold an already-open gate; an animal merely
                 // touching a closed gate must never open it and escape.
-                boolean open = passing != null || active != null && at.distManhattan(active.position()) <= 1
+                var actor = passing;
+                for (var entry : arrivals.entrySet())
+                    if (at.distManhattan(entry.getKey().position()) <= 1) actor = entry.getValue();
+                boolean open = actor != null
                         || gateOpen(level, at) && occupied;
-                changeGate(level, settlement, at, open, passing!=null?passing:actor);
+                changeGate(level, settlement, at, open, actor);
             }
         }
     }

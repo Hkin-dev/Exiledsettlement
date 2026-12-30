@@ -64,6 +64,14 @@ public final class PlayerDesignedTemplates {
             "signpost:2", load("decor_toolrack_v1"), "signpost:3", load("decor_laundry_v1"),
             "flowerbed:2", load("decor_natural_patch_v1"),
             "woodshed:3", load("decor_composter_v1"), "woodshed:4", load("decor_hay_v1"));
+    private static final java.util.Map<String,Snapshot> STREET_DETAILS =
+            com.hkin.exiledsettlement.decoration.DecorationCatalog.ENTRIES.keySet().stream()
+                    .collect(java.util.stream.Collectors.toUnmodifiableMap(id -> id, id -> load("detail_" + id + "_20261127")));
+    private static final java.util.Map<BuildingType, Snapshot> REVIEWED_ARCHITECTURE =
+            java.util.Arrays.stream(BuildingType.values())
+                    .filter(type -> BlueprintTemplates.reviewedArchitectureVersion(type) > 0)
+                    .collect(java.util.stream.Collectors.toUnmodifiableMap(type -> type,
+                            type -> load("architecture_040_" + type.serializedName())));
     private static final java.util.Map<BuildingType, Snapshot> APPROVED_ADDITIONS = java.util.Map.of(
             BuildingType.SCHOOL, load("school_approved_v1"),
             BuildingType.SPRUCE_HOME, load("spruce_home_approved_v1"),
@@ -110,6 +118,19 @@ public final class PlayerDesignedTemplates {
             BuildingType.APARTMENT, load("apartment_player_20261018"));
 
     private static final Snapshot APARTMENT = load("apartment_v1");
+    private static final java.util.Map<BuildingType, Snapshot> GROUNDED_PLAYER_HOMES_20261031 = java.util.Map.of(
+            BuildingType.ADVANCED_HOUSE_1, load("advanced_house_1_ground_20261031"),
+            BuildingType.ADVANCED_HOUSE_2, load("advanced_house_2_ground_20261031"),
+            BuildingType.ADVANCED_HOUSE_3, load("advanced_house_3_ground_20261031"));
+
+    public static int groundedPlayerHomesVersion(BuildingType type) {
+        return switch (type) {
+            case ADVANCED_HOUSE_1, ADVANCED_HOUSE_3 -> 6;
+            case ADVANCED_HOUSE_2 -> 7;
+            default -> Integer.MAX_VALUE;
+        };
+    }
+
     private static final Snapshot BRICK_KILN = load("brick_kiln_v1");
     private static final Snapshot CHURCH = load("church_facade_v1");
     private static final Snapshot FOUNDING_CAMP = load("starter_camp_founding_v2");
@@ -208,13 +229,25 @@ public final class PlayerDesignedTemplates {
     }
 
     public static BuildingBlueprintTemplate create(BuildingType type, BlockPos anchor, Direction facing) {
-        return create(type, anchor, facing, TEMPLATE_VERSION);
+        return create(type, anchor, facing, BlueprintTemplates.currentTemplateVersion(type));
     }
 
     public static BuildingBlueprintTemplate create(
             BuildingType type, BlockPos anchor, Direction facing, int templateVersion
     ) {
         Direction horizontal = facing.getAxis().isHorizontal() ? facing : Direction.NORTH;
+        Snapshot reviewed = REVIEWED_ARCHITECTURE.get(type);
+        if (reviewed != null && templateVersion >= BlueprintTemplates.reviewedArchitectureVersion(type)) {
+            // These snapshots contain their final block states, including the warehouse chest pairs.
+            boolean stateCosts = (type == BuildingType.CHURCH || type == BuildingType.RESTAURANT) && templateVersion >= 3
+                    || type == BuildingType.SAWMILL && templateVersion >= 7;
+            return reviewed.instantiate(anchor, horizontal, 0, reviewed.clearanceInset(), stateCosts);
+        }
+        var detail = com.hkin.exiledsettlement.decoration.DecorationCatalog.byVersion(type,templateVersion);
+        if (detail != null) return STREET_DETAILS.get(detail.id()).instantiate(anchor,horizontal);
+        if (GROUNDED_PLAYER_HOMES_20261031.containsKey(type)
+                && templateVersion >= groundedPlayerHomesVersion(type))
+            return GROUNDED_PLAYER_HOMES_20261031.get(type).instantiate(anchor, horizontal);
         if (PLAYER_HOMES_20261018.containsKey(type) && templateVersion >= playerHomesVersion(type))
             return PLAYER_HOMES_20261018.get(type).instantiate(anchor, horizontal);
         if (HOMES_CAMP_20261017.containsKey(type) && templateVersion >= homesCampVersion(type))
@@ -276,6 +309,12 @@ public final class PlayerDesignedTemplates {
             int sizeY = size.get(1).getAsInt();
             int sizeZ = size.get(2).getAsInt();
             int transitionMargin = root.get("transition_margin").getAsInt();
+            // A ground-only border must not turn into a full-height clearing volume.
+            // Historical snapshots omit this field and keep their exact original bounds.
+            int clearanceInset = root.has("clearance_inset") ? root.get("clearance_inset").getAsInt() : 0;
+            if (clearanceInset < 0 || 2L * clearanceInset >= Math.min(sizeX, sizeZ)) {
+                throw new IllegalStateException("Invalid clearance inset in " + path);
+            }
             List<SourceBlock> blocks = new ArrayList<>();
             for (JsonElement element : root.getAsJsonArray("blocks")) {
                 JsonObject entry = element.getAsJsonObject();
@@ -310,7 +349,7 @@ public final class PlayerDesignedTemplates {
                 supportCorners.add(position(element.getAsJsonArray()));
             }
             return new Snapshot(type, sourceFacing, sourceAnchor, sizeX, sizeY, sizeZ,
-                    transitionMargin, List.copyOf(blocks), List.copyOf(entrances), List.copyOf(supportCorners));
+                    transitionMargin, clearanceInset, List.copyOf(blocks), List.copyOf(entrances), List.copyOf(supportCorners));
         } catch (IOException exception) {
             throw new IllegalStateException("Unable to close player-designed template " + path, exception);
         }
@@ -379,6 +418,7 @@ public final class PlayerDesignedTemplates {
             int sizeY,
             int sizeZ,
             int transitionMargin,
+            int clearanceInset,
             List<SourceBlock> blocks,
             List<SourceEntrance> entrances,
             List<BlockPos> supportCorners
@@ -388,6 +428,16 @@ public final class PlayerDesignedTemplates {
         }
 
         private BuildingBlueprintTemplate instantiate(BlockPos anchor, Direction facing, int chestRevision) {
+            return instantiate(anchor, facing, chestRevision, 0);
+        }
+
+        private BuildingBlueprintTemplate instantiate(BlockPos anchor, Direction facing,
+                                                      int chestRevision, int constructionClearanceInset) {
+            return instantiate(anchor, facing, chestRevision, constructionClearanceInset, false);
+        }
+
+        private BuildingBlueprintTemplate instantiate(BlockPos anchor, Direction facing,
+                                                      int chestRevision, int constructionClearanceInset, boolean stateCosts) {
             Rotation rotation = rotation(sourceFacing, facing);
             List<BlueprintPlacement> placements = new ArrayList<>();
             Set<BlockPos> structurePositions = new HashSet<>(blocks.size());
@@ -410,8 +460,9 @@ public final class PlayerDesignedTemplates {
                         : state.is(com.hkin.exiledsettlement.registry.ModBlocks.TOWN_HALL_MARKER.get())
                         ? Items.AIR : state.is(net.minecraft.world.level.block.Blocks.WATER)
                         ? Items.WATER_BUCKET : state.getBlock().asItem();
-                placements.add(new BlueprintPlacement(position, state,
-                        material == Items.AIR ? null : material, BlueprintPlacementMode.STRUCTURE));
+                var placement = new BlueprintPlacement(position, state,
+                        material == Items.AIR ? null : material, BlueprintPlacementMode.STRUCTURE);
+                placements.add(stateCosts ? placement.withStateCost() : placement);
                 structurePositions.add(position);
             }
 
@@ -428,9 +479,9 @@ public final class PlayerDesignedTemplates {
                 }
             }
 
-            for (int x = 0; x < sizeX; x++) {
+            for (int x = clearanceInset; x < sizeX - clearanceInset; x++) {
                 for (int y = 1; y < sizeY; y++) {
-                    for (int z = 0; z < sizeZ; z++) {
+                    for (int z = clearanceInset; z < sizeZ - clearanceInset; z++) {
                         BlockPos source = new BlockPos(x, y, z);
                         BlockPos position = anchor.offset(rotateOffset(source.subtract(sourceAnchor), rotation));
                         if (!structurePositions.contains(position)) {
@@ -466,7 +517,7 @@ public final class PlayerDesignedTemplates {
             int depth = sourceFacing.getAxis() == Direction.Axis.Z ? sizeZ : sizeX;
             return new BuildingBlueprintTemplate(type, anchor, facing, width, depth, sizeY,
                     new BlockPos(minX, minY, minZ), new BlockPos(maxX, maxY, maxZ),
-                    transitionMargin, placements, rotatedEntrances);
+                    transitionMargin, placements, rotatedEntrances, constructionClearanceInset);
         }
 
         private static int stage(BlueprintPlacement placement) {

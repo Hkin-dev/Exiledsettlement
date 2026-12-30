@@ -70,6 +70,13 @@ public final class BlueprintPlacementGroups {
         return isPrimary(first) ? List.of(placement, partner) : List.of(partner, placement);
     }
 
+    /** Either half of a door or bed points to the single charge on the lower block or foot. */
+    public static BlueprintPlacement billedPart(BuildingBlueprintTemplate template, BlueprintPlacement placement) {
+        if (isPrimary(placement.state())) return placement;
+        var group = parts(template, placement);
+        return group.isEmpty() ? placement : group.getFirst();
+    }
+
     public static boolean claimed(BuildingBlueprintTemplate template, BlueprintPlacement placement, Set<BlockPos> claims) {
         return claims.contains(placement.position()) || parts(template, placement).stream()
                 .anyMatch(part -> claims.contains(part.position()));
@@ -214,7 +221,8 @@ public final class BlueprintPlacementGroups {
             }
         }
         publish(level, snapshots);
-        Block.popResource(level, parts.getFirst().position(), new ItemStack(requested.state().getBlock().asItem()));
+        var salvage=FabricatedParts.recoverPair(level,parts);
+        if(!salvage.isEmpty())Block.popResource(level, parts.getFirst().position(),salvage);
         return true;
     }
 

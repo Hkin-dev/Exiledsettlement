@@ -47,6 +47,8 @@ public final class BlueprintTemplates {
     private static final Map<TemplateKey, BuildingBlueprintTemplate> CACHE = new LinkedHashMap<>(16, 0.75F, true);
     private static int cachedPlacements;
     private static final Map<BlueprintRecord,BuildingBlueprintTemplate> RECORDS=java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final Map<BuildingRecord,List<BlueprintEntrance>> FIXED_ENTRANCES=java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    public static void invalidate(BlueprintRecord record){RECORDS.remove(record);}
     private record TemplateKey(BuildingType type, BlockPos first, BlockPos second,
                                Direction facing, int version, boolean area) { }
 
@@ -77,8 +79,11 @@ public final class BlueprintTemplates {
     }
 
     public static boolean supports(BuildingType type) {
-        return type != BuildingType.WAGON;
+        return type != BuildingType.WAGON && !com.hkin.exiledsettlement.fortification.FortificationService.type(type);
     }
+
+    public static boolean hasTemplate(BuildingRecord building){return building.customTemplate()!=null || supports(building.type());}
+    public static boolean hasTemplate(BlueprintRecord blueprint){return blueprint.customTemplate()!=null || supports(blueprint.type());}
 
     public static BuildingBlueprintTemplate create(BuildingType type, BlockPos anchor, Direction facing) {
         return create(type, anchor, facing, currentTemplateVersion(type));
@@ -129,32 +134,39 @@ public final class BlueprintTemplates {
             case TOWN_HALL -> townHall(builder);
             case FISHING_HUT -> fishingHut(builder);
             case SAWMILL -> sawmill(builder);
-            case MINE -> MineBlueprint.create(anchor, facing);
+            case MINE -> MineBlueprint.create(anchor, facing, templateVersion);
             case WAGON, TREE_FARM, MELON_FIELD, SPRUCE_HOME, GALLERY_HOME, COURTYARD_HOME, SCHOOL,
                     STARTER_CAMP, MARKET, TAVERN, RESTAURANT, LEISURE_GARDEN,
-                    LAMP_SMALL, LAMP_ARM, LAMP_DOUBLE, BENCH, FLOWERBED, SIGNPOST, WELL, WOODSHED, CHURCH, BRICK_KILN, APARTMENT ->
+                    LAMP_SMALL, LAMP_ARM, LAMP_DOUBLE, BENCH, FLOWERBED, SIGNPOST, WELL, WOODSHED, CHURCH, BRICK_KILN, APARTMENT, CITY_WALL, CITY_GATE ->
                     throw new IllegalArgumentException(type + " has no fixed blueprint for version " + templateVersion);
         };
     }
 
     public static int currentTemplateVersion(BuildingType type) {
         return switch (type) {
-            case MINE -> 2;
-            case STARTER_CAMP -> 4;
-            case HOUSE -> 4;
-            case HOUSE_2 -> 1;
-            case WAREHOUSE -> 7;
-            case ADVANCED_HOUSE_1, ADVANCED_HOUSE_3, HOUSE_3 -> 5;
-            case ADVANCED_HOUSE_2 -> 6;
-            case APARTMENT -> 2;
-            case TOWN_HALL -> 7;
-            case HUNTING_LODGE, FISHING_HUT -> 4;
-            case TOOL_WORKSHOP, SAWMILL, SCHOOL -> 5;
-            case MARKET, TAVERN -> 3;
-            case FARM_FIELD, MELON_FIELD, PASTURE_AREA -> 6;
-            case TREE_FARM -> 4;
-            case FORESTER_LODGE -> 2;
-            default -> 1;
+            case CHURCH, RESTAURANT -> 3;
+            case SAWMILL -> 7;
+            case MINE -> 3;
+            case FARM_FIELD, MELON_FIELD, PASTURE_AREA -> 7;
+            case TREE_FARM -> 5;
+            case LAMP_SMALL, LAMP_ARM, LAMP_DOUBLE, BENCH, FLOWERBED, SIGNPOST, WELL, WOODSHED ->
+                    com.hkin.exiledsettlement.decoration.DecorationCatalog.ENTRIES.get(type.serializedName()).version();
+            default -> Math.max(1, reviewedArchitectureVersion(type));
+        };
+    }
+
+    /** First version that uses the fixed-building designs reviewed for test40. */
+    static int reviewedArchitectureVersion(BuildingType type) {
+        return switch (type) {
+            case WAREHOUSE, ADVANCED_HOUSE_2, TOWN_HALL -> 8;
+            case ADVANCED_HOUSE_1, ADVANCED_HOUSE_3 -> 7;
+            case HOUSE_3, TOOL_WORKSHOP, SAWMILL, SCHOOL -> 6;
+            case STARTER_CAMP, HOUSE, HUNTING_LODGE, FISHING_HUT -> 5;
+            case MARKET, TAVERN -> 4;
+            case APARTMENT, FORESTER_LODGE -> 3;
+            case HOUSE_2, SPRUCE_HOME, GALLERY_HOME, COURTYARD_HOME,
+                    BRICK_KILN, CHURCH, RESTAURANT, LEISURE_GARDEN -> 2;
+            default -> 0;
         };
     }
 
@@ -163,13 +175,34 @@ public final class BlueprintTemplates {
         if(blueprint.productionSite()!=null)return blueprint.productionSite().template();
         if(blueprint.region()!=null)return blueprint.region().template();
         if (blueprint.customTemplate() != null) return ConstructionWorkArea.template(blueprint.customTemplate().template());
-        return RECORDS.computeIfAbsent(blueprint,b->ConstructionWorkArea.template(b.dynamicArea()
+        return RECORDS.computeIfAbsent(blueprint,b->PrimaryMaterials.apply(b.constructionPrice(), ConstructionWorkArea.template(b.dynamicArea()
                 ? createArea(blueprint.type(), blueprint.areaMin(), blueprint.areaMax(), blueprint.facing(),
                 blueprint.templateVersion())
-                : create(blueprint.type(), blueprint.anchor(), blueprint.facing(), blueprint.templateVersion())));
+                : create(blueprint.type(), blueprint.anchor(), blueprint.facing(), blueprint.templateVersion()))));
+    }
+
+    /** Keep the door positions for a fixed layout without pinning its full block template. */
+    public static List<BlueprintEntrance> entrancesForBuilding(BuildingRecord building) {
+        if (!hasFixedLayout(building)) return createForBuilding(building).entrances();
+        return FIXED_ENTRANCES.computeIfAbsent(building, b -> createForBuilding(b).entrances());
+    }
+
+    static boolean hasFixedLayout(BuildingRecord building) {
+        return building.type() != BuildingType.MINE && building.customTemplate() == null
+                && building.productionSite() == null && building.region() == null;
+    }
+
+    /** Current reviewed houses are rotated and translated directly from their fixed snapshot. */
+    public static boolean hasReviewedHouseLayout(BuildingRecord building) {
+        return building.type().isHouse() && hasFixedLayout(building)
+                && building.templateVersion()==reviewedArchitectureVersion(building.type());
     }
 
     public static BuildingBlueprintTemplate createForBuilding(BuildingRecord building) {
+        return PrimaryMaterials.apply(building.constructionPrice(), originalBuilding(building));
+    }
+
+    private static BuildingBlueprintTemplate originalBuilding(BuildingRecord building) {
         if(building.productionSite()!=null)return building.productionSite().template();
         if(building.region()!=null)return building.region().template();
         if (building.customTemplate() != null) return building.customTemplate().template();
@@ -187,7 +220,10 @@ public final class BlueprintTemplates {
             return createArea(building.type(), first, second, building.facing(), building.templateVersion());
         }
         var base = create(building.type(), building.position(), building.facing(), building.templateVersion());
-        return building.type()==BuildingType.MINE ? com.hkin.exiledsettlement.building.MineExpansionService.template(building,base) : base;
+        if (building.type()!=BuildingType.MINE) return base;
+        if (building.constructionPrice()==PrimaryMaterials.CURRENT)
+            base=PrimaryMaterials.apply(building.constructionPrice(),base);
+        return com.hkin.exiledsettlement.building.MineExpansionService.template(building,base);
     }
 
     public static BuildingBlueprintTemplate createArea(
@@ -227,6 +263,9 @@ public final class BlueprintTemplates {
     ) {
         if (!type.isDynamicArea()) {
             throw new IllegalArgumentException("Building is not a variable production area: " + type);
+        }
+        if (FieldShelters.applies(type, templateVersion)) {
+            return FieldShelters.create(type, first, second, facing, templateVersion);
         }
         int minX = Math.min(first.getX(), second.getX());
         int maxX = Math.max(first.getX(), second.getX());
@@ -356,7 +395,7 @@ public final class BlueprintTemplates {
                 placements, entrances);
     }
 
-    private static int areaPlacementOrder(BuildingType type, int templateVersion, BlueprintPlacement p) {
+    static int areaPlacementOrder(BuildingType type, int templateVersion, BlueprintPlacement p) {
         if (p.mode() == BlueprintPlacementMode.CLEARANCE) return 0;
         if ((type == BuildingType.FARM_FIELD || type == BuildingType.MELON_FIELD) && templateVersion >= 4) {
             Block block = p.state().getBlock();

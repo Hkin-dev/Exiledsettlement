@@ -1,0 +1,88 @@
+{
+  "multipart": [
+    {
+      "when": {
+        "facing": "north",
+        "open": "false"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_closed",
+        "y": 0
+      }
+    },
+    {
+      "when": {
+        "facing": "north",
+        "open": "true",
+        "row": "3"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_open",
+        "y": 0
+      }
+    },
+    {
+      "when": {
+        "facing": "east",
+        "open": "false"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_closed",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "east",
+        "open": "true",
+        "row": "3"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_open",
+        "y": 90
+      }
+    },
+    {
+      "when": {
+        "facing": "south",
+        "open": "false"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_closed",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "south",
+        "open": "true",
+        "row": "3"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_open",
+        "y": 180
+      }
+    },
+    {
+      "when": {
+        "facing": "west",
+        "open": "false"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_closed",
+        "y": 270
+      }
+    },
+    {
+      "when": {
+        "facing": "west",
+        "open": "true",
+        "row": "3"
+      },
+      "apply": {
+        "model": "exiledsettlement:block/city_gate_open",
+        "y": 270
+      }
+    }
+  ]
+}

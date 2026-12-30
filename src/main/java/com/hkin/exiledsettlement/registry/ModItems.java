@@ -77,6 +77,8 @@ public final class ModItems {
             "appointment_document", AppointmentDocumentItem::new, new Item.Properties()
     );
 
+    public static final DeferredItem<BlockItem> CITY_GATE_PANEL = ITEMS.registerSimpleBlockItem(ModBlocks.CITY_GATE_PANEL);
+
     private ModItems() {
     }
 }

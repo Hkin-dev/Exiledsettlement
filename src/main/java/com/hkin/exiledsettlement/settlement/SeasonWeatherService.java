@@ -28,7 +28,6 @@ public final class SeasonWeatherService {
     private static final TagKey<Block> SUPPORTS = TagKey.create(Registries.BLOCK, ExiledSettlementMod.id("seasonal_snow_supports"));
     private static final TagKey<Block> EXCLUDED = TagKey.create(Registries.BLOCK, ExiledSettlementMod.id("seasonal_snow_excluded"));
     private static final Map<ServerLevel, Runtime> RUNTIMES = new WeakHashMap<>();
-    private static final Map<com.hkin.exiledsettlement.building.BuildingRecord, List<com.hkin.exiledsettlement.blueprint.BlueprintEntrance>> ENTRANCES = new WeakHashMap<>();
     private static final class Runtime {
         boolean internal, raining, weatherSeen;
         int season = -1, writes;
@@ -67,7 +66,7 @@ public final class SeasonWeatherService {
         if (settlement == null) return false;
         for (var building : settlement.buildings()) if (building.active()) {
             if (!com.hkin.exiledsettlement.blueprint.BlueprintTemplates.supports(building.type())) continue;
-            var entrances = ENTRANCES.computeIfAbsent(building, b -> com.hkin.exiledsettlement.blueprint.BlueprintTemplates.createForBuilding(b).entrances());
+            var entrances = com.hkin.exiledsettlement.blueprint.BlueprintTemplates.entrancesForBuilding(building);
             for (var entrance : entrances) {
                 var entry = entrance.position();
                 if (Math.abs(pos.getY() - entry.getY()) <= 1 && Math.abs(pos.getX() - entry.getX()) <= 1 && Math.abs(pos.getZ() - entry.getZ()) <= 1) return true;

@@ -53,10 +53,21 @@ public enum CitizenActivity {
     TO_CHURCH,
     BREWING,
     DELIVERING_POTIONS,
-    PRIEST_IDLE;
+    PRIEST_IDLE,
+    SORTING_STOCK,
+    COMPOSTING,
+    SMELTING,
+    GATHERING;
+
+    private static final CitizenActivity[] BY_INDEX = values();
+    private final String serialized = name().toLowerCase(Locale.ROOT);
+
+    public static CitizenActivity fromIndex(int index) {
+        return index >= 0 && index < BY_INDEX.length ? BY_INDEX[index] : IDLE;
+    }
 
     public String serializedName() {
-        return name().toLowerCase(Locale.ROOT);
+        return serialized;
     }
 
     public String translationKey() {
@@ -64,7 +75,7 @@ public enum CitizenActivity {
     }
 
     public static CitizenActivity fromSerializedName(String value) {
-        for (CitizenActivity activity : values()) {
+        for (CitizenActivity activity : BY_INDEX) {
             if (activity.serializedName().equals(value)) {
                 return activity;
             }
