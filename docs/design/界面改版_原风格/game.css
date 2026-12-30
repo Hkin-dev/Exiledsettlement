@@ -1,0 +1,87 @@
+@font-face{font-family:LocalPixel;src:url('preview.woff') format('woff');font-display:swap}
+*{box-sizing:border-box}html,body{margin:0;color:#e8e5db;background:#171916;font:14px "Microsoft YaHei UI",sans-serif}body{height:100dvh;display:grid;grid-template-rows:54px minmax(0,1fr) 42px}header,footer,.tools{display:flex;align-items:center}header,footer{gap:10px;justify-content:space-between;padding:0 22px;background:#242520}header{border-bottom:1px solid #48473c}footer{border-top:1px solid #48473c;font-size:13px;color:#cfcab9}.tools{gap:6px}button,select,input{font:inherit;color:inherit}button,select{cursor:pointer}header button,header select,#reopen{background:#363830;border:1px solid #55564a;line-height:32px;height:34px;padding:0 14px}header button:hover,header select:hover{background:#515345}header select{min-width:183px}button:disabled{cursor:default;opacity:.52}a{color:#ecd2a1;white-space:nowrap}h3,p,h4{margin:0}#stage{position:relative;overflow:hidden}#world{position:absolute;top:50%;left:50%;margin:-360px 0 0 -640px;width:1280px;height:720px;background:#25241e;image-rendering:pixelated}#world:before{content:"";position:absolute;inset:0;background:url('../界面图册_test50/images/H01-hud.png') center/cover;filter:brightness(.57) blur(6px)}#original{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}#world.show #original{z-index:90}#world.show #game{visibility:hidden}#world:not(.show):not(.resident) #original{visibility:hidden}#world:not(.show).resident #original{clip-path:polygon(0 0,100% 0,100% 100%,0 100%,0 0,240px 98px,240px 622px,1040px 622px,1040px 98px,240px 98px,0 0)}
+[hidden]{display:none!important}#game{position:absolute;top:50%;left:50%;margin:-262px 0 0 -400px;width:800px;height:524px;border:2px solid #4a321e;background:#d3c39b;color:#2c2118;font:16px/1.4 LocalPixel,SimSun,monospace;--paper:#f1e4c6;--ink:#2c2118;--sub:#665647;--edge:#8b6b42;--green:#276837;font-synthesis:none}#game *{font-weight:400}
+#titlebar{height:50px;display:flex;align-items:center;justify-content:center;background:#6a472a;color:#fff4da;position:relative}#gameTitle{font-size:22px}#game #quit{position:absolute;right:10px;top:7px;width:104px}#screen{width:752px;height:386px;margin:33px auto 0;position:relative}#game .row{display:flex;align-items:center;gap:10px}#game .stack{display:flex;flex-direction:column;gap:10px}#game .between{justify-content:space-between}#game .box{padding:14px;background:#f1e4c6;border:2px solid #96784b;box-shadow:none}#game .label{font-size:16px;color:var(--ink)}#game .muted{color:var(--sub)}#game .good{color:#21612d}#game .warn{color:#9d331b}#game h3{font-size:18px}
+#game button{isolation:isolate;position:relative;overflow:hidden;white-space:nowrap;font-size:16px;line-height:1.1;min-height:0;height:36px;border:2px solid #090909;color:#fff;background:#737373;padding:0 12px;text-shadow:2px 2px #3a3a3a;box-shadow:inset 0 2px #aaa,inset 0 -3px #464646,inset 2px 0 #999,inset -2px 0 #565656}
+#game button:before{content:"";position:absolute;z-index:-1;left:3px;top:2px;bottom:3px;width:calc(100% - 5px);max-width:119px;background:url('../界面图册_test50/images/B07-work.png') -270px -569px no-repeat;transform-origin:top left;transform:scaleX(1.1);pointer-events:none}
+#game button:disabled{opacity:1;background:#353535;box-shadow:inset 0 2px #424242;color:#a3a3a3;text-shadow:2px 2px #252525}#game button:disabled:before{display:none}
+#game button:hover:enabled,#game button:focus-visible{outline:2px solid #fff;outline-offset:-2px;filter:brightness(1.08)}
+#game input,#game select{border:2px solid #837557;background:#151515;color:white;padding:5px 7px;line-height:1.15}#game select{background:#4a4439}
+#game .tabs button,#game .stabs button,#game .wtab,#game .rj-filter button,#game .pr>.row:nth-child(2)>.pb button,#game .witem,#game .rj-place{box-shadow:none;background:transparent;border:0;color:var(--ink);text-shadow:none}
+#game .tabs button:before,#game .stabs button:before,#game .wtab:before,#game .rj-filter button:before,#game .pr>.row:nth-child(2)>.pb button:before,#game .witem:before,#game .rj-place:before{display:none}
+#game .tabs button.primary,#game .stabs button.primary,#game .wp .wtab.primary,#game .rj-filter button.primary,#game .pr>.row:nth-child(2)>.pb button.primary{background:#f1e4c6;box-shadow:inset 0 -4px #6a472a}
+#game .tabs button:hover,#game .stabs button:hover,#game .wtab:hover{background:#eadabb;outline:0}#game .wp .witem,#game .rj .rj-list button.rj-place{background:#ebdbb9;box-shadow:none;color:#2c2118}#game .wp .witem.chosen,#game .rj .rj-list button.rj-select{box-shadow:inset 5px 0 #6a472a;background:#fff0cc;color:#2c2118;border-color:#8b6b42}
+#game .wp button.danger{color:#ffb8a0;text-shadow:2px 2px #480f00;border-color:#170c09}#game .wp .wallcanvas text{font-family:LocalPixel,monospace}#game .pr .box{border-width:1px}#game .pr .pt input,#game .pr .pm input{color:white;background:#111}#game .pr .pt button:before,#game .pr .pm button:before{background-position:-270px -570px}
+#game .residentName{width:420px;height:46px;background:url('../界面图册_test50/images/B06-citizen.png') -430px -102px no-repeat;display:block;font-size:0}
+#world.resident #game{background:#d2c39c}#world.resident #screen{margin-top:8px;height:450px}#world.resident #quit{top:58px;right:22px;width:144px;height:38px;z-index:3}
+#game .tabs{display:grid;grid-template-columns:192px 192px 192px;gap:8px;margin-bottom:21px}#game .tabs button{height:38px}#game .playerpic{width:92px;height:164px;background:url('../界面图册_test50/images/B09-bag.png') -594px -211px no-repeat;image-rendering:pixelated}
+#game .nativebag{background:url('../界面图册_test50/images/B09-bag.png') -264px -198px;width:752px;height:420px;position:absolute;top:40px}
+#game .overview{display:grid;grid-template-columns:206px 1fr;gap:22px;margin:0 12px}#game .leftWho{text-align:center;padding-top:12px;border-right:2px solid #b39b71;display:flex;flex-direction:column;align-items:center;gap:10px;height:354px}#game .whoStats{display:flex;flex-direction:column;padding-right:4px}
+#game .whoStats .band{display:flex;align-items:center;justify-content:space-between;height:44px}#game .task{padding:14px 17px;background:#f1e4c6;border:2px solid #917047;line-height:1.6}
+#game .meter{height:10px;width:100%;background:#afa078;box-shadow:inset 0 2px #907f5e;margin-top:5px}#game .meter i{display:block;height:10px;background:#507e3a;box-shadow:inset 0 2px #ffffff33}
+#game button.textbtn{padding:0;color:#704124;border:none;box-shadow:none;text-shadow:none;background:none}#game button.textbtn:before{display:none}#game button.textbtn:hover{outline:none;color:#99401f;text-decoration:underline}#game .mcRule{border-top:2px solid #b19b72;margin:17px 0 9px}
+#game .mcAction{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-top:auto}#game .mcAction button{width:180px;height:40px}
+#toast{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);width:max-content;max-width:720px;padding:10px 14px;color:#fff;background:#190e1ef2;border:2px solid #4c247e;box-shadow:0 0 0 2px #140818;z-index:55;pointer-events:none}
+#modal{position:absolute;inset:-20px;background:#241b1355;display:grid;place-items:center;z-index:21}#game #modal section{width:435px;gap:20px;padding:20px}#game #modal input{width:100%}.homegrid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;height:166px;align-content:center}
+#reopen{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}body.max{grid-template-rows:0 100dvh 0}body.max header,body.max footer{display:none}body.max #stage{grid-row:2}
+@media(max-width:720px){body{grid-template-rows:84px minmax(0,1fr) 66px}header{flex-direction:column;justify-content:center;gap:3px}footer{padding:0 8px;font-size:12px}header button{padding:0 9px}}
+
+#world.resident #screen{height:462px}#game button:before{max-height:30px}#game button{ -webkit-font-smoothing:none}
+#world #game .wp button.danger{color:#ffe3d6;text-shadow:2px 2px #491708;border-color:#451811}
+#world #game .wp button:disabled{opacity:1}
+#world #game .wp .witem>span:first-child{display:none}
+#world #game .wp .witem{border:2px solid #987950;padding-left:20px}
+#world #game .wp .witem.chosen,#world #game .rj .rj-list button.rj-select{background:#fff0c7;box-shadow:inset 5px 0 #6a472a;border-color:#6a472a}
+#world #game .wp .wpanel .chosen:before{display:none}
+#world #game .wp .wpanel .chosen{background:#fff0c7;box-shadow:inset 0 -4px #6a472a;color:var(--ink);text-shadow:none;border:0}
+#world #game .pr .group .pb button.primary,#world #game .wtools .wgrid button.primary,#world[data-id=decor] #game .stack[style*="196px"] button.primary{outline:2px solid white;outline-offset:-2px;color:#fffdaf}
+#game .pr .pn i{width:32px;height:32px}#world #game .pr .pn{gap:8px}
+#world #game .wp .wallcanvas{background:#283622}
+#world[data-id=wall]:before{background-image:url('../界面图册_test50/images/H11-wall.png');filter:none}
+#world[data-id=home]:before{background-image:url('../界面图册_test50/images/A01-home.png');filter:none}
+#world[data-id=home] #game{width:840px;height:704px;margin:-352px 0 0 -420px;background:#d8c79d}
+#world[data-id=home] #titlebar{height:86px;background:url('../界面图册_test50/images/A01-home.png') -222px -10px}
+#world[data-id=home] #gameTitle{display:none}
+#world[data-id=home] #screen{width:816px;height:600px;margin-top:12px}
+#world[data-id=home] #quit{z-index:4;top:654px;right:358px;width:120px}
+#game .topnav{display:grid;grid-template-columns:repeat(4,192px);gap:16px;height:40px}
+#game .homecards{display:flex;gap:32px;margin:28px 44px 22px}
+#game .homecards>div{display:flex;align-items:center;flex-direction:column;height:144px;width:348px;background:#f1e4c6;border:2px solid #8a6941;padding:8px}
+#game .homecards strong{font-size:26px;line-height:1.25}#game .homecards button{margin-top:auto}
+#world #game .topnav button,#world #game .proj button,#world #game .homeBottom button{background:none;box-shadow:none;border:0;text-shadow:none;color:var(--ink);height:40px}
+#world #game .topnav button:before,#world #game .proj button:before,#world #game .homeBottom button:before{display:none}
+#world #game .topnav button.primary{background:#f1e4c6;box-shadow:inset 0 -4px #6a472a}
+#game .proj{margin:0 44px;display:grid;gap:8px}
+#world #game .proj button{background:#f1e4c6;border:2px solid #a8885a;box-shadow:inset 6px 0 #6f885a;display:grid;grid-template-columns:40px 230px 240px 1fr;text-align:left;align-items:center}
+#world #game .proj button:first-child{background:#ffefc4;box-shadow:inset 6px 0 #ae4728;border-color:#684426}
+#world #game .proj button span:last-child{text-align:right}
+#game .proj i{background:url('../界面图册_test50/images/A01-home.png') -290px -346px;width:32px;height:32px}
+#game .proj button+button i{background-position:-290px -394px}
+#game .homeLinks,#game .homeActions{display:flex;align-items:center;justify-content:center;gap:34px}
+#game .homeLinks{height:66px}#game .homeActions button{width:328px;height:44px}
+#game .homeBottom{position:absolute;right:86px;bottom:6px}
+#game .homeBottom button:after{content:"　›"}
+#game .homegrid{margin:0 44px 18px}
+#world:is([data-id=wallhud],[data-id=gate]):before{display:none}
+#world:is([data-id=wallhud],[data-id=gate]) #original{visibility:visible}
+#world:is([data-id=wallhud],[data-id=gate]) #game{background:none;border:none;inset:0;width:1280px;height:720px;margin:0}
+#world:is([data-id=wallhud],[data-id=gate]) #titlebar{display:none}
+#world:is([data-id=wallhud],[data-id=gate]) #screen{width:1280px;height:720px;margin:0}
+.construction{background:#141e28;position:absolute;bottom:18px;left:24px;width:1232px;height:162px;color:white;font-size:21px;line-height:1.44;text-shadow:2px 2px #0b1015;padding:11px 19px}
+.construction .hudhint{color:#ffdf99}.construction .hudkeys{color:#cae2ef;margin-top:41px;font-size:19px}
+.construction .xp{position:absolute;top:93px;left:344px;width:544px;height:16px;background:url('../界面图册_test50/images/H11-wall.png') -368px -633px}
+#game #modal{z-index:8}#world[data-id=home] #modal{inset:0}
+#world.resident #game{background:#d1c19a}
+
+#world:is([data-id=wallhud],[data-id=gate]) #original{visibility:visible!important}
+#world:has(#game[hidden]):not(.show) #original{visibility:hidden!important}
+#world:has(#game[hidden]):not(.show):before{background:#242520}
+#world.show #reopen{display:none}
+#world:is([data-id=wallhud],[data-id=gate]) .construction{background:linear-gradient(#15202cdd,#16202aee),url('../界面图册_test50/images/H11-wall.png') -24px -540px}
+#world #game .homeActions button:before,#world #game .rj-preview>button:before{width:116px;transform:scaleX(2.8)}
+#world #game .homeActions button:before{max-height:35px;transform:scale(2.74,1.04)}
+#game .homecards strong{font-weight:bold}
+#world #game .rj-preview>button:before{transform:scaleX(2.5)}
+#world[data-id=home] #game .homeBottom button{color:#6a472a}
+#world[data-id=home] #game .homeBottom button:hover{color:#8c381e}
+#game .homegrid button{min-width:0;padding:0 6px}

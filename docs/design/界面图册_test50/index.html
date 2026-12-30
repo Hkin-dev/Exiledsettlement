@@ -1,0 +1,1199 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>放逐聚落 · 界面图册</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#202f2c;background:#f6f5ef;font:14px/1.6 "Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;--green:#155546;--line:#d9ded5;--sub:#64726b;--muted:#e5ece5}
+button,input,textarea,select{font:inherit;color:inherit}button,input,select,textarea{border:1px solid #d1d8ce;border-radius:7px;background:white;padding:7px 12px}button,select{cursor:pointer}button:hover{background:#edf2ea}button:disabled{opacity:.4;cursor:default}button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #d19e51;outline-offset:1px}button[aria-pressed=true],.prime{background:var(--green);color:white;border-color:var(--green)}.prime:hover{background:#236859}button{white-space:nowrap}a{color:var(--green)}[hidden]{display:none!important}
+header,.line,.tools,.cap,.brand,.status,.foot,.meta,.grp{display:flex;align-items:center;gap:10px}header{height:65px;padding:0 25px;background:#153b33;color:#fbf8ea;justify-content:space-between}.brand{font-size:18px;font-weight:700;letter-spacing:1px}.brand span{font-weight:400;color:#c2d6c9;font-size:14px}.brand svg{width:34px;height:36px}.tools button{background:transparent;border-color:#53756a;color:white}.tools button:hover{background:#2e5147}.tools #export{background:#f6e3b6;color:#263d30;border-color:#f6e3b6;font-weight:bold}.tools #count{font-size:13px;color:#d2e4d9}
+.layout{display:grid;grid-template-columns:272px 1fr;max-width:1920px;margin:auto}aside{border-right:1px solid var(--line);height:calc(100dvh - 65px);position:sticky;top:0;background:#fcfcf8;display:flex;flex-direction:column;min-height:470px}
+.filter{padding:17px 14px 12px;border-bottom:1px solid var(--line);display:grid;gap:10px;grid-template-columns:1fr 1fr}.filter input{width:100%;grid-column:1/-1}.filter select{width:100%;min-width:0;padding:6px;font-size:13px}.list{overflow:auto;scrollbar-width:thin;scrollbar-color:#c0ccc1 transparent;flex:1;padding:0 9px 12px}.grp{position:sticky;top:0;background:#fcfcf8;z-index:1;padding:15px 9px 6px;font-size:13px;color:#4d685b;font-weight:bold;justify-content:space-between}.grp span{font-weight:400;font-size:12px;color:var(--sub)}
+.item{display:flex;align-items:center;width:100%;padding:8px 10px;gap:10px;border:0;text-align:left;background:none}.item u{text-decoration:none;overflow:hidden;text-overflow:ellipsis}.num{font:600 12px/1.5 Consolas,monospace;letter-spacing:.4px;color:#6f7c75}.item.active{background:#dcece2;color:#104f3e;font-weight:bold}.active .num{color:var(--green)}.marks{margin-left:auto;font-size:12px;color:var(--green)}.warn{color:#a44b1d;margin-left:4px}.foot{justify-content:space-between;padding:10px 18px;border-top:1px solid var(--line);color:var(--sub);font-size:12px}
+main{min-width:0;padding:18px clamp(16px,2vw,40px) 32px}h1,h2,h3,p{margin:0}h1{font-size:23px;line-height:1.3;letter-spacing:.4px}h2{font-size:18px}.line,.cap,.meta{justify-content:space-between}.line{margin-bottom:12px}.info{min-width:0}.info p{color:var(--sub);font-size:13px;margin-top:5px}.tag{display:inline-block;vertical-align:3px;background:#dce8dd;color:#285541;border-radius:5px;padding:3px 8px;font:600 15px Consolas,monospace;margin-right:9px}.nav{display:flex;gap:6px;align-items:center}.nav button{padding:6px 12px}
+.stage{background:#1a2522;display:flex;align-items:center;justify-content:center;border-radius:9px 9px 0 0;overflow:hidden;position:relative;min-height:150px}.stage img{display:block;width:100%;height:auto;max-height:max(315px,calc(100dvh - 367px));object-fit:contain;cursor:zoom-in}.cap{background:#24332e;color:#d7e2d9;padding:7px 14px;border-radius:0 0 9px 9px;font-size:12px;flex-wrap:wrap}.cap a,.cap button{color:white;border:none;background:transparent;padding:0;text-decoration:none}.cap button:hover,.cap a:hover{text-decoration:underline}.cap b{color:#fae4b2;letter-spacing:.6px}
+.under{display:grid;grid-template-columns:1fr 1.05fr;gap:22px;margin-top:17px}.notes{background:white;padding:12px 15px;border:1px solid var(--line);border-radius:9px}.notes textarea{width:100%;display:block;resize:vertical;padding:8px 10px;min-height:62px;margin-top:9px;background:#fcfcfa}.status{gap:4px}.status button{font-size:12px;padding:3px 8px}.meta strong{font-size:14px}.mini{font-size:12px;color:var(--sub)}#saved{margin-top:5px;display:block}.context{padding:4px 0}.context p{margin-top:6px;line-height:1.75}.issue{margin-top:9px;padding:8px 12px;background:#f7e9d6;border-left:3px solid #ba652d;color:#7a3b19;font-size:13px}.issue b{margin-right:8px}#origin{color:var(--sub);font-size:12px}
+#tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:16px}.tile{min-width:0;white-space:normal;text-align:left;padding:0;overflow:hidden}.tile img{width:100%;display:block;aspect-ratio:16/9}.tile div{padding:11px;display:flex;gap:8px;align-items:center}.tile h3{font-size:14px}#tiles h2{grid-column:1/-1;font-size:16px;color:var(--green);margin-top:5px}
+dialog{border:none;border-radius:12px;padding:24px;color:inherit;width:min(530px,94vw)}dialog::backdrop{background:#091d18c9}dialog p{margin:12px 0}dialog img{display:block;width:100%}#zoom{background:#101915;color:white;max-width:100vw;max-height:100dvh;width:100vw;height:100dvh;border-radius:0;padding:0;overflow:hidden}#zoom .line{margin:0;padding:8px 2vw;height:60px}#zoom button{background:#233932;color:white;border-color:#456457}#canvas{height:calc(100dvh - 60px);overflow:auto;display:flex}#big{margin:auto;height:100%;object-fit:contain;cursor:zoom-in}#big.full{width:auto;min-width:1280px;max-width:none;height:auto;cursor:zoom-out}#empty{padding:60px 10px;text-align:center}#empty p{margin:10px}
+@media(min-width:1400px){.layout{grid-template-columns:290px 1fr}.stage img{max-height:max(370px,calc(100dvh - 375px))}}
+@media(max-width:1020px){.layout{grid-template-columns:235px 1fr}.under{grid-template-columns:1fr;gap:10px}.stage img{max-height:none}.brand span{display:none}.line{flex-wrap:wrap}.tools #count{display:none}}
+@media(max-width:760px){header{padding:0 12px;height:55px}.brand{font-size:15px}.brand svg{width:26px}.tools{gap:5px}.tools button{padding:5px 7px;font-size:12px}.layout{display:block}aside{height:auto;min-height:0;position:static;border-bottom:1px solid var(--line)}.filter{padding:9px 10px;grid-template-columns:1.4fr 1fr 1fr;gap:6px}.filter input{grid-column:1/2;padding:5px;font-size:13px;min-width:0}.list{display:flex;flex:none;padding:4px 8px}.item{width:auto;flex-shrink:0}.grp,.foot{display:none}main{padding:14px 10px}.under{margin-top:8px}.stage{min-height:0}.line{gap:8px}.cap{padding:5px 8px;gap:5px}.meta{flex-wrap:wrap}.notes{padding:10px}h1{font-size:20px}#zoom .line{font-size:12px;height:85px}#canvas{height:calc(100dvh - 85px)}.status button{padding:4px 7px}.nav button{font-size:13px}.nav{margin-left:auto}.cap .res{display:none}}
+</style></head>
+<body>
+<header><div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path fill="#92baa4" d="M1 22h5v-6h4v6h4v10H1zm19 0h4v-6h4v6h6v10H20z"/><path fill="#f5dfa8" d="M5 15h4v-4h4V7h4V3h2v4h4v4h4v4h4v3h-5v14h-6v-8h-4v8h-6V18H5z"/></svg>放逐聚落<span>界面图册　/　TEST 50</span></div><div class="tools"><span id="count"></span><button id="about">说明</button><button id="export">导出意见</button></div></header>
+<div class="layout"><aside>
+<div class="filter"><input type="search" id="query" placeholder="搜索编号、页面或功能" aria-label="搜索编号、页面或功能"><select id="section" aria-label="按组浏览"><option value="">全部分组</option></select><select id="filter" aria-label="按状态筛选"><option value="">全部页面</option><option>有观察项</option><option>有意见</option><option>未记录</option><option>要调整</option><option>保留</option><option>再看看</option><option>现场实拍</option><option>示例数据</option><option>单独调出</option><option>指定选区</option></select></div>
+<nav class="list" id="list" aria-label="界面目录"></nav><div class="foot"><span id="total"></span><span><span class="warn">●</span> 观察项　← → 翻页</span></div></aside>
+<main><div class="line"><div class="info"><h1 id="heading"></h1><p id="route"></p></div><div class="nav"><button id="switch">缩略图</button><button id="prev">← 上一页</button><button id="next">下一页 →</button></div></div>
+<section id="sheet"><div class="stage"><img id="shot" alt="" tabindex="0" role="button" aria-label="放大截图"></div>
+<div class="cap"><span><b id="mode"></b><span class="res">　 1280 × 720　 /　 GUI 缩放 3</span></span><span><a id="raw" target="_blank" rel="noopener">原图 ↗</a>　<button id="expand">放大查看 ⛶</button></span></div>
+<div class="under"><section class="context"><strong>页面内容</strong><p id="summary"></p><div class="issue" id="observation"></div><p id="origin"></p></section>
+<section class="notes"><div class="meta"><strong id="label"></strong><div class="status" id="choices"><button>保留</button><button>要调整</button><button>再看看</button></div></div><textarea id="note" rows="2" aria-label="本页意见" placeholder="写下想保留或调整的地方…"></textarea><span class="mini" id="saved" aria-live="polite"></span></section></div></section>
+<section id="tiles" hidden></section><section id="empty" hidden><h2>没有匹配的界面</h2><p>请更换关键词或清除筛选。</p><button id="reset">显示全部界面</button></section></main></div>
+<dialog id="zoom"><div class="line"><strong id="caption"></strong><div class="nav"><button id="less">←</button><button id="greater">→</button><button id="actual">原始尺寸</button><button id="exit">关闭 ✕</button></div></div><div id="canvas"><img id="big" alt=""></div></dialog>
+<dialog id="help"><h2>如何逐页提意见</h2><p>左栏按玩家入口排列，共 8 组、89 张图。点缩略图选页，或用 ← → 前后对照。点击图片放大，Esc 返回。每个编号代表一张图，包含同一窗口的分栏、分页和弹窗。</p><p>每页可以选一个状态，再次点击可取消。备注自动保存在当前浏览器中。更换浏览器或移动图册前，请先导出 Markdown 文件。把文件发回，或直接用编号说意见即可。</p><p>截图来自与 test 实例一致的 test50 integrated r2 独立客户端。75 张现场实拍，1 张由工具指定桥梁选区，6 张单独调出，7 张使用示例数据。示例仅供看排版。箭头和提示均保留游戏原样。截图间的工程进度会随时间变化。</p><p>“有观察项”只列出本次看到的排版或文字问题，与你的意见分开记录。</p><div class="meta"><a href="清单.md" target="_blank">完整清单与取图说明 ↗</a><button class="prime" id="ok">返回图册</button></div></dialog>
+<dialog id="download"><h2>导出意见</h2><p id="msg"></p><textarea rows="9" id="preview" style="width:100%" readonly aria-label="意见预览"></textarea><div class="meta" style="margin-top:14px"><button id="done">返回</button><button id="copy">复制文本</button><button class="prime" id="save">下载 Markdown</button></div></dialog>
+<script>
+const pages=[
+ {
+  "id": "A01",
+  "key": "home",
+  "title": "聚落总览",
+  "path": "右键聚落核心 › 聚落总览",
+  "desc": "人口与等级上限、食物、优先工程、招募和事务入口。住房不足时才显示规划住宅。",
+  "mode": "现场实拍",
+  "issue": "矿场一行同时出现红色“正常运行”和“待修 1 处”，颜色与文字传达了两种状态。",
+  "group": "聚落核心",
+  "img": "images/A01-home.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "A02",
+  "key": "more",
+  "title": "更多管理",
+  "path": "右键聚落核心 › 聚落总览 › 更多管理",
+  "desc": "展开升级、优化住所、创造核心、区块加载、成员名册和自治开关。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落核心",
+  "img": "images/A02-more.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "A03",
+  "key": "members",
+  "title": "成员名册",
+  "path": "右键聚落核心 › 聚落总览 › 更多管理 › 成员名册",
+  "desc": "列出联机玩家的身份和在线状态。点击一行可复制 UUID。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落核心",
+  "img": "images/A03-members.png",
+  "source": "SettlementRosterScreen"
+ },
+ {
+  "id": "B01",
+  "key": "jobs",
+  "title": "职业分配 ①",
+  "path": "聚落核心 › 职业分配",
+  "desc": "农民、工人、牧民、猎人、工匠、伐木工和渔夫。用加减按钮调配，底部可查居民和工作异常。",
+  "mode": "现场实拍",
+  "issue": "专业岗位并列“在岗、目标、容量”，工人只列在岗。对照 E01 的建筑人员行，数字口径不同。",
+  "group": "居民与职业",
+  "img": "images/B01-jobs.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "B02",
+  "key": "jobs2",
+  "title": "职业分配 ②",
+  "path": "聚落核心 › 职业分配 › 第 2 页",
+  "desc": "查看木匠、仓库管理员、瓜农、游商、矿工、厨师和窑工。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B02-jobs2.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "B03",
+  "key": "jobs3",
+  "title": "职业分配 ③",
+  "path": "聚落核心 › 职业分配 › 第 3 页",
+  "desc": "查看教师和牧师的岗位数量。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B03-jobs3.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "B04",
+  "key": "list",
+  "title": "居民名册",
+  "path": "聚落核心 › 聚落总览 › 居民名册",
+  "desc": "按姓名查看职业和当前行为。选中一行可看上次位置及床位。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B04-list.png",
+  "source": "SettlementRosterScreen"
+ },
+ {
+  "id": "B05",
+  "key": "blocked",
+  "title": "工作异常",
+  "path": "聚落核心 › 职业分配 › 工作异常",
+  "desc": "仅列出工作异常居民。这一刻列表为空。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B05-blocked.png",
+  "source": "SettlementRosterScreen"
+ },
+ {
+  "id": "B06",
+  "key": "citizen",
+  "title": "个人近况",
+  "path": "空手右键居民 › 近况",
+  "desc": "查看当前活动、状态、生命、饱食和职业经验。图中保留了悬停详情。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B06-citizen.png",
+  "source": "CitizenAssignmentScreen"
+ },
+ {
+  "id": "B07",
+  "key": "work",
+  "title": "工作与空缺",
+  "path": "右键居民 › 工作",
+  "desc": "左侧选职业，右侧选工作建筑，最后确认指派。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B07-work.png",
+  "source": "CitizenAssignmentScreen"
+ },
+ {
+  "id": "B08",
+  "key": "choose",
+  "title": "全部职业",
+  "path": "右键居民 › 工作 › 全部职业",
+  "desc": "展开完整职业列表。这里选中了猎人，未提交指派。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B08-choose.png",
+  "source": "CitizenAssignmentScreen"
+ },
+ {
+  "id": "B09",
+  "key": "bag",
+  "title": "随身物品",
+  "path": "右键居民 › 随身物品",
+  "desc": "查看装备、人物外观及背包里的物品。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B09-bag.png",
+  "source": "CitizenAssignmentScreen"
+ },
+ {
+  "id": "B10",
+  "key": "rename",
+  "title": "居民改名",
+  "path": "手持命名牌右键居民",
+  "desc": "核对姓名和职业后编辑名字，确认或取消。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B10-rename.png",
+  "source": "CitizenRenameScreen"
+ },
+ {
+  "id": "B11",
+  "key": "model",
+  "title": "YSM 居民模型",
+  "path": "安装兼容组件后 › 居民近况 › 模型入口",
+  "desc": "筛选模型、切换材质并预览外观。此处演示未安装 YSM 时的空目录。",
+  "mode": "单独调出",
+  "issue": "",
+  "group": "居民与职业",
+  "img": "images/B11-model.png",
+  "source": "CitizenYsmModelScreen"
+ },
+ {
+  "id": "C01",
+  "key": "production",
+  "title": "生产建筑 ①",
+  "path": "建筑规划 › 规划建筑 › 生产",
+  "desc": "农田、牧场区域、狩猎小屋、工匠坊、树场、渔屋。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C01-production.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C02",
+  "key": "production2",
+  "title": "生产建筑 ②",
+  "path": "建筑规划 › 规划建筑 › 生产 › 第 2 页",
+  "desc": "矿场、锯木厂、瓜田、砖瓦窑、护林站。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C02-production2.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C03",
+  "key": "public",
+  "title": "功能建筑 ①",
+  "path": "建筑规划 › 规划建筑 › 功能",
+  "desc": "仓库、市政厅、学校、市场、酒馆（餐厅）、教堂。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C03-public.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C04",
+  "key": "public2",
+  "title": "功能建筑 ②",
+  "path": "建筑规划 › 规划建筑 › 功能 › 第 2 页",
+  "desc": "本页仅有餐厅，可与上一页的酒馆（餐厅）对照。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C04-public2.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C05",
+  "key": "homes",
+  "title": "住宅目录 ①",
+  "path": "建筑规划 › 规划建筑 › 居住",
+  "desc": "三档住宅和三档高级住宅。每张卡片展示图标、名称与尺寸。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C05-homes.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C06",
+  "key": "homes2",
+  "title": "住宅目录 ②",
+  "path": "建筑规划 › 规划建筑 › 居住 › 第 2 页",
+  "desc": "公寓、松檐双人居、侧廊三人居、庭院家庭居。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C06-homes2.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C07",
+  "key": "roads",
+  "title": "道路与桥梁",
+  "path": "建筑规划 › 规划建筑 › 道路",
+  "desc": "三级道路和桥梁入口。选择后进入鸟瞰框选。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C07-roads.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C08",
+  "key": "other",
+  "title": "其他工程",
+  "path": "建筑规划 › 规划建筑 › 其他",
+  "desc": "四季小花园、框选填坑或水坑、导入投影文件。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C08-other.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C09",
+  "key": "import",
+  "title": "导入投影文件",
+  "path": "建筑规划 › 规划建筑 › 其他 › 导入投影文件",
+  "desc": "选择本地文件或上级目录，支持翻页。截图中的独立测试目录为空。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C09-import.png",
+  "source": "SchematicImportScreen"
+ },
+ {
+  "id": "C10",
+  "key": "defense",
+  "title": "城防目录",
+  "path": "建筑规划 › 规划建筑 › 城防",
+  "desc": "木寨墙、石城墙、木城门段和石城门段，各自独立选址。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C10-defense.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C11",
+  "key": "objects",
+  "title": "地物 ①",
+  "path": "建筑规划 › 规划建筑 › 地物",
+  "desc": "三种路灯、长椅、路牌、花坛。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C11-objects.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C12",
+  "key": "objects2",
+  "title": "地物 ②",
+  "path": "建筑规划 › 规划建筑 › 地物 › 第 2 页",
+  "desc": "水井、柴棚、原木垛、木匠操作台、工具架、晾衣架。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C12-objects2.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "C13",
+  "key": "objects3",
+  "title": "地物 ③",
+  "path": "建筑规划 › 规划建筑 › 地物 › 第 3 页",
+  "desc": "苔石景、堆肥圃、干草垛、手推花车、晒网架、布篷鱼摊。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑规划",
+  "img": "images/C13-objects3.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "D01",
+  "key": "projects",
+  "title": "全部工程",
+  "path": "建筑规划 › 建筑管理 › 全部",
+  "desc": "建筑和公共工程合并列出，顶部显示选中项，底部提供翻页、鸟瞰和边界控制。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D01-projects.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "D02",
+  "key": "repair",
+  "title": "异常与维修",
+  "path": "建筑规划 › 建筑管理 › 异常与维修",
+  "desc": "筛出需要处理的建筑。本例只有一座待修矿场。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D02-repair.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "D03",
+  "key": "sites",
+  "title": "在建建筑",
+  "path": "建筑规划 › 建筑管理 › 在建",
+  "desc": "仅列普通在建项目。营地当时的公共工程归入单独筛选项。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D03-sites.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "D04",
+  "key": "built",
+  "title": "已建建筑",
+  "path": "建筑规划 › 建筑管理 › 已建",
+  "desc": "显示已完成的设施，点击对应行进入详情。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D04-built.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "D05",
+  "key": "works",
+  "title": "公共工程列表",
+  "path": "建筑规划 › 建筑管理 › 公共工程",
+  "desc": "查看每项挖填工程的位置、状态、进度条和完成格数。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D05-works.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "D06",
+  "key": "worksdetail",
+  "title": "工地调度",
+  "path": "建筑规划 › 建筑管理 › 公共工程 › 选择工程",
+  "desc": "查看施工坐标、进度、调度方式和候选工人。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D06-worksdetail.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "D07",
+  "key": "cancel",
+  "title": "终止施工确认",
+  "path": "建筑规划 › 建筑管理 › 工地详情 › 终止施工",
+  "desc": "列出目标工程、位置及材料处理说明。本次返回，未下达终止指令。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D07-cancel.png",
+  "source": "SettlementConfirm"
+ },
+ {
+  "id": "D08",
+  "key": "camp",
+  "title": "七人开局营地",
+  "path": "建筑规划 › 建筑管理 › 已建 › 七人开局营地",
+  "desc": "查看运行状态、改名和拆除入口。人员区域保留了当前版本尚未接通的提示。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D08-camp.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "D09",
+  "key": "house",
+  "title": "住宅详情",
+  "path": "建筑规划 › 建筑管理 › 已建 › 住宅",
+  "desc": "查看住宅状态和操作，使用示例数据展示无工作岗位的布局。",
+  "mode": "示例数据",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D09-house.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "D10",
+  "key": "hunt",
+  "title": "岗位与人员",
+  "path": "建筑规划 › 建筑管理 › 已建 › 狩猎小屋",
+  "desc": "查看人数和容量、候选人及锁定按钮，可与农田和树场对照。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D10-hunt.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "D11",
+  "key": "name",
+  "title": "建筑改名",
+  "path": "建筑规划 › 建筑管理 › 已建 › 农田 › 保存名称",
+  "desc": "首次点击后出现名称输入框，再用同一按钮提交。截图没有改写名称。",
+  "mode": "现场实拍",
+  "issue": "进入编辑前和提交时都写“保存名称”。可对照下一组的农田原页。",
+  "group": "建筑管理与施工",
+  "img": "images/D11-name.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "D12",
+  "key": "demolish",
+  "title": "安排拆除确认",
+  "path": "建筑规划 › 建筑管理 › 已建 › 狩猎小屋 › 下达拆除",
+  "desc": "核对建筑和位置，选择返回或安排拆除。本次返回。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D12-demolish.png",
+  "source": "SettlementConfirm"
+ },
+ {
+  "id": "D13",
+  "key": "wallsite",
+  "title": "墙段管理",
+  "path": "建筑规划 › 建筑管理 › 已建 › 选择墙段",
+  "desc": "单段的结构摘要、交汇关系、检查维修和拆段。墙段说明及数量为演示数据。",
+  "mode": "示例数据",
+  "issue": "",
+  "group": "建筑管理与施工",
+  "img": "images/D13-wallsite.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E01",
+  "key": "farm",
+  "title": "农田",
+  "path": "建筑管理 › 已建 › 农田",
+  "desc": "调整人数，左右切换种植物，查看到岗人员与锁定状态。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E01-farm.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E02",
+  "key": "trees",
+  "title": "树场",
+  "path": "建筑管理 › 已建 › 树场",
+  "desc": "可暂缓地面施工、调整人手和指定伐木工。",
+  "mode": "现场实拍",
+  "issue": "“暂缓地面施工”压住人数与容量，左边也与减号按钮相接。",
+  "group": "生产与特殊建筑",
+  "img": "images/E02-trees.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E03",
+  "key": "pasture",
+  "title": "牧场区域",
+  "path": "建筑管理 › 已建 › 牧场区域",
+  "desc": "同页提供地面施工开关、牲畜选择和人员调配。",
+  "mode": "示例数据",
+  "issue": "示例数据下，地面施工开关与人数行相叠。可与树场实拍对照。",
+  "group": "生产与特殊建筑",
+  "img": "images/E03-pasture.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E04",
+  "key": "mine",
+  "title": "矿场库存",
+  "path": "建筑管理 › 已建 › 矿场 › 仓库库存",
+  "desc": "查看矿井扩建、封水、当前存储及存入操作。",
+  "mode": "现场实拍",
+  "issue": "存储占用数字与“下达拆除”重叠，扩建和封水文字叠在两个页签上。",
+  "group": "生产与特殊建筑",
+  "img": "images/E04-mine.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E05",
+  "key": "minestaff",
+  "title": "矿场人员",
+  "path": "建筑管理 › 已建 › 矿场 › 职业分配",
+  "desc": "同一矿场切换到人员页，查看到岗矿工和可选居民。",
+  "mode": "现场实拍",
+  "issue": "切换到职业分配后，扩建和封水文字仍与两个页签重叠。",
+  "group": "生产与特殊建筑",
+  "img": "images/E05-minestaff.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E06",
+  "key": "kilnsite",
+  "title": "砖瓦窑",
+  "path": "建筑管理 › 已建 › 砖瓦窑",
+  "desc": "查看当前建材、配方说明和人员设置。",
+  "mode": "示例数据",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E06-kilnsite.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E07",
+  "key": "kiln",
+  "title": "基础建材",
+  "path": "建筑管理 › 已建 › 砖瓦窑 › 选择建材",
+  "desc": "按图标与名称选品，勾号表示当前产品。",
+  "mode": "单独调出",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E07-kiln.png",
+  "source": "KilnProductScreen"
+ },
+ {
+  "id": "E08",
+  "key": "kiln2",
+  "title": "彩色陶瓦",
+  "path": "建筑管理 › 已建 › 砖瓦窑 › 选择建材 › 彩色陶瓦",
+  "desc": "双列显示不同颜色的陶瓦。",
+  "mode": "单独调出",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E08-kiln2.png",
+  "source": "KilnProductScreen"
+ },
+ {
+  "id": "E09",
+  "key": "kiln3",
+  "title": "混凝土",
+  "path": "建筑管理 › 已建 › 砖瓦窑 › 选择建材 › 混凝土",
+  "desc": "双列显示不同颜色的混凝土。",
+  "mode": "单独调出",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E09-kiln3.png",
+  "source": "KilnProductScreen"
+ },
+ {
+  "id": "E10",
+  "key": "church",
+  "title": "教堂",
+  "path": "建筑管理 › 已建 › 教堂",
+  "desc": "选择酿造产品、填写库存目标、查看数量和人员。",
+  "mode": "示例数据",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E10-church.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "E11",
+  "key": "brew",
+  "title": "普通药水",
+  "path": "建筑管理 › 已建 › 教堂 › 选择药水",
+  "desc": "按药水类型分页，悬停查看药水效果。",
+  "mode": "单独调出",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E11-brew.png",
+  "source": "BrewingProductScreen"
+ },
+ {
+  "id": "E12",
+  "key": "brew2",
+  "title": "喷溅药水",
+  "path": "建筑管理 › 已建 › 教堂 › 选择药水 › 喷溅药水",
+  "desc": "切换产品类型后的候选列表。",
+  "mode": "单独调出",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E12-brew2.png",
+  "source": "BrewingProductScreen"
+ },
+ {
+  "id": "E13",
+  "key": "townhall",
+  "title": "市政厅账本",
+  "path": "建筑管理 › 已建 › 市政厅",
+  "desc": "按物品查看公共仓储、居民携带、家庭及其他位置的分布。",
+  "mode": "示例数据",
+  "issue": "",
+  "group": "生产与特殊建筑",
+  "img": "images/E13-townhall.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "F01",
+  "key": "stock",
+  "title": "库存收支",
+  "path": "仓库库存 › 库存收支",
+  "desc": "查看当日库存、入库、出库和净变动。悬停可读单项明细。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F01-stock.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "F02",
+  "key": "outflow",
+  "title": "净流出",
+  "path": "仓库库存 › 库存收支 › 显示切换",
+  "desc": "只看当天出库多于入库的物品，方便找消耗缺口。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F02-outflow.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "F03",
+  "key": "stores",
+  "title": "仓库列表",
+  "path": "仓库库存 › 仓库列表",
+  "desc": "逐座列出已登记的库存点和管理入口。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F03-stores.png",
+  "source": "SettlementCoreScreen"
+ },
+ {
+  "id": "F04",
+  "key": "rules",
+  "title": "统一库存管理",
+  "path": "仓库库存 › 统一库存管理",
+  "desc": "搜索物品、按类别筛选、切换建筑和查看余量规则。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F04-rules.png",
+  "source": "WarehouseManagementScreen"
+ },
+ {
+  "id": "F05",
+  "key": "edit",
+  "title": "编辑余量规则",
+  "path": "仓库库存 › 统一库存管理 › 全部保留",
+  "desc": "切换为超量销毁后显示数量输入框和单行保存按钮。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F05-edit.png",
+  "source": "WarehouseManagementScreen"
+ },
+ {
+  "id": "F06",
+  "key": "confirm",
+  "title": "超量销毁确认",
+  "path": "仓库库存 › 编辑余量规则 › 保存",
+  "desc": "核对物品、作用范围和保留数量。本次取消，未启用销毁。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F06-confirm.png",
+  "source": "SettlementConfirm"
+ },
+ {
+  "id": "F07",
+  "key": "wagon",
+  "title": "货车库存",
+  "path": "仓库库存 › 仓库列表 › 放逐者货车 › 管理",
+  "desc": "查看物品、接收类别和上限，可存入物品或取一组。也能从已建建筑打开。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F07-wagon.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "F08",
+  "key": "wagonstaff",
+  "title": "货车人员",
+  "path": "仓库库存 › 放逐者货车 › 职业分配",
+  "desc": "切换到人员页，可与货车库存和矿场人员对照。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F08-wagonstaff.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "F09",
+  "key": "warehouse",
+  "title": "正式仓库",
+  "path": "仓库库存 › 仓库列表 › 仓库 › 管理",
+  "desc": "仓库和市场提供统一库存与余量规则入口。这里是示例空仓。",
+  "mode": "示例数据",
+  "issue": "示例数据下存储占用数字与拆除按钮重叠。",
+  "group": "库存与物流",
+  "img": "images/F09-warehouse.png",
+  "source": "BuildingManagementScreen"
+ },
+ {
+  "id": "F10",
+  "key": "chest",
+  "title": "实体储物容器",
+  "path": "在世界中右键货车上的储物桶",
+  "desc": "原版三行格子和背包布局。只展示这一处容器分到的物品。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "库存与物流",
+  "img": "images/F10-chest.png",
+  "source": "WarehouseDisplayScreen"
+ },
+ {
+  "id": "G01",
+  "key": "town",
+  "title": "公共工程设置",
+  "path": "聚落总览 › 聚落事务 › 公共工程",
+  "desc": "左侧呈现工程状态，右侧是居住区修整、公共工程、用工政策及三个操作分组。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G01-town.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G02",
+  "key": "bridges",
+  "title": "桥梁管理",
+  "path": "聚落总览 › 聚落事务 › 公共工程 › 桥梁管理",
+  "desc": "暂停、撤销或继续附近的桥梁工程。新建桥梁从建筑规划进入。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G02-bridges.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G03",
+  "key": "clear",
+  "title": "区域清理",
+  "path": "聚落总览 › 聚落事务 › 公共工程 › 区域清理",
+  "desc": "分别框选植被、装饰模块或普通方块。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G03-clear.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G04",
+  "key": "terrain",
+  "title": "整地与道路",
+  "path": "聚落总览 › 聚落事务 › 公共工程 › 整地与道路",
+  "desc": "重新勘察住宅、撤销附近整地或自动路线。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G04-terrain.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G05",
+  "key": "help",
+  "title": "展开说明",
+  "path": "聚落总览 › 聚落事务 › 公共工程 › 查看说明",
+  "desc": "左栏切到说明文字，右栏保留原来的操作入口。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G05-help.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G06",
+  "key": "life",
+  "title": "生活",
+  "path": "聚落总览 › 聚落事务 › 生活",
+  "desc": "调整用工、物资储备、仓管整理、生育和宠物等设置。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G06-life.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G07",
+  "key": "food",
+  "title": "食物保留线",
+  "path": "聚落总览 › 聚落事务 › 生活 › 食物保留线",
+  "desc": "单项设置展开，左侧解释用途，右侧显示当前值和候选值。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G07-food.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G08",
+  "key": "decor",
+  "title": "自动地物",
+  "path": "聚落总览 › 聚落事务 › 地物",
+  "desc": "设置自动布置、疏密、风格、每日额度、适用区域及区块禁放。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G08-decor.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G09",
+  "key": "safety",
+  "title": "安全",
+  "path": "聚落总览 › 聚落事务 › 安全",
+  "desc": "设置集合避险、铁傀儡和铁料储备，管理集合点与危险区。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G09-safety.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G10",
+  "key": "visitors",
+  "title": "来访",
+  "path": "聚落总览 › 聚落事务 › 来访",
+  "desc": "接纳或拒绝家庭，查看商队交换与开拓凭证。当前没有来访事件。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G10-visitors.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G11",
+  "key": "display",
+  "title": "显示",
+  "path": "聚落总览 › 聚落事务 › 显示",
+  "desc": "调整本机的季节景色、季节提示和居民姓名显示范围。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G11-display.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "G12",
+  "key": "report",
+  "title": "聚落报告",
+  "path": "聚落总览 › 聚落事务 › 报告",
+  "desc": "左侧滚动阅读状态和事件，可切到说明或刷新。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "聚落事务",
+  "img": "images/G12-report.png",
+  "source": "CommunityScreen"
+ },
+ {
+  "id": "H01",
+  "key": "hud",
+  "title": "常驻季节提示",
+  "path": "普通视角 › 右上角",
+  "desc": "显示年份、季节与日期。可在聚落事务的显示页关闭。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H01-hud.png",
+  "source": "ClientSeasonController"
+ },
+ {
+  "id": "H02",
+  "key": "aerial2",
+  "title": "鸟瞰建筑管理",
+  "path": "建筑规划 › 建筑管理 › 进入鸟瞰建筑管理",
+  "desc": "瞄准后左键查看建筑，中键切换预览，Esc 退出。",
+  "mode": "现场实拍",
+  "issue": "底部的经验条挡住了红色预览说明。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H02-aerial2.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H03",
+  "key": "househud",
+  "title": "住宅选址",
+  "path": "建筑规划 › 规划建筑 › 居住 › 住宅",
+  "desc": "查看投影、朝向、高度和占用冲突。这里展示无法落位的状态。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H03-househud.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H04",
+  "key": "fieldhud",
+  "title": "农田框选",
+  "path": "建筑规划 › 规划建筑 › 生产 › 农田",
+  "desc": "先选首角，再确定范围。提示中包含平面高度与尺寸限制。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H04-fieldhud.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H05",
+  "key": "roadhud",
+  "title": "道路框选",
+  "path": "建筑规划 › 规划建筑 › 道路 › 1级道路",
+  "desc": "选择矩形道路的第一个角，观察预览与按键说明。",
+  "mode": "现场实拍",
+  "issue": "进入规划时，短暂提示与第一行文字相叠，经验条压住最下方的绿色提示。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H05-roadhud.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H06",
+  "key": "pithud",
+  "title": "填坑框选",
+  "path": "建筑规划 › 规划建筑 › 其他 › 框选填坑",
+  "desc": "框选填方区域。下方提示首点和范围的选取方法。",
+  "mode": "现场实拍",
+  "issue": "下方“绿色预览”提示与经验条重叠。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H06-pithud.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H07",
+  "key": "plants",
+  "title": "清理植被框选",
+  "path": "聚落事务 › 公共工程 › 区域清理 › 框选清理植被",
+  "desc": "从管理页回到世界选择清理范围。",
+  "mode": "现场实拍",
+  "issue": "下方“绿色预览”提示与经验条重叠。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H07-plants.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H08",
+  "key": "bridgehud",
+  "title": "桥梁框选",
+  "path": "建筑规划 › 规划建筑 › 道路 › 桥梁",
+  "desc": "首点定桥面高度，再用对角点定长宽。",
+  "mode": "现场实拍",
+  "issue": "经验条挡住了说明首点和下一点作用的文字。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H08-bridgehud.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H09",
+  "key": "bridge",
+  "title": "桥梁规划与复核",
+  "path": "建筑规划 › 桥梁框选 › 选定两角",
+  "desc": "测试工具指定两角后，服务端返回占用冲突。可调高、换方向、复核或重选，确认施工不可用。",
+  "mode": "指定选区",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H09-bridge.png",
+  "source": "BridgePlanningScreen"
+ },
+ {
+  "id": "H10",
+  "key": "wallhud",
+  "title": "画墙提示",
+  "path": "建筑规划 › 规划建筑 › 城防 › 石城墙",
+  "desc": "左键连续选点，G 打开调整面板，R 翻转内侧。",
+  "mode": "现场实拍",
+  "issue": "底部经验条挡住了第三行画墙说明。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H10-wallhud.png",
+  "source": "ClientPlacementController"
+ },
+ {
+  "id": "H11",
+  "key": "wall",
+  "title": "城墙调整",
+  "path": "建筑规划 › 画墙时按 G",
+  "desc": "继续画墙、撤销、翻转内侧、核对施工或取消。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H11-wall.png",
+  "source": "FortificationEditorScreen"
+ },
+ {
+  "id": "H12",
+  "key": "wallmore",
+  "title": "更多调整",
+  "path": "建筑规划 › 城墙调整 › 更多调整",
+  "desc": "调整高度、移动或删除墙点、选择登墙口、切换续画端。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H12-wallmore.png",
+  "source": "FortificationEditorScreen"
+ },
+ {
+  "id": "H13",
+  "key": "wallcancel",
+  "title": "放弃画墙确认",
+  "path": "建筑规划 › 城墙调整 › 取消本次画墙",
+  "desc": "提示将清除未提交的墙点，可返回编辑。",
+  "mode": "现场实拍",
+  "issue": "",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H13-wallcancel.png",
+  "source": "SettlementConfirm"
+ },
+ {
+  "id": "H14",
+  "key": "gatehud",
+  "title": "城门定位",
+  "path": "建筑规划 › 规划建筑 › 城防 › 石城门段",
+  "desc": "城门独立定位，R 旋转，左键选择位置。",
+  "mode": "现场实拍",
+  "issue": "第三行的黄色选址说明与经验条重叠。",
+  "group": "世界提示与鸟瞰",
+  "img": "images/H14-gatehud.png",
+  "source": "ClientPlacementController"
+ }
+];
+const $=id=>document.getElementById(id),groups=[...new Set(pages.map(p=>p.group))],key='settlement-review-test50-v1-',notes={},stateNames=['保留','要调整','再看看'];
+let storage=true;
+for(let p of pages){
+ notes[p.id]={text:'',status:''};
+ try{Object.assign(notes[p.id],JSON.parse(localStorage.getItem(key+p.id)||'{}'))}catch(e){storage=false}
+}
+for(const g of groups)$('section').add(new Option(g,g))
+let current=pages.find(p=>p.id===location.hash.slice(1))||pages[0],pool=[],grid=false;
+const has=p=>!!(notes[p.id].status||notes[p.id].text.trim()),by=id=>pages.find(p=>p.id===id);
+function relevant(p){
+ const f=$('filter').value,n=notes[p.id],q=$('query').value.trim().toLowerCase();
+ return (!$('section').value||p.group===$('section').value)&&[p.title,p.id,p.group,p.path,p.desc,p.issue,p.source,n.text].join(' ').toLowerCase().includes(q)&&
+ (!f||f===p.mode||f===n.status||(f==='有观察项'&&p.issue)||(f==='有意见'&&has(p))||(f==='未记录'&&!has(p)))
+}
+function badge(p){return (has(p)?(notes[p.id].status||'已记'):'')+(p.issue?'<i class="warn" style="font-style:normal" title="有观察项">●</i>':'')}
+function drawList(){
+ let str='',g='';
+ for(const p of pool){
+ if(g!==p.group){g=p.group;str+='<div class="grp">'+g+'<span>'+pool.filter(x=>x.group===g).length+'</span></div>'}
+ str+='<button class="item" data-id="'+p.id+'"><span class="num">'+p.id+'</span><u>'+p.title+'</u><span class="marks">'+badge(p)+'</span></button>'
+ }
+ $('list').innerHTML=str;$('total').textContent='显示 '+pool.length+' / '+pages.length+' 张';
+}
+function updateNotes(){
+ let n=notes[current.id];$('count').textContent='已记录 '+pages.filter(has).length+' / '+pages.length;
+ $('saved').textContent=storage?'自动保存在本机浏览器 · 可导出全部意见':'无法写入浏览器，请及时导出意见';
+ for(let b of $('choices').children)b.setAttribute('aria-pressed',b.textContent===n.status)
+ const mark=document.querySelector('.item.active .marks');if(mark)mark.innerHTML=badge(current)
+}
+function persist(){
+ try{localStorage.setItem(key+current.id,JSON.stringify(notes[current.id]))}catch(e){storage=false}
+ updateNotes()
+}
+function render(scroll=false){
+ const p=current,j=pool.indexOf(p),empty=!pool.length;
+ $('sheet').hidden=empty||grid;$('tiles').hidden=empty||!grid;$('empty').hidden=!empty;
+ $('prev').disabled=$('less').disabled=j<=0||grid;$('next').disabled=$('greater').disabled=j>=pool.length-1||grid;
+ $('switch').textContent=grid?'逐页查看':'缩略图';$('switch').disabled=empty
+ document.querySelectorAll('.item').forEach(b=>{b.classList.toggle('active',b.dataset.id===p.id&&!grid);b.setAttribute('aria-current',b.classList.contains('active')?'page':'false')})
+ updateNotes()
+ if(grid||empty){
+ $('heading').textContent='界面索引';$('route').textContent=pool.length+' 张图　·　按入口分组';
+ if(grid)$('tiles').innerHTML=groups.map(g=>{let a=pool.filter(x=>x.group===g);return a.length?'<h2>'+g+'</h2>'+a.map(x=>'<button class="tile" data-id="'+x.id+'"><img loading="lazy" src="'+x.img+'" alt=""><div><span class="num">'+x.id+'</span><h3>'+x.title+'</h3><span class="marks">'+badge(x)+'</span></div></button>').join(''):''}).join('')
+ }else{
+ $('tiles').innerHTML='';
+ $('heading').innerHTML='<span class="tag">'+p.id+'</span>'+p.title;
+ $('route').textContent=p.path;$('shot').src=p.img;$('shot').alt=p.title;$('raw').href=p.img;$('mode').textContent=p.mode;
+ $('summary').textContent=p.desc;$('observation').hidden=!p.issue;$('observation').innerHTML='<b>观察</b>'+p.issue;
+ $('origin').textContent=({'单独调出':'由测试工具打开，仅查看窗口。','示例数据':'使用测试数据，仅查看布局。','指定选区':'服务端实际返回勘察结果。'}[p.mode]||'')+'  '+p.source;
+ $('label').textContent=p.id+' 意见';$('note').value=notes[p.id].text;
+ $('caption').textContent=p.id+'　'+p.title;$('big').src=p.img;$('big').alt=p.title;
+ try{history.replaceState(null,'','#'+p.id)}catch(e){}
+ const row=document.querySelector('.item.active'),list=$('list');
+ if(row){const r=row.getBoundingClientRect(),box=list.getBoundingClientRect();
+ if(innerWidth>760){if(r.top<box.top+43||r.bottom>box.bottom)list.scrollTop+=r.top-box.top-box.height*.32}
+ else list.scrollLeft+=r.left-box.left-12}
+ }
+ if(scroll&&!$('zoom').open)window.scrollTo(0,0)
+}
+function apply(){
+ pool=pages.filter(relevant);if(pool.length&&!pool.includes(current)) current=pool[0];drawList();render()
+}
+function step(d){
+ let q=pool[pool.indexOf(current)+d];if(!q)return;current=q;apply();if(!$('zoom').open)window.scrollTo(0,0)
+}
+function select(e){
+ let b=e.target.closest('[data-id]');if(!b)return;grid=false;current=by(b.dataset.id);apply();window.scrollTo(0,0)
+}
+$('list').onclick=$('tiles').onclick=select;
+$('prev').onclick=$('less').onclick=()=>step(-1);$('next').onclick=$('greater').onclick=()=>step(1);
+$('switch').onclick=()=>{grid=!grid;apply();window.scrollTo(0,0)};
+$('query').oninput=$('section').onchange=$('filter').onchange=apply;
+$('reset').onclick=()=>{$('query').value=$('section').value=$('filter').value='';apply()};
+$('choices').onclick=e=>{if(e.target.tagName!=='BUTTON')return;let n=notes[current.id],v=e.target.textContent;n.status=n.status===v?'':v;persist()};
+$('note').oninput=e=>{notes[current.id].text=e.target.value;persist()};
+$('shot').onclick=$('expand').onclick=()=>{$('zoom').showModal()};
+$('shot').onkeydown=e=>{if(e.key==='Enter')$('expand').click()};
+$('actual').onclick=$('big').onclick=()=>{$('actual').textContent=$('big').classList.toggle('full')?'适应窗口':'原始尺寸'};
+$('exit').onclick=()=>$('zoom').close();
+$('about').onclick=()=>$('help').showModal();$('ok').onclick=()=>$('help').close();
+document.addEventListener('keydown',e=>{
+ if(e.isComposing||e.altKey||e.ctrlKey||e.metaKey||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||$('help').open||$('download').open||grid||!pool.length)return;
+ if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();step(e.key==='ArrowRight'?1:-1)}
+});
+$('export').onclick=()=>{
+ const rows=pages.filter(has);$('msg').textContent=rows.length?'共 '+rows.length+' 页，按图册编号排列。':'还没有记录。可在页面下方选状态或写意见。';
+ $('save').disabled=$('copy').disabled=!rows.length;$('copy').textContent='复制文本';
+ $('preview').value='# 放逐聚落 · test50 界面意见\n\n'+rows.map(p=>'## '+p.id+' '+p.title+'　'+(notes[p.id].status||'备注')+'\n\n'+p.path+'　（'+p.mode+'）\n\n'+notes[p.id].text.trim()).join('\n\n');
+ $('download').showModal()
+}
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('preview').value);$('copy').textContent='已复制'}catch(e){$('preview').select();$('copy').textContent='请按 Ctrl+C'}}
+$('done').onclick=()=>$('download').close()
+$('save').onclick=()=>{let a=document.createElement('a');a.download='放逐聚落-test50-界面意见.md';a.href=URL.createObjectURL(new Blob(['\ufeff',$('preview').value],{type:'text/markdown;charset=utf-8'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+apply()
+</script></body></html>

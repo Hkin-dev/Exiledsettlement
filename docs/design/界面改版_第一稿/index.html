@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>放逐聚落 · 玩家界面改版第一稿</title>
+<link rel="stylesheet" href="review.css">
+</head><body>
+<aside>
+<div id="brand"><div class="logo"></div><div><b>放逐聚落</b><small>玩家界面 · 第一稿</small></div></div>
+<nav id="nav"></nav>
+<footer><a href="../界面改版_原风格/index.html">原画风新稿　↗</a><a href="任务分工.md">任务分工　↗</a></footer>
+</aside>
+<main>
+<div id="bar"><div><small id="serial"></small><h1></h1></div>
+<div class="controls"><div id="tabs"><button data-mode="draft">交互样稿</button><button data-mode="old">看原界面</button><button data-mode="both">并排对照</button></div><button id="expand" title="全屏查看" aria-label="全屏查看">⛶</button></div></div>
+<div id="stage">
+<div id="old"><img alt="test50 原图"><a target="_blank" rel="noopener"></a></div>
+<div id="frame"><div id="game"><div id="titlebar"><div id="crest"></div><b id="gameTitle"></b><span id="context"></span><button id="quit" aria-label="关闭窗口">×</button></div><div id="screen"></div><div id="toast" role="status" hidden></div><div id="closed" hidden><button class="primary">重新打开</button></div></div></div>
+<button id="collapse" hidden>退出全屏　Esc</button>
+</div>
+<div id="under"><div><h2 id="try"></h2><p id="why"></p></div><div class="pager"><button id="prev" aria-label="上一页">←</button><span id="progress"></span><button id="next" aria-label="下一页">→</button></div></div>
+<div id="foot"><span>可点击体验 · 示例数据仅在本页生效</span><button id="reset">重置演示</button></div>
+</main>
+<script>window.views={}</script><script src="panels.js"></script><script src="citizens.js"></script><script src="works.js"></script><script src="production.js"></script><script src="review.js"></script>
+</body></html>
